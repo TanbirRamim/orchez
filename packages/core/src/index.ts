@@ -7,6 +7,7 @@ export * from './planner.ts';
 export * from './engine.ts';
 export * from './providers/index.ts';
 export * from './paths.ts';
+export * from './platform/index.ts';
 export * from './describe.ts';
 export * from './scheduler.ts';
 export * from './lease.ts';

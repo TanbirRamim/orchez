@@ -1,32 +1,15 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
-import { delimiter, join } from 'node:path';
 import { signalGroup } from '../lease.ts';
+import { findExecutable, planSpawn, sweepTree } from '../platform/index.ts';
 
-/** Find an executable on PATH without spawning a shell. */
+/** Find an executable on PATH without spawning a shell (with PATHEXT on Windows). */
 export function which(cmd: string): string | null {
-  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  for (const d of dirs) {
-    const p = join(d, cmd);
-    try {
-      accessSync(p, constants.X_OK);
-      return p;
-    } catch {
-      // keep looking
-    }
-  }
-  return null;
+  return findExecutable(cmd);
 }
 
 /** Resolve a configured binary: a path is used as is (if executable), a bare name is looked up on PATH. */
 export function resolveBin(bin: string): string | null {
-  if (!bin.includes('/')) return which(bin);
-  try {
-    accessSync(bin, constants.X_OK);
-    return bin;
-  } catch {
-    return null;
-  }
+  return findExecutable(bin);
 }
 
 export interface ProcessResult {
@@ -47,7 +30,10 @@ export interface ProcessResult {
  * - a Ctrl-C meant for Orchez doesn't hit the agent directly.
  * `onSpawn` reports the pid so the caller can record it; recovery after a crash checks the
  * pid together with its start time (`isRecordedProcess` in lease.ts) before killing anything.
- * Windows has no process groups and falls back to killing the child.
+ * Windows has no process groups: there the tree is ended with taskkill /T at once (no grace
+ * period, and no second kill that could hit a reused pid), and after the CLI exits whatever
+ * it started is found by parent pid and stopped (`sweepTree`). An npm `.cmd` shim is run as
+ * node + script, without a shell (`planSpawn`), and no console window is shown.
  */
 export function runProcess(opts: {
   cmd: string;
@@ -68,11 +54,21 @@ export function runProcess(opts: {
       return;
     }
     const group = process.platform !== 'win32';
-    const child = spawn(opts.cmd, opts.args, {
+    let plan;
+    try {
+      plan = planSpawn(opts.cmd, opts.args, { env: opts.env ?? process.env });
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const startedAt = Date.now();
+    const child = spawn(plan.command, plan.args, {
       cwd: opts.cwd,
       env: opts.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: group,
+      windowsHide: true,
+      windowsVerbatimArguments: plan.windowsVerbatimArguments,
     });
     if (child.pid) opts.onSpawn?.(child.pid);
     let stdout = '';
@@ -88,7 +84,8 @@ export function runProcess(opts: {
       if (aborted) return;
       aborted = true;
       signal('SIGTERM');
-      killTimer = setTimeout(() => signal('SIGKILL'), opts.killGraceMs ?? 3000);
+      // On Windows the first kill already ended the tree; a second one could hit a reused pid.
+      if (group) killTimer = setTimeout(() => signal('SIGKILL'), opts.killGraceMs ?? 3000);
     };
     const onAbort = () => kill();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
@@ -130,7 +127,9 @@ export function runProcess(opts: {
         }
       }
       if (opts.onLine && buf.trim()) opts.onLine(buf.trim());
-      resolve({ code, stdout, stderr, aborted });
+      const result = { code, stdout, stderr, aborted };
+      if (!group && child.pid) void sweepTree(child.pid, startedAt).then(() => resolve(result));
+      else resolve(result);
     });
     child.stdin.on('error', () => {
       // the CLI may exit before reading stdin; that is reported through `close`

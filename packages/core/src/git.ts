@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
+import { gitPlatformConfig } from './platform/index.ts';
 
 export class GitError extends Error {
   constructor(
@@ -50,7 +51,7 @@ const GIT_MISSING =
 /** Can Orchez run git here? `detail` is git's version, or what to do about it. */
 export function checkGit(): Promise<{ ok: boolean; detail: string }> {
   return new Promise((res) => {
-    execFile(GIT(), ['--version'], { env: gitEnv(), timeout: 15_000 }, (err, stdout, stderr) => {
+    execFile(GIT(), ['--version'], { env: gitEnv(), timeout: 15_000, windowsHide: true }, (err, stdout, stderr) => {
       if (!err) return res({ ok: true, detail: String(stdout).trim() });
       const missing = (err as NodeJS.ErrnoException).code === 'ENOENT';
       const why = String(stderr).trim() || err.message;
@@ -64,12 +65,14 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
     execFile(
       GIT(),
       // No hooks, no file-system monitor, no transports: nothing in a repository's config or
-      // folders gets to start a program. Orchez never fetches or pushes.
-      ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...args],
+      // folders gets to start a program. Orchez never fetches or pushes. gitPlatformConfig adds
+      // the empty hooks folder, no line-ending conversion and long paths on Windows.
+      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...gitPlatformConfig(), ...args],
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,
         env: gitEnv(),
+        windowsHide: true,
       },
       (err, stdout, stderr) => {
         const raw = err ? (err as unknown as { code?: number | string }).code : 0;
@@ -148,6 +151,8 @@ export class Workspace {
     await git(this.repo, ['init', '-q', '-b', 'main']);
     await git(this.repo, ['config', 'user.name', 'Coordinator']);
     await git(this.repo, ['config', 'user.email', 'coordinator@orchez.local']);
+    // Also for the user's own git commands in main/: Git for Windows converts to CRLF by default.
+    await git(this.repo, ['config', 'core.autocrlf', 'false']);
     this.ensureExcludes();
     writeFileSync(join(this.repo, 'GOAL.md'), `# Goal\n\n${goal.trim()}\n`);
     await git(this.repo, ['add', '-A']);
@@ -229,9 +234,19 @@ export class Workspace {
     return wt;
   }
 
+  /**
+   * Remove an agent's worktree. On Windows a file still held open (an editor, an antivirus
+   * scan, a process that outlived its turn) makes `git worktree remove` fail, so it is tried
+   * again, then the folder is deleted directly and the registration pruned.
+   */
   async removeWorktree(agentId: string) {
     const wt = this.worktree(agentId);
-    if (existsSync(wt)) await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
+    for (let attempt = 0; attempt < 3 && existsSync(wt); attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 200 * attempt));
+      await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
+    }
+    if (existsSync(wt)) rmSync(wt, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await git(this.repo, ['worktree', 'prune'], { allowFail: true });
   }
 
   async head(ref = 'main'): Promise<string> {
@@ -382,7 +397,7 @@ export class Workspace {
   async commitToMain(files: { path: string; content: string | null }[], message: string): Promise<boolean> {
     // Agents' work is merged into main, so main's folders get the same checks as a worktree.
     writeFilesInside(this.repo, files);
-    await git(this.repo, ['add', '-A', '--', ...new Set(files.map((f) => f.path.split('/')[0]))]);
+    await git(this.repo, ['add', '-A', '--', ...new Set(files.map((f) => f.path.split(/[\\/]/)[0]))]);
     const staged = await git(this.repo, ['diff', '--cached', '--quiet'], { allowFail: true });
     if (staged.code === 0) return false;
     await git(this.repo, ['commit', '-q', '-m', message]);

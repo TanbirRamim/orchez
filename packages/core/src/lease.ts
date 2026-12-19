@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
+import { killTree, windowsStartedAt, type Runner } from './platform/index.ts';
 
 /** A lease goes stale when its owner hasn't sent a heartbeat for this long. */
 export const LEASE_STALE_MS = 15_000;
@@ -112,12 +113,14 @@ export class FileLock implements Lock {
 
 /**
  * When a process started: from `ps`, or from /proc on a Linux system without `ps` (slim
- * container images have no procps). Null if it isn't running, or if neither can tell; a
- * process whose start time can't be checked is never treated as ours, so never killed.
+ * container images have no procps), or from PowerShell on Windows. Null if it isn't running,
+ * or if none can tell; a process whose start time can't be checked is never treated as ours,
+ * so never killed.
  */
-export function processStartedAt(pid: number): number | null {
-  if (!pidAlive(pid) || process.platform === 'win32') return null;
-  const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
+export function processStartedAt(pid: number, opts: { platform?: NodeJS.Platform; run?: Runner } = {}): number | null {
+  if (!pidAlive(pid)) return null;
+  if ((opts.platform ?? process.platform) === 'win32') return windowsStartedAt(pid, opts.run);
+  const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, windowsHide: true });
   if (!r.error && typeof r.stdout === 'string') {
     const t = Date.parse(r.stdout.trim());
     if (Number.isFinite(t)) return t;
@@ -156,6 +159,7 @@ export function isRecordedProcess(rec: { pid: number; host: string; startedAt: n
 }
 
 function groupAlive(pgid: number): boolean {
+  if (process.platform === 'win32') return false; // no process groups; the tree was ended at once
   try {
     process.kill(-pgid, 0);
     return true;
@@ -164,18 +168,12 @@ function groupAlive(pgid: number): boolean {
   }
 }
 
-/** Send a signal to a whole process group, falling back to the process alone. */
+/**
+ * Send a signal to a whole process group, falling back to the process alone. On Windows the
+ * whole process tree is ended (taskkill /T /F), whatever the signal.
+ */
 export function signalGroup(pid: number, signal: NodeJS.Signals) {
-  try {
-    if (process.platform !== 'win32') process.kill(-pid, signal);
-    else process.kill(pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      // already gone
-    }
-  }
+  killTree(pid, signal);
 }
 
 /** SIGTERM a process group, wait up to `graceMs`, then SIGKILL it. Blocks; used only during recovery. */

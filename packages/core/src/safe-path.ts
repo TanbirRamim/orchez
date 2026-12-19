@@ -1,5 +1,6 @@
 import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, posix, relative, sep, win32 } from 'node:path';
+import { portableNameProblem } from './platform/index.ts';
 
 /**
  * Paths that come from a model (or from anything a model may have written) are hostile.
@@ -33,7 +34,8 @@ export function isGitName(segment: string): boolean {
 
 /**
  * Lexical checks. Returns the path's segments, or throws for anything absolute, anything
- * with `..`, `.git` in any spelling, control characters or drive/stream colons.
+ * with `..`, `.git` in any spelling, control characters, drive/stream colons, or a name that
+ * Windows can't hold as written (device names like NUL, trailing dots, `<>"|?*`).
  */
 export function checkRelativePath(p: unknown): string[] {
   if (typeof p !== 'string') throw new UnsafePathError(String(p), 'not a path');
@@ -48,6 +50,8 @@ export function checkRelativePath(p: unknown): string[] {
     if (/^\.+ *$/.test(s.normalize('NFKC').replace(IGNORABLE, ''))) throw new UnsafePathError(p, 'parent-directory segments are not allowed');
     if (s.includes(':')) throw new UnsafePathError(p, 'colons are not allowed');
     if (isGitName(s)) throw new UnsafePathError(p, 'git metadata is off limits');
+    const problem = portableNameProblem(s);
+    if (problem) throw new UnsafePathError(p, problem);
   }
   return segments;
 }
