@@ -1,0 +1,91 @@
+import type { Agent, RunEvent } from './types.ts';
+
+// Browser-safe: no Node imports. Turns raw events into one-line, human sentences for the
+// activity feed (web) and the terminal (CLI).
+
+export type Tone = 'neutral' | 'progress' | 'success' | 'warning' | 'danger' | 'user';
+
+export interface DescribedEvent {
+  seq: number;
+  at: number;
+  who: string | null;
+  text: string;
+  tone: Tone;
+  taskId: string | null;
+  /** Low-signal lines (tool calls, merges) that a compact view may hide. */
+  minor: boolean;
+}
+
+const s = (v: unknown) => (typeof v === 'string' ? v : v == null ? '' : String(v));
+
+export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] = []): DescribedEvent | null {
+  const name = (id: string | null | undefined) =>
+    !id ? null : id === 'user' ? 'You' : id === 'planner' ? 'Planner' : (agents.find((a) => a.id === id)?.name ?? id);
+  const d = e.data;
+  const base = { seq: e.seq, at: e.createdAt, who: name(e.agentId), taskId: e.taskId, minor: false };
+  const task = e.taskId ? ` ${e.taskId}` : '';
+  switch (e.type) {
+    case 'run.created':
+      return { ...base, who: null, text: 'Run created', tone: 'neutral' };
+    case 'run.planned':
+      return { ...base, who: 'Planner', text: `Proposed a team of ${d.agents} with ${d.tasks} tasks${d.fallback ? ' (fallback team)' : ''}`, tone: 'success' };
+    case 'run.status': {
+      const st = s(d.status);
+      const by = d.by === 'user' ? ' by you' : '';
+      const map: Record<string, [string, Tone]> = {
+        running: ['Run started', 'progress'],
+        paused: [d.note ? `Paused: ${s(d.note)}` : `Paused${by}`, 'warning'],
+        stopped: [d.reason === 'budget' ? 'Stopped: turn budget used up' : `Stopped${by}`, 'warning'],
+        done: ['Every task is done', 'success'],
+        draft: ['Team ready for review', 'neutral'],
+        failed: [`Failed: ${s(d.note)}`, 'danger'],
+      };
+      const [text, tone] = map[st] ?? [`Status: ${st}`, 'neutral'];
+      return { ...base, who: null, text, tone };
+    }
+    case 'run.updated':
+      return { ...base, who: null, text: 'Run settings changed', tone: 'neutral', minor: true };
+    case 'run.recovered':
+      return { ...base, who: null, text: 'Picked the run back up after a restart', tone: 'warning' };
+    case 'run.warning':
+      return { ...base, text: s(d.message), tone: 'warning' };
+    case 'agent.added':
+      return { ...base, text: d.by === 'user' ? 'Joined the team (added by you)' : `Joined the team: ${s(d.role)}`, tone: 'neutral', minor: d.by !== 'user' };
+    case 'agent.updated':
+      return { ...base, text: `Job card edited (rev ${d.rev})${d.appliesAt === 'next turn' ? ', applies from the next turn' : ''}`, tone: 'user' };
+    case 'agent.removed':
+      return { ...base, text: `Left the team${Array.isArray(d.moved) && d.moved.length ? `; tasks moved: ${d.moved.join(', ')}` : ''}`, tone: 'warning' };
+    case 'turn.start': {
+      const verb = d.kind === 'review' ? 'Reviewing' : d.kind === 'fix' ? 'Fixing' : 'Working on';
+      return { ...base, text: `${verb}${task}: ${s(d.title)}`, tone: 'progress' };
+    }
+    case 'turn.activity':
+      return { ...base, text: s(d.summary), tone: 'neutral', minor: d.kind !== 'status' };
+    case 'turn.end': {
+      if (d.kind === 'review') {
+        if (!d.verdict) return { ...base, text: `Reviewed${task} without a clear verdict; will look again`, tone: 'neutral' };
+        const ok = d.verdict === 'approve';
+        return { ...base, text: `${ok ? 'Approved' : 'Asked for changes on'}${task}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: ok ? 'success' : 'warning' };
+      }
+      const st = s(d.status);
+      const text = st === 'done' ? `Finished${task}` : st === 'blocked' ? `Blocked on${task}` : `Paused work on${task}`;
+      return { ...base, text: `${text}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: st === 'done' ? 'success' : st === 'blocked' ? 'danger' : 'neutral' };
+    }
+    case 'turn.error':
+      return { ...base, text: d.aborted ? `Interrupted${task}` : `Problem${task}: ${s(d.message)}`, tone: d.aborted ? 'warning' : 'danger' };
+    case 'task.created':
+      return { ...base, who: name(s(d.by) || null) ?? (d.by ? s(d.by) : null), text: `New task${task}: ${s(d.title)}`, tone: 'neutral', minor: !d.by };
+    case 'task.updated':
+      return { ...base, who: null, text: `${e.taskId} is now ${s(d.status)}${d.reason ? ` (${s(d.reason)})` : ''}`, tone: 'neutral', minor: true };
+    case 'message': {
+      const to = d.to === 'all' ? 'everyone' : name(s(d.to)) ?? s(d.to);
+      return { ...base, who: name(s(d.from)), text: `to ${to}: ${s(d.body)}`, tone: d.from === 'user' ? 'user' : 'neutral' };
+    }
+    case 'git.merged':
+      return { ...base, text: `Merged ${Array.isArray(d.files) ? d.files.length : 0} file(s) into the shared result`, tone: 'neutral', minor: true };
+    case 'git.conflict':
+      return { ...base, text: `Merge conflict in ${Array.isArray(d.files) ? d.files.join(', ') : ''}`, tone: 'warning' };
+    default:
+      return null;
+  }
+}

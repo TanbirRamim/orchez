@@ -1,0 +1,32 @@
+{
+  "name": "@orchez/core",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "Tanbir Hossain Ramim",
+  "homepage": "https://orchez.tanbirramim.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanbirRamim/orchez.git",
+    "directory": "packages/core"
+  },
+  "bugs": {
+    "url": "https://github.com/TanbirRamim/orchez/issues"
+  },
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./describe": "./src/describe.ts",
+    "./prompt": "./src/prompt.ts",
+    "./types": "./src/types.ts"
+  },
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --import tsx --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "~1.22.0",
+    "@google/genai": "~3.11.1",
+    "openai": "~7.77.0"
+  }
+}

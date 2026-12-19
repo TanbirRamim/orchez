@@ -1,0 +1,415 @@
+import { execFile } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, sep } from 'node:path';
+import { UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
+
+export class GitError extends Error {
+  constructor(
+    message: string,
+    readonly stderr: string,
+    readonly code: number | null,
+  ) {
+    super(message);
+    this.name = 'GitError';
+  }
+}
+
+const GIT = () => process.env.ORCHEZ_GIT || 'git';
+
+/**
+ * The environment git runs with. Every GIT_* variable is dropped: GIT_DIR, GIT_WORK_TREE,
+ * GIT_INDEX_FILE and friends would point our commands at some other repository (for
+ * example when Orchez is started from inside a git hook).
+ */
+function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(process.env)) if (!k.startsWith('GIT_')) env[k] = v;
+  return { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
+}
+
+export function git(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
+  return new Promise((res, rej) => {
+    execFile(
+      GIT(),
+      ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
+      {
+        cwd,
+        maxBuffer: 32 * 1024 * 1024,
+        env: gitEnv(),
+      },
+      (err, stdout, stderr) => {
+        const raw = err ? (err as unknown as { code?: number | string }).code : 0;
+        const code = typeof raw === 'number' ? raw : err ? 1 : 0;
+        if (err && !opts.allowFail) {
+          rej(new GitError(`git ${args.join(' ')} failed: ${stderr || err.message}`, String(stderr), typeof code === 'number' ? code : 1));
+        } else {
+          res({ stdout: String(stdout), stderr: String(stderr), code: typeof code === 'number' ? code : 1 });
+        }
+      },
+    );
+  });
+}
+
+const MAX_SCAN = 4 * 1024 * 1024;
+
+export interface Integration {
+  merged: boolean;
+  /** Files git could not merge (main moved during the turn). */
+  conflicts: string[];
+  /** Files on the branch that still contain conflict hunks; nothing was merged. */
+  markers: string[];
+  /** The user's unsaved changes in main/ that block the merge; nothing was merged. */
+  dirty: string[];
+  files: string[];
+}
+
+/** The note shown when the user's own edits in main/ stop the team. */
+export function dirtyMainNote(files: string[]): string {
+  const list = files.slice(0, 4).join(', ') + (files.length > 4 ? ` and ${files.length - 4} more` : '');
+  return `You have unsaved changes in main/ (${list}). The team merges its work there, so commit or undo them, then resume.`;
+}
+
+/**
+ * A real conflict hunk: a `<<<<<<<` line, then a `=======` line, then a `>>>>>>>` line.
+ * A Markdown heading underlined with equals signs on its own is not one.
+ */
+export function hasConflictHunk(text: string): boolean {
+  return /^<{7}(?: .*)?\r?$[\s\S]*?^={7}\r?$[\s\S]*?^>{7}(?: .*)?\r?$/m.test(text);
+}
+
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__']);
+
+/**
+ * One run = one git repository. `main/` holds the integrated result. Each agent works
+ * in its own worktree on branch `agents/<id>`, so two agents can never overwrite each
+ * other's half-finished files. After every turn the coordinator commits the agent's
+ * worktree and merges it into main.
+ */
+export class Workspace {
+  readonly repo: string;
+  constructor(readonly root: string) {
+    this.repo = join(root, 'main');
+  }
+
+  worktree(agentId: string) {
+    return join(this.root, 'worktrees', agentId);
+  }
+
+  branch(agentId: string) {
+    return `agents/${agentId}`;
+  }
+
+  async init(goal: string) {
+    if (existsSync(join(this.repo, '.git'))) return;
+    mkdirSync(this.repo, { recursive: true });
+    await git(this.repo, ['init', '-q', '-b', 'main']);
+    await git(this.repo, ['config', 'user.name', 'Coordinator']);
+    await git(this.repo, ['config', 'user.email', 'coordinator@orchez.local']);
+    this.ensureExcludes();
+    writeFileSync(join(this.repo, 'GOAL.md'), `# Goal\n\n${goal.trim()}\n`);
+    await git(this.repo, ['add', '-A']);
+    await git(this.repo, ['commit', '-q', '-m', 'Start run']);
+  }
+
+  /**
+   * The private git directory of an agent's worktree, as registered in main's repository
+   * (`main/.git/worktrees/<name>`). This comes from our own repository, never from the
+   * `.git` file inside the worktree, which the agent can overwrite.
+   */
+  private worktreeGitDir(agentId: string): string | null {
+    const wt = this.worktree(agentId);
+    if (!existsSync(wt)) return null;
+    const realWt = realpathSync(wt);
+    const base = join(this.repo, '.git', 'worktrees');
+    if (!existsSync(base)) return null;
+    const names = readdirSync(base);
+    // git names the entry after the folder, so try that first
+    names.sort((a, b) => (a === basename(wt) ? -1 : b === basename(wt) ? 1 : 0));
+    for (const name of names) {
+      try {
+        const pointer = readFileSync(join(base, name, 'gitdir'), 'utf8').trim();
+        if (realpathSync(dirname(pointer)) === realWt) return join(base, name);
+      } catch {
+        // a stale entry whose folder is gone
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Run git in an agent's worktree with an explicit --git-dir and --work-tree, so a `.git`
+   * file rewritten by the agent cannot send our commits to another repository. If the
+   * pointer file was changed, it is put back.
+   */
+  private async wtGit(agentId: string, args: string[], opts: { allowFail?: boolean } = {}) {
+    const wt = this.worktree(agentId);
+    const gitDir = this.worktreeGitDir(agentId);
+    if (!gitDir) throw new GitError(`the worktree for ${agentId} is not registered with the run's repository`, '', null);
+    this.repairPointer(wt, gitDir);
+    return git(wt, ['--git-dir', gitDir, '--work-tree', wt, ...args], opts);
+  }
+
+  /** Agents whose `.git` pointer had to be put back since the last call. */
+  readonly repaired = new Set<string>();
+
+  private repairPointer(wt: string, gitDir: string) {
+    const p = join(wt, '.git');
+    let st;
+    try {
+      st = lstatSync(p);
+    } catch {
+      st = null;
+    }
+    if (st?.isFile()) {
+      const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(p, 'utf8'));
+      try {
+        if (m && realpathSync(m[1].trim()) === realpathSync(gitDir)) return;
+      } catch {
+        // points at something that doesn't exist: rewrite it
+      }
+    }
+    if (st?.isDirectory()) throw new GitError(`${p} was replaced by a folder; refusing to continue`, '', null);
+    if (st) unlinkSync(p); // a link or a rewritten file: never write through it
+    writeFileSync(p, `gitdir: ${gitDir}\n`, { flag: 'wx' });
+    this.repaired.add(basename(wt));
+  }
+
+  async ensureWorktree(agentId: string): Promise<string> {
+    const wt = this.worktree(agentId);
+    if (existsSync(wt) && this.worktreeGitDir(agentId)) return wt;
+    mkdirSync(dirname(wt), { recursive: true });
+    const hasBranch = (await git(this.repo, ['rev-parse', '--verify', '--quiet', this.branch(agentId)], { allowFail: true })).code === 0;
+    // Clean up a stale registration (e.g. the folder was deleted by hand).
+    await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+    if (hasBranch) await git(this.repo, ['worktree', 'add', '-q', wt, this.branch(agentId)]);
+    else await git(this.repo, ['worktree', 'add', '-q', '-b', this.branch(agentId), wt, 'main']);
+    return wt;
+  }
+
+  async removeWorktree(agentId: string) {
+    const wt = this.worktree(agentId);
+    if (existsSync(wt)) await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
+  }
+
+  async head(ref = 'main'): Promise<string> {
+    return (await git(this.repo, ['rev-parse', ref])).stdout.trim();
+  }
+
+  private async conflictedFiles(agentId: string | null): Promise<string[]> {
+    const args = ['diff', '--name-only', '--diff-filter=U'];
+    const out = agentId ? await this.wtGit(agentId, args, { allowFail: true }) : await git(this.repo, args, { allowFail: true });
+    return out.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+  }
+
+  /**
+   * Bring the latest integrated work into an agent's worktree before its turn.
+   * If that conflicts, the conflict markers are committed so the agent can resolve them
+   * during its turn. The returned list is every file in the worktree that still has
+   * markers, found by reading the files, not just the ones from this merge: a turn that
+   * was interrupted before resolving them must not make them invisible to the next one.
+   */
+  async syncFromMain(agentId: string): Promise<{ conflicts: string[] }> {
+    await this.ensureWorktree(agentId);
+    await this.commitAll(agentId, 'Work in progress');
+    const r = await this.wtGit(agentId, ['merge', '--no-edit', '-q', 'main'], { allowFail: true });
+    if (r.code !== 0) {
+      const conflicts = await this.conflictedFiles(agentId);
+      if (!conflicts.length) throw new GitError('merge from main failed', r.stderr, r.code);
+      await this.wtGit(agentId, ['add', '-A']);
+      await this.wtGit(agentId, ['commit', '-q', '--no-edit', '-m', `Merge main (conflicts in ${conflicts.join(', ')})`]);
+    }
+    return { conflicts: await this.unresolvedConflicts(agentId) };
+  }
+
+  /** Files the agent changed relative to main that still contain a conflict hunk. */
+  async unresolvedConflicts(agentId: string): Promise<string[]> {
+    const wt = this.worktree(agentId);
+    const changed = (await this.wtGit(agentId, ['diff', '--name-only', '-z', 'main'], { allowFail: true })).stdout.split('\0').filter(Boolean);
+    const hits: string[] = [];
+    for (const f of changed) {
+      const p = join(wt, f);
+      try {
+        const st = lstatSync(p);
+        if (!st.isFile() || st.size > MAX_SCAN) continue;
+        if (hasConflictHunk(readFileSync(p, 'utf8'))) hits.push(f);
+      } catch {
+        // deleted in the worktree
+      }
+    }
+    return hits.sort();
+  }
+
+  /** Files among `files` whose version on `ref` contains a conflict hunk. */
+  private async markersOn(ref: string, files: string[]): Promise<string[]> {
+    if (!files.length) return [];
+    const wanted = new Set(files);
+    const grep = await git(this.repo, ['grep', '-l', '-I', '-z', '-e', '^<<<<<<<', ref], { allowFail: true });
+    const hits: string[] = [];
+    for (const entry of grep.stdout.split('\0').filter(Boolean)) {
+      const path = entry.startsWith(`${ref}:`) ? entry.slice(ref.length + 1) : entry;
+      if (!wanted.has(path)) continue;
+      const blob = await git(this.repo, ['cat-file', '-p', `${ref}:${path}`], { allowFail: true });
+      if (blob.code === 0 && hasConflictHunk(blob.stdout)) hits.push(path);
+    }
+    return hits.sort();
+  }
+
+  /** Commit everything in the agent's worktree. Returns false if there was nothing to commit. */
+  async commitAll(agentId: string, message: string, author?: string): Promise<boolean> {
+    const wt = this.worktree(agentId);
+    if (!existsSync(wt)) return false;
+    await this.wtGit(agentId, ['add', '-A']);
+    const staged = await this.wtGit(agentId, ['diff', '--cached', '--quiet'], { allowFail: true });
+    if (staged.code === 0) return false;
+    const args = ['commit', '-q', '-m', message];
+    if (author) args.push('--author', author);
+    await this.wtGit(agentId, args);
+    return true;
+  }
+
+  /** Files the desktop drops into folders it shows; never part of the work, never "unsaved changes". */
+  private ensureExcludes() {
+    const p = join(this.repo, '.git', 'info', 'exclude');
+    let text = '';
+    try {
+      text = readFileSync(p, 'utf8');
+    } catch {
+      mkdirSync(dirname(p), { recursive: true });
+    }
+    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini'].filter((l) => !text.split('\n').includes(l));
+    if (missing.length) writeFileSync(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
+  }
+
+  /**
+   * Uncommitted changes in main/ that a merge would trip over or mix with: any change to a
+   * tracked file, and untracked files at paths the incoming merge brings in.
+   */
+  async mainChanges(incoming: string[] = []): Promise<string[]> {
+    this.ensureExcludes();
+    const out = await git(this.repo, ['status', '--porcelain', '-z', '--untracked-files=all']);
+    const entries = out.stdout.split('\0');
+    const want = new Set(incoming);
+    const hits: string[] = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      if (e.length < 4) continue;
+      const xy = e.slice(0, 2);
+      const path = e.slice(3);
+      if (xy[0] === 'R' || xy[0] === 'C') i++; // the next entry is the old name
+      if (xy === '??' ? want.has(path) : true) hits.push(path);
+    }
+    return hits.sort();
+  }
+
+  /**
+   * Merge an agent's branch into main. On conflict, main is left untouched and the
+   * conflicting paths are returned; the agent resolves them on its next turn. A branch
+   * whose changed files still contain conflict markers is not merged at all: `main`
+   * never gets markers.
+   */
+  async integrate(agentId: string): Promise<Integration> {
+    const none = { merged: false, conflicts: [], markers: [], dirty: [], files: [] };
+    const branch = this.branch(agentId);
+    const ahead = await git(this.repo, ['rev-list', '--count', `main..${branch}`], { allowFail: true });
+    if (ahead.code !== 0 || ahead.stdout.trim() === '0') return none;
+    const files = (await git(this.repo, ['diff', '--name-only', '-z', `main...${branch}`])).stdout.split('\0').filter(Boolean);
+    // The user's own unsaved edits in main/ are not a conflict the agent could fix.
+    const dirty = await this.mainChanges(files);
+    if (dirty.length) return { ...none, dirty, files };
+    const markers = await this.markersOn(branch, files);
+    if (markers.length) return { ...none, markers, files };
+    const r = await git(this.repo, ['merge', '--no-ff', '--no-edit', '-q', '-m', `Merge ${branch}`, branch], { allowFail: true });
+    if (r.code === 0) return { ...none, merged: true, files };
+    const conflicts = await this.conflictedFiles(null);
+    await git(this.repo, ['merge', '--abort'], { allowFail: true });
+    if (!conflicts.length) throw new GitError(`could not merge ${branch} into main`, r.stderr, r.code);
+    return { ...none, conflicts, files };
+  }
+
+  /**
+   * Write files coming from a chat model. Every path is treated as hostile: `.git` in any
+   * spelling, absolute paths, `..` and symbolic links are refused, and one bad path means
+   * nothing in the batch is written.
+   */
+  writeFiles(agentId: string, files: { path: string; content: string }[]): string[] {
+    return writeFilesInside(this.worktree(agentId), files);
+  }
+
+  /** Write (or delete, with content null) files straight into main and commit them. Used for `.team/`. */
+  async commitToMain(files: { path: string; content: string | null }[], message: string): Promise<boolean> {
+    // Agents' work is merged into main, so main's folders get the same checks as a worktree.
+    writeFilesInside(this.repo, files);
+    await git(this.repo, ['add', '-A', '--', ...new Set(files.map((f) => f.path.split('/')[0]))]);
+    const staged = await git(this.repo, ['diff', '--cached', '--quiet'], { allowFail: true });
+    if (staged.code === 0) return false;
+    await git(this.repo, ['commit', '-q', '-m', message]);
+    return true;
+  }
+
+  /** The result folder's files for the app: no .git, no .team/, no links. */
+  listResult(limit = 2000): { path: string; size: number }[] {
+    const out: { path: string; size: number }[] = [];
+    const walk = (d: string) => {
+      for (const name of readdirSync(d).sort()) {
+        if (out.length >= limit) return;
+        if (name.toLowerCase() === '.git' || (d === this.repo && name === '.team')) continue;
+        const p = join(d, name);
+        const st = lstatSync(p);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) walk(p);
+        else if (st.isFile()) out.push({ path: relative(this.repo, p).split(sep).join('/'), size: st.size });
+      }
+    };
+    if (existsSync(this.repo)) walk(this.repo);
+    return out;
+  }
+
+  /** One file of the result for a preview, with the same path checks as model output. */
+  readResult(path: string, maxBytes = 512 * 1024): { path: string; size: number; text: string | null; reason?: string } {
+    const { abs, rel } = resolveInside(this.repo, path);
+    const st = lstatSync(abs); // throws ENOENT for a missing file
+    if (!st.isFile()) throw new UnsafePathError(path, 'not a file');
+    if (st.size > maxBytes) return { path: rel, size: st.size, text: null, reason: 'too large to preview' };
+    const text = readFileSync(abs, 'utf8');
+    if (text.includes('\u0000')) return { path: rel, size: st.size, text: null, reason: 'not a text file' };
+    return { path: rel, size: st.size, text };
+  }
+
+  /** A compact view of a directory for briefings: a file list, plus contents for small text files. */
+  describe(dir: string, opts: { withContents: boolean; maxChars?: number; skip?: string[] }): string {
+    const maxChars = opts.maxChars ?? 24_000;
+    const files: string[] = [];
+    const walk = (d: string) => {
+      for (const name of readdirSync(d).sort()) {
+        if (IGNORED_DIRS.has(name) || name.toLowerCase() === '.git') continue;
+        const p = join(d, name);
+        // lstat: never follow a link, so a briefing can't include files from outside the folder
+        const st = lstatSync(p);
+        if (st.isSymbolicLink()) continue;
+        if (st.isDirectory()) walk(p);
+        else if (st.isFile()) files.push(relative(dir, p).split(sep).join('/'));
+      }
+    };
+    if (existsSync(dir)) walk(dir);
+    const visible = files.filter((f) => !(opts.skip ?? []).some((s) => f.startsWith(s)));
+    if (!visible.length) return '';
+    const lines = visible.map((f) => `- ${f}`);
+    if (!opts.withContents) return lines.join('\n');
+    let budget = maxChars;
+    const blocks: string[] = [lines.join('\n')];
+    for (const f of visible) {
+      const p = join(dir, f);
+      const size = lstatSync(p).size;
+      if (size > 40_000) continue;
+      const text = readFileSync(p, 'utf8');
+      if (text.includes('\u0000')) continue;
+      if (text.length > budget) {
+        blocks.push(`\n(${f} and later files omitted: too long to include)`);
+        break;
+      }
+      budget -= text.length;
+      blocks.push(`\n<current path="${f}">\n${text}\n</current>`);
+    }
+    return blocks.join('\n');
+  }
+}

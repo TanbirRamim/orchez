@@ -1,0 +1,723 @@
+import { hostname } from 'node:os';
+import { existsSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import type { Agent, Run, RunSettings, Task, TeamPlan } from './types.ts';
+import type { ProviderRegistry } from './providers/index.ts';
+import { Store, newRunId } from './store.ts';
+import { Workspace, dirtyMainNote } from './git.ts';
+import { planTeam } from './planner.ts';
+import { renderPrompt, slugify, toCardFile } from './prompt.ts';
+import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
+import { pickWork, stallReason } from './scheduler.ts';
+import { runTurn } from './turn.ts';
+import { validateSettings, validateTeamSize } from './settings.ts';
+
+const PAUSING_NOTE = 'Pausing. Agents finish their current step first.';
+
+export interface EngineOptions {
+  store: Store;
+  providers: ProviderRegistry;
+  /** Where run workspaces live. */
+  home: string;
+  /** How often the loop re-checks the database for pauses and edits made elsewhere. */
+  pollMs?: number;
+}
+
+/**
+ * The coordinator. It plans a team, then loops: pick the next piece of work for each idle
+ * agent, run one turn, merge the result, update the board. Everything it knows is in the
+ * store, so any process can pick a run back up after a crash.
+ */
+export class Engine {
+  readonly store: Store;
+  readonly providers: ProviderRegistry;
+  readonly home: string;
+  readonly ownerId = `${hostname()}:${process.pid}:${randomBytes(3).toString('hex')}`;
+  private loops = new Map<string, Promise<void>>();
+  private aborts = new Map<string, Map<string, AbortController>>();
+  private locks = new Map<string, FileLock>();
+  /** Runs this process is planning right now, with a way to cancel the planner call. */
+  private planning = new Map<string, AbortController>();
+  private wakers = new Map<string, () => void>();
+  private pollMs: number;
+  private shuttingDown = false;
+
+  constructor(opts: EngineOptions) {
+    this.store = opts.store;
+    this.providers = opts.providers;
+    this.home = opts.home;
+    this.pollMs = opts.pollMs ?? 400;
+  }
+
+  private ws(run: Run) {
+    return new Workspace(run.workspace);
+  }
+
+  /** Git operations on a run's repository, serialised across every process on this machine. */
+  private lock(runId: string): Lock {
+    let m = this.locks.get(runId);
+    if (!m) this.locks.set(runId, (m = new FileLock(join(this.mustRun(runId).workspace, '.git-lock'))));
+    return m;
+  }
+
+  private emit = (...args: Parameters<Store['addEvent']>) => this.store.addEvent(...args);
+
+  // ---------------------------------------------------------------------------
+  // Creating and planning
+
+  async createRun(input: {
+    task: string;
+    providerId: string;
+    model?: string | null;
+    settings?: Partial<RunSettings>;
+    teamSize?: number;
+    /** Plan in the background and return immediately (daemon), or wait (CLI). */
+    wait?: boolean;
+  }): Promise<Run> {
+    const goal = input.task.trim();
+    if (!goal) throw new Error('Describe the job first.');
+    this.providers.get(input.providerId); // validate early
+    // Types and ranges are checked here for every caller; whether shell access may be
+    // turned on is the caller's decision (it needs the user's consent on this machine).
+    const settings = validateSettings(input.settings, { allowShell: true });
+    const teamSize = validateTeamSize(input.teamSize);
+    const id = newRunId();
+    const run = this.store.createRun({
+      id,
+      title: goal.split('\n')[0].slice(0, 60),
+      task: goal,
+      providerId: input.providerId,
+      model: input.model ?? null,
+      workspace: join(this.home, 'runs', id),
+      settings,
+      status: 'planning',
+      // Planning holds the lease from the first moment, so no sweep mistakes it for abandoned.
+      owner: this.ownerId,
+    });
+    this.emit(run.id, 'run.created', { task: goal, providerId: run.providerId, ...(teamSize ? { teamSize } : {}) });
+    const planning = this.plan(run.id, teamSize);
+    if (input.wait === false) {
+      planning.catch(() => undefined);
+      return run;
+    }
+    await planning;
+    return this.store.getRun(run.id)!;
+  }
+
+  /**
+   * Plan a run again after its planning failed: a bad or missing key, a used-up limit, a
+   * CLI that wasn't signed in. The job, the provider and the settings are kept, so the
+   * person fixes the cause and tries again instead of typing the job again. Only a run
+   * that never got a team can be planned again. Like `createRun`, it takes the lease
+   * before planning, so the recovery sweep leaves it alone.
+   */
+  async replan(runId: string, opts: { wait?: boolean } = {}): Promise<Run> {
+    const run = this.mustRun(runId);
+    if (!canReplan(run, this.store.getAgents(runId, { includeRemoved: true }).length)) {
+      throw new Error('Only a run whose planning failed, and that has no team yet, can be planned again.');
+    }
+    this.providers.get(run.providerId); // the provider may have been removed since
+    if (!this.store.acquireLease(runId, this.ownerId, LEASE_STALE_MS)) throw new Error('Another Orchez process is working on this run.');
+    this.store.updateRun(runId, { status: 'planning', statusNote: null });
+    this.emit(runId, 'run.status', { status: 'planning', note: 'Planning again' });
+    const created = this.store.eventsAfter(runId, 0, 50).find((e) => e.type === 'run.created');
+    const teamSize = typeof created?.data.teamSize === 'number' ? created.data.teamSize : undefined;
+    const planning = this.plan(runId, teamSize);
+    if (opts.wait === false) {
+      planning.catch(() => undefined);
+      return this.store.getRun(runId)!;
+    }
+    await planning;
+    return this.store.getRun(runId)!;
+  }
+
+  private async plan(runId: string, teamSize?: number) {
+    const run = this.store.getRun(runId)!;
+    const ac = new AbortController();
+    this.planning.set(runId, ac);
+    // Heartbeats while planning; if another process declared the run dead, stop planning it.
+    const hb = setInterval(() => {
+      if (!this.store.heartbeat(runId, this.ownerId)) ac.abort();
+    }, 3000);
+    const stillMine = () => {
+      const r = this.store.getRun(runId);
+      return r?.status === 'planning' && r.owner === this.ownerId;
+    };
+    try {
+      await this.ws(run).init(run.task);
+      const provider = this.providers.get(run.providerId);
+      this.store.updateRun(runId, { statusNote: `Planning a team with ${provider.label}` });
+      const res = await planTeam(provider, run.task, {
+        teamSize,
+        model: run.model,
+        signal: ac.signal,
+        onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
+      });
+      if (!stillMine()) return;
+      await this.applyPlan(runId, res.plan);
+      for (const w of res.warnings) this.emit(runId, 'run.warning', { message: w });
+      this.store.updateRun(runId, {
+        title: res.plan.title || run.title,
+        status: 'draft',
+        statusNote: 'Review the team, then start the run.',
+      });
+      this.emit(runId, 'run.planned', { agents: res.plan.agents.length, tasks: res.plan.tasks.length, fallback: res.fallback });
+      this.emit(runId, 'run.status', { status: 'draft' });
+    } catch (err) {
+      if (!stillMine()) return;
+      // The run is left "failed" with the reason, and can be planned again once that is fixed
+      // (`replan`): nothing was built yet, so there is nothing to pause or resume.
+      const msg = this.shuttingDown
+        ? 'Orchez shut down before the team was planned. Plan it again, or start a new run.'
+        : `Planning failed: ${(err as Error).message}`;
+      this.store.updateRun(runId, { status: 'failed', statusNote: msg });
+      this.emit(runId, 'run.status', { status: 'failed', note: msg });
+      throw err;
+    } finally {
+      clearInterval(hb);
+      this.planning.delete(runId);
+      this.store.releaseLease(runId, this.ownerId);
+    }
+  }
+
+  private async applyPlan(runId: string, plan: TeamPlan) {
+    const run = this.store.getRun(runId)!;
+    const team = plan.agents.map((a) => ({ id: a.id, name: a.name, role: a.role }));
+    for (const bp of plan.agents) {
+      const agent = this.store.addAgent({
+        runId,
+        id: bp.id,
+        name: bp.name,
+        role: bp.role,
+        prompt: renderPrompt(bp, run.task, team),
+        providerId: null,
+        model: null,
+      });
+      this.emit(runId, 'agent.added', { name: agent.name, role: agent.role }, { agentId: agent.id });
+    }
+    const ids: string[] = [];
+    for (const t of plan.tasks) {
+      const task = this.store.addTask({
+        runId,
+        title: t.title,
+        description: t.description,
+        assignee: t.assignee,
+        reviewer: t.reviewer ?? null,
+        dependsOn: (t.dependsOn ?? []).map((n) => ids[n - 1]).filter(Boolean),
+        createdBy: 'planner',
+      });
+      ids.push(task.id);
+      this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee }, { taskId: task.id });
+    }
+    await this.syncTeamFolder(runId, 'Team proposed by the planner');
+  }
+
+  /** Mirror the job cards into `.team/` in the run's repo, so every edit is a git diff. */
+  async syncTeamFolder(runId: string, message: string) {
+    const run = this.store.getRun(runId)!;
+    const agents = this.store.getAgents(runId, { includeRemoved: true });
+    const active = agents.filter((a) => a.status !== 'removed');
+    const roster = [
+      `# Team`,
+      '',
+      `Job: ${run.task.split('\n')[0]}`,
+      '',
+      ...active.map((a) => `- **${a.name}** (\`${a.id}\`, rev ${a.rev}): ${a.role}`),
+      '',
+    ].join('\n');
+    await this.lock(runId).run(() =>
+      this.ws(run).commitToMain(
+        [
+          { path: '.team/team.md', content: roster },
+          ...agents.map((a) => ({ path: `.team/agents/${a.id}.md`, content: a.status === 'removed' ? null : toCardFile(a) })),
+        ],
+        message,
+      ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Editing the team (before or during a run)
+
+  /**
+   * Edit an agent. With `expectRev`, the edit is refused if the card changed since the
+   * caller read it (another window or the CLI saved in between), instead of overwriting.
+   */
+  async updateAgent(
+    runId: string,
+    agentId: string,
+    patch: Partial<Pick<Agent, 'name' | 'role' | 'prompt' | 'providerId' | 'model'>>,
+    opts: { expectRev?: number } = {},
+  ) {
+    const before = this.mustAgent(runId, agentId);
+    if (opts.expectRev !== undefined && opts.expectRev !== before.rev) {
+      throw new Error(`${before.name}'s job card was changed elsewhere since you opened it (now rev ${before.rev}). Reopen it to see the latest, then edit again.`);
+    }
+    if (patch.providerId) this.providers.get(patch.providerId);
+    const changed = Object.entries(patch).filter(([k, v]) => v !== undefined && (before as unknown as Record<string, unknown>)[k] !== v);
+    if (!changed.length) return before;
+    const agent = this.store.updateAgent(runId, agentId, { ...patch, rev: before.rev + 1 });
+    this.emit(
+      runId,
+      'agent.updated',
+      { fields: changed.map(([k]) => k), rev: agent.rev, appliesAt: agent.status === 'working' ? 'next turn' : 'now' },
+      { agentId },
+    );
+    await this.syncTeamFolder(runId, `Edit ${agent.name}'s job card (rev ${agent.rev})`);
+    this.wake(runId);
+    return agent;
+  }
+
+  async addAgent(runId: string, input: { name: string; role?: string; prompt?: string; providerId?: string | null }) {
+    const run = this.mustRun(runId);
+    const existing = this.store.getAgents(runId, { includeRemoved: true });
+    let id = slugify(input.name);
+    const base = id;
+    for (let i = 2; existing.some((a) => a.id === id); i++) id = `${base}-${i}`;
+    const role = input.role?.trim() || `Helps with ${input.name.toLowerCase()}.`;
+    const team = [...existing.filter((a) => a.status !== 'removed'), { id, name: input.name, role }];
+    const prompt =
+      input.prompt ??
+      renderPrompt(
+        {
+          id,
+          name: input.name,
+          role,
+          why: 'Added by you.',
+          responsibilities: [role],
+          rules: ['Stay within your area; ask teammates before changing their files.'],
+          handoffs: ['Report to the reviewer when a task is finished.'],
+          reviewCriteria: ['The task description is fully covered.'],
+        },
+        run.task,
+        team,
+      );
+    const agent = this.store.addAgent({ runId, id, name: input.name, role, prompt, providerId: input.providerId ?? null, model: null });
+    this.emit(runId, 'agent.added', { name: agent.name, role: agent.role, by: 'user' }, { agentId: id });
+    await this.syncTeamFolder(runId, `Add ${agent.name} to the team`);
+    this.wake(runId);
+    return agent;
+  }
+
+  /** Remove an agent. Its open tasks move to the teammate with the least work. */
+  async removeAgent(runId: string, agentId: string) {
+    const agent = this.mustAgent(runId, agentId);
+    const working = agent.status === 'working';
+    // If the agent is mid-turn here, stop it. If the run is driven by another process, that
+    // process sees the agent marked removed in the database and stops the turn itself.
+    this.aborts.get(runId)?.get(agentId)?.abort();
+    this.store.updateAgent(runId, agentId, { status: 'removed', currentTaskId: null });
+    const remaining = this.store.getAgents(runId);
+    const load = (id: string) => this.store.getTasks(runId).filter((t) => t.assignee === id && t.status !== 'done').length;
+    const moved: string[] = [];
+    for (const t of this.store.getTasks(runId)) {
+      if (t.status === 'done') continue;
+      const patch: Partial<Task> = {};
+      if (t.assignee === agentId) {
+        const heir = remaining.filter((a) => a.id !== t.reviewer).sort((a, b) => load(a.id) - load(b.id))[0] ?? remaining[0];
+        patch.assignee = heir?.id ?? null;
+        if (t.status === 'doing') patch.status = 'todo';
+        moved.push(`${t.id} → ${heir?.name ?? 'nobody'}`);
+      }
+      if (t.reviewer === agentId) {
+        // Never approve by removal: hand the review to a teammate who didn't do the work,
+        // or, if there is nobody, to the user.
+        const author = patch.assignee ?? t.assignee;
+        const reviews = (id: string) => this.store.getTasks(runId).filter((x) => x.reviewer === id && x.status !== 'done').length;
+        const sub = remaining.filter((a) => a.id !== author).sort((a, b) => reviews(a.id) - reviews(b.id))[0];
+        patch.reviewer = sub?.id ?? null;
+        if (!sub && t.status === 'review') {
+          patch.status = 'blocked';
+          patch.note = `Needs a reviewer: ${agent.name} was removed and nobody else on the team can review it. Add a teammate, or check it yourself and mark it done.`;
+        }
+        moved.push(`review of ${t.id} → ${sub?.name ?? 'you'}`);
+      }
+      if (Object.keys(patch).length) {
+        const nt = this.store.updateTask(runId, t.id, patch);
+        this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, reason: `${agent.name} was removed` }, { taskId: t.id });
+      }
+    }
+    this.emit(runId, 'agent.removed', { name: agent.name, moved }, { agentId });
+    // A running turn removes the folder itself once it has ended; never pull it out from under one.
+    if (!working) await this.lock(runId).run(() => this.ws(this.mustRun(runId)).removeWorktree(agentId)).catch(() => undefined);
+    await this.syncTeamFolder(runId, `Remove ${agent.name} from the team`);
+    this.wake(runId);
+  }
+
+  /** Owners and reviewers must be on the team, and nobody reviews their own work. */
+  private checkPeople(runId: string, assignee: string | null | undefined, reviewer: string | null | undefined) {
+    for (const id of [assignee, reviewer]) {
+      if (id && !this.store.getAgent(runId, id)) throw new Error(`There is no agent "${id}" in this run.`);
+    }
+    if (assignee && reviewer && assignee === reviewer) throw new Error("An agent can't review its own work. Pick another reviewer.");
+  }
+
+  addTask(runId: string, input: { title: string; description?: string; assignee?: string | null; reviewer?: string | null; dependsOn?: string[] }) {
+    this.mustRun(runId);
+    this.checkPeople(runId, input.assignee, input.reviewer);
+    const task = this.store.addTask({
+      runId,
+      title: input.title,
+      description: input.description ?? '',
+      assignee: input.assignee ?? null,
+      reviewer: input.reviewer ?? null,
+      dependsOn: input.dependsOn ?? [],
+      createdBy: 'user',
+    });
+    this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee, by: 'user' }, { taskId: task.id });
+    this.wake(runId);
+    return task;
+  }
+
+  updateTask(runId: string, taskId: string, patch: Partial<Pick<Task, 'title' | 'description' | 'assignee' | 'reviewer' | 'status' | 'note'>>) {
+    const t = this.store.getTask(runId, taskId);
+    if (!t) throw new Error(`No task ${taskId}`);
+    // "Working" means an agent's turn is running; nothing would ever run it if set by hand.
+    if (patch.status === 'doing' && t.status !== 'doing') {
+      throw new Error(`${taskId} moves to Working when its owner picks it up. Set it to To do instead.`);
+    }
+    const reviewer = patch.reviewer !== undefined ? patch.reviewer : t.reviewer;
+    if (patch.assignee !== undefined || patch.reviewer !== undefined) {
+      this.checkPeople(runId, patch.assignee !== undefined ? patch.assignee : t.assignee, reviewer);
+    }
+    if (patch.status === 'review' && (!reviewer || !this.store.getAgent(runId, reviewer))) {
+      throw new Error(`${taskId} has no reviewer. Pick a reviewer first, or mark it done.`);
+    }
+    // Retrying a blocked task resets its review counter.
+    const extra: Partial<Task> = patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {};
+    const nt = this.store.updateTask(runId, taskId, { ...patch, ...extra });
+    this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user' }, { taskId });
+    this.wake(runId);
+    return nt;
+  }
+
+  postMessage(runId: string, input: { to: string; body: string; from?: string }) {
+    this.mustRun(runId);
+    const msg = this.store.addMessage({ runId, from: input.from ?? 'user', to: input.to || 'all', body: input.body });
+    this.emit(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body });
+    this.wake(runId);
+    return msg;
+  }
+
+  /** Change a run's settings (validated); open windows hear about it through a run.updated event. */
+  updateSettings(runId: string, patch: unknown, opts: { allowShell: boolean }): Run {
+    const run = this.mustRun(runId);
+    const next = { ...run.settings, ...validateSettings(patch, opts) };
+    const r = this.store.updateRun(runId, { settings: next });
+    this.emit(runId, 'run.updated', { settings: next });
+    this.wake(runId);
+    return r;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Run control
+
+  start(runId: string): Promise<void> {
+    const run = this.mustRun(runId);
+    if (canReplan(run, this.store.getAgents(runId, { includeRemoved: true }).length)) {
+      throw new Error('Planning failed for this run, so there is no team to start yet. Plan it again first.');
+    }
+    if (!['draft', 'paused', 'stopped', 'running', 'done'].includes(run.status)) {
+      throw new Error(`Cannot start a run that is ${run.status}.`);
+    }
+    if (run.status === 'done' && this.store.getTasks(runId).every((t) => t.status === 'done')) {
+      throw new Error('Every task is already done. Add a task to keep going.');
+    }
+    if (run.status !== 'running') {
+      // a fresh budget after a stop, so "continue" means continue
+      const settings = run.status === 'stopped' && run.turnsUsed >= run.settings.maxTurns ? { ...run.settings, maxTurns: run.turnsUsed + run.settings.maxTurns } : undefined;
+      this.store.updateRun(runId, { status: 'running', statusNote: null, ...(settings ? { settings } : {}) });
+      this.emit(runId, 'run.status', { status: 'running' });
+    }
+    return this.ensureLoop(runId);
+  }
+
+  pause(runId: string) {
+    const run = this.mustRun(runId);
+    if (run.status !== 'running') return run;
+    const r = this.store.updateRun(runId, { status: 'paused', statusNote: PAUSING_NOTE });
+    this.emit(runId, 'run.status', { status: 'paused', by: 'user' });
+    this.wake(runId);
+    return r;
+  }
+
+  resume(runId: string) {
+    return this.start(runId);
+  }
+
+  /** Stop now: running turns are interrupted; their partial work stays in their worktrees. */
+  stop(runId: string) {
+    this.mustRun(runId);
+    const r = this.store.updateRun(runId, { status: 'stopped', statusNote: 'Stopped by you.' });
+    for (const ac of this.aborts.get(runId)?.values() ?? []) ac.abort();
+    this.emit(runId, 'run.status', { status: 'stopped', by: 'user' });
+    this.wake(runId);
+    return r;
+  }
+
+  /**
+   * Delete a run: its rows and its folder. A run that is running or being planned, or
+   * whose loop is still finishing its last turns, must be stopped first.
+   */
+  deleteRun(runId: string): { folderRemoved: boolean } {
+    const run = this.mustRun(runId);
+    if (run.status === 'running' || run.status === 'planning') throw new Error('Stop the run before deleting it.');
+    const held = run.owner && run.heartbeatAt && Date.now() - run.heartbeatAt < LEASE_STALE_MS && !leaseOwnerIsDead(run.owner);
+    if (this.loops.has(runId) || held) throw new Error('Stop the run before deleting it: agents are still finishing their last step.');
+    for (const p of this.store.processes(runId)) if (isRecordedProcess(p)) killGroupSync(p.pid);
+    // Only ever delete the folder Orchez made for this run.
+    const expected = resolve(this.home, 'runs', runId);
+    const folderRemoved = resolve(run.workspace) === expected && existsSync(expected);
+    if (folderRemoved) rmSync(expected, { recursive: true, force: true });
+    this.store.deleteRun(runId);
+    this.locks.delete(runId);
+    return { folderRemoved };
+  }
+
+  /** Resolves when the run's loop (if any) in this process has exited. */
+  async waitForLoop(runId: string) {
+    await this.loops.get(runId);
+  }
+
+  /**
+   * After a crash or restart: take over every run that was running and whose previous
+   * owner has stopped sending heartbeats. A run still being planned is left alone unless
+   * its planner's lease has gone stale.
+   */
+  recover(): string[] {
+    const resumed: string[] = [];
+    for (const run of this.store.listRuns()) {
+      if (run.status === 'planning') {
+        if (this.planning.has(run.id)) continue;
+        const stale = !run.owner || !run.heartbeatAt || Date.now() - run.heartbeatAt > LEASE_STALE_MS || leaseOwnerIsDead(run.owner);
+        if (stale) {
+          const note = 'Planning was interrupted. Plan it again, or start a new run.';
+          this.store.updateRun(run.id, { status: 'failed', statusNote: note });
+          this.emit(run.id, 'run.status', { status: 'failed', note });
+        }
+        continue;
+      }
+      if (run.status !== 'running' || this.loops.has(run.id)) continue;
+      if (!this.takeLease(run.id)) continue;
+      this.ensureLoop(run.id, { recovered: true }).catch(() => undefined);
+      resumed.push(run.id);
+    }
+    return resumed;
+  }
+
+  /**
+   * We hold the lease and no loop of ours drives the run, so anything still marked as in
+   * flight was left by a process that died or lost the run: stop its agent processes, put
+   * interrupted tasks back and mark its agents idle. Returns the interrupted task ids.
+   */
+  private adopt(runId: string): string[] {
+    for (const p of this.store.processes(runId)) {
+      if (isRecordedProcess(p)) {
+        const name = this.store.getAgent(runId, p.agentId)?.name ?? p.agentId;
+        if (!killGroupSync(p.pid)) {
+          throw new Error(`${name}'s agent process from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
+        }
+        this.emit(runId, 'run.warning', { message: `Stopped ${name}'s agent process left over from before (pid ${p.pid}).` }, { agentId: p.agentId });
+      }
+      this.store.clearProcess(runId, p.agentId, p.pid);
+    }
+    const interrupted: string[] = [];
+    for (const t of this.store.getTasks(runId)) {
+      if (t.status === 'doing') {
+        // A fix that was cut off goes back to "changes" with the reviewer's notes intact;
+        // first-time work goes back to the board.
+        const wasFix = this.store.lastTaskEvent(runId, t.id, 'turn.start')?.data.kind === 'fix';
+        this.store.updateTask(runId, t.id, wasFix ? { status: 'changes' } : { status: 'todo', note: 'Interrupted by a restart; starting this step again.' });
+        interrupted.push(t.id);
+      }
+    }
+    for (const a of this.store.getAgents(runId)) {
+      if (a.status === 'working') this.store.updateAgent(runId, a.id, { status: 'idle', currentTaskId: null });
+    }
+    return interrupted;
+  }
+
+  /** Stop every loop in this process (used on shutdown). Runs stay "running" so they resume next start. */
+  async shutdown() {
+    this.shuttingDown = true;
+    for (const ac of this.planning.values()) ac.abort();
+    for (const [runId, m] of this.aborts) {
+      for (const ac of m.values()) ac.abort();
+      this.wake(runId);
+    }
+    await Promise.allSettled([...this.loops.values()]);
+  }
+
+  private wake(runId: string) {
+    this.wakers.get(runId)?.();
+  }
+
+  private takeLease(runId: string): boolean {
+    const owner = this.store.getRun(runId)?.owner;
+    if (owner && owner !== this.ownerId && leaseOwnerIsDead(owner)) this.store.releaseLease(runId, owner);
+    return this.store.acquireLease(runId, this.ownerId);
+  }
+
+  private ensureLoop(runId: string, opts: { recovered?: boolean } = {}): Promise<void> {
+    const existing = this.loops.get(runId);
+    if (existing) return existing;
+    if (!this.takeLease(runId)) {
+      return Promise.reject(new Error('Another process is running this team. Stop it there, or wait a few seconds if it crashed.'));
+    }
+    let interrupted: string[];
+    try {
+      interrupted = this.adopt(runId);
+    } catch (err) {
+      this.store.releaseLease(runId, this.ownerId);
+      this.store.updateRun(runId, { status: 'paused', statusNote: (err as Error).message });
+      this.emit(runId, 'run.status', { status: 'paused', reason: 'error', note: (err as Error).message });
+      return Promise.reject(err);
+    }
+    if (opts.recovered || interrupted.length) this.emit(runId, 'run.recovered', { interrupted });
+    const p = this.loop(runId).finally(() => {
+      this.loops.delete(runId);
+      this.store.releaseLease(runId, this.ownerId);
+    });
+    this.loops.set(runId, p);
+    return p;
+  }
+
+  private async loop(runId: string) {
+    const inflight = new Map<string, Promise<void>>();
+    const controllers = new Map<string, AbortController>();
+    this.aborts.set(runId, controllers);
+    // Losing the lease (another process took the run after our heartbeat went stale, e.g.
+    // after a laptop sleep) stops every turn here at once; the new owner redoes them.
+    let lost = false;
+    const loseRun = () => {
+      lost = true;
+      for (const ac of controllers.values()) ac.abort();
+      this.wake(runId);
+    };
+    const hb = setInterval(() => {
+      if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
+    }, 3000);
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId };
+    try {
+      await this.removeLeftoverWorktrees(runId);
+      while (!this.shuttingDown && !lost) {
+        if (!this.store.ownsRun(runId, this.ownerId)) {
+          loseRun();
+          break;
+        }
+        const run = this.store.getRun(runId);
+        if (!run || run.status !== 'running') break;
+        const tasks = this.store.getTasks(runId);
+        const agents = this.store.getAgents(runId);
+
+        if (tasks.length && tasks.every((t) => t.status === 'done')) {
+          if (!inflight.size) {
+            this.store.updateRun(runId, { status: 'done', statusNote: 'Every task on the board is done.' });
+            this.emit(runId, 'run.status', { status: 'done' });
+            break;
+          }
+        } else {
+          const budgetLeft = run.settings.maxTurns - run.turnsUsed - inflight.size;
+          const capacity = Math.min(run.settings.parallel - inflight.size, budgetLeft);
+          let picks = capacity > 0 ? pickWork(tasks, agents, new Set(inflight.keys())).slice(0, capacity) : [];
+          if (picks.length) {
+            // Don't spend a turn while the user has unsaved edits in main/: the merge would fail.
+            const dirty = await this.lock(runId).run(() => this.ws(run).mainChanges());
+            if (dirty.length) {
+              const note = dirtyMainNote(dirty);
+              this.store.updateRun(runId, { status: 'paused', statusNote: note });
+              this.emit(runId, 'run.status', { status: 'paused', reason: 'dirty', note });
+              break;
+            }
+            // The board may have changed while we waited for git: pick again from fresh state,
+            // with no await between picking and starting the turns.
+            const fresh = this.store.getRun(runId);
+            if (!fresh || fresh.status !== 'running' || !this.store.ownsRun(runId, this.ownerId)) continue;
+            const room = Math.min(fresh.settings.parallel - inflight.size, fresh.settings.maxTurns - fresh.turnsUsed - inflight.size);
+            picks = room > 0 ? pickWork(this.store.getTasks(runId), this.store.getAgents(runId), new Set(inflight.keys())).slice(0, room) : [];
+            if (!picks.length && !inflight.size) continue; // look again from the top with fresh state
+          }
+          if (picks.length) {
+            for (const pick of picks) {
+              const ac = new AbortController();
+              controllers.set(pick.agent.id, ac);
+              const p = runTurn(ctx, runId, pick, ac.signal).finally(() => {
+                inflight.delete(pick.agent.id);
+                controllers.delete(pick.agent.id);
+                this.wake(runId);
+              });
+              inflight.set(pick.agent.id, p);
+            }
+          }
+          if (!inflight.size) {
+            if (run.turnsUsed >= run.settings.maxTurns) {
+              this.store.updateRun(runId, {
+                status: 'stopped',
+                statusNote: `Used all ${run.settings.maxTurns} turns in the budget. Continue to give it more.`,
+              });
+              this.emit(runId, 'run.status', { status: 'stopped', reason: 'budget' });
+            } else {
+              const note = stallReason(tasks, agents);
+              this.store.updateRun(runId, { status: 'paused', statusNote: note });
+              this.emit(runId, 'run.status', { status: 'paused', reason: 'stalled', note });
+            }
+            break;
+          }
+        }
+        // Sleep until a turn finishes, the user changes something, or the poll interval passes
+        // (the poll catches changes made by another process, e.g. `pause` from the CLI).
+        await new Promise<void>((res) => {
+          const t = setTimeout(res, this.pollMs);
+          this.wakers.set(runId, () => {
+            clearTimeout(t);
+            res();
+          });
+        });
+        this.wakers.delete(runId);
+        const now = this.store.getRun(runId);
+        if (now?.status === 'stopped') for (const ac of controllers.values()) ac.abort();
+        // An agent removed by another process (the CLI, say): stop its turn here.
+        for (const [agentId, ac] of controllers) {
+          if (this.store.getAgent(runId, agentId)?.status === 'removed') ac.abort();
+        }
+      }
+    } finally {
+      await Promise.allSettled([...inflight.values()]);
+      const end = this.store.getRun(runId);
+      if (!lost && end?.owner === this.ownerId && end.status === 'paused' && end.statusNote === PAUSING_NOTE) {
+        this.store.updateRun(runId, { statusNote: 'Paused by you. Nobody is working; resume when ready.' });
+      }
+      clearInterval(hb);
+      this.aborts.delete(runId);
+    }
+  }
+
+  /** Worktrees of removed agents whose turn was cut off by a crash. */
+  private async removeLeftoverWorktrees(runId: string) {
+    const run = this.mustRun(runId);
+    for (const a of this.store.getAgents(runId, { includeRemoved: true })) {
+      if (a.status !== 'removed') continue;
+      await this.lock(runId)
+        .run(() => this.ws(run).removeWorktree(a.id))
+        .catch(() => undefined);
+    }
+  }
+
+  private mustRun(runId: string): Run {
+    const r = this.store.getRun(runId);
+    if (!r) throw new Error(`No run ${runId}`);
+    return r;
+  }
+
+  private mustAgent(runId: string, agentId: string): Agent {
+    const a = this.store.getAgent(runId, agentId);
+    if (!a || a.status === 'removed') throw new Error(`No agent ${agentId} in run ${runId}`);
+    return a;
+  }
+}
+
+/** A run can be planned again when planning failed before any team was written. */
+export function canReplan(run: Pick<Run, 'status'>, agentCount: number): boolean {
+  return run.status === 'failed' && agentCount === 0;
+}

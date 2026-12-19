@@ -1,0 +1,101 @@
+{
+  "about": "What the fake `agy` replays. Shapes come from the official headless docs; where the docs give no wording, the fixture says so in `assumed`. {{CWD}} becomes the working directory, {{REPORT}} a valid Orchez report (both are JSON-escaped inside JSON lines). `exit` is the exit code; `writes` are files created in the working directory; `hang` keeps the process alive; `spawnChild` starts a grandchild that must die with it.",
+  "sources": {
+    "headless": "https://antigravity.google/docs/cli/headless (stream-json events, json envelope, status values, exit codes, unknown-model example, soft-denied permissions)",
+    "reference": "https://antigravity.google/docs/cli/reference (`agy login --status` exits 0 if signed in, 1 otherwise)",
+    "install": "https://antigravity.google/docs/install (GEMINI_API_KEY only with modelProvider gemini; startup error when it is missing)",
+    "issue76": "https://github.com/google-antigravity/antigravity-cli/issues/76 (RESOURCE_EXHAUSTED (429) quota errors; silent exit 0 before 1.1.1; `-p` takes the next argument)"
+  },
+  "login": {
+    "signed-in": { "source": "reference", "stdout": "Signed in\n", "exit": 0, "assumed": "only the exit code is documented" },
+    "signed-out": { "source": "reference", "stdout": "Not signed in\n", "exit": 1, "assumed": "only the exit code is documented" }
+  },
+  "scenarios": {
+    "success": {
+      "source": ["headless"],
+      "assumed": "write_to_file's parameter is called TargetFile; the docs only show run_command's CommandLine",
+      "writes": { "hello.txt": "hi\n" },
+      "stdout": [
+        "{\"event\":\"init\",\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[\"ask_permission\",\"run_command\",\"write_to_file\"],\"permission_mode\":\"request-review\"}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"step_index\":0,\"state\":\"DONE\",\"step_type\":\"user_input\"}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"step_index\":2,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"write_to_file\",\"duration_seconds\":0.04,\"tool_info\":{\"name\":\"write_to_file\",\"parameters\":{\"TargetFile\":\"{{CWD}}/hello.txt\"},\"output\":\"Created file\"}}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"step_index\":3,\"state\":\"ACTIVE\",\"step_type\":\"agent_response\",\"text_delta\":\"Wrote hello.txt.\\n\"}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"step_index\":3,\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"{{REPORT}}\\n\",\"duration_seconds\":6.28,\"usage\":{\"input_tokens\":10302,\"output_tokens\":582,\"thinking_tokens\":551,\"cache_read_tokens\":8113,\"total_tokens\":10884}}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"step_index\":4,\"state\":\"DONE\",\"step_type\":\"checkpoint\",\"duration_seconds\":0.53,\"usage\":{\"input_tokens\":116,\"output_tokens\":7,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":123}}}",
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"c3b66b04-872b-4fbe-a3a4-058a026ef20a\",\"status\":\"SUCCESS\",\"response\":\"Wrote hello.txt.\\n{{REPORT}}\\n\",\"duration_seconds\":6.88,\"num_turns\":1,\"usage\":{\"input_tokens\":10418,\"output_tokens\":589,\"thinking_tokens\":551,\"cache_read_tokens\":8113,\"total_tokens\":11007}}}"
+      ],
+      "exit": 0
+    },
+    "soft-denied": {
+      "source": ["headless"],
+      "assumed": "the stderr wording; the docs say the notice names the tool and how to allow it",
+      "stdout": [
+        "{\"event\":\"init\",\"conversation_id\":\"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[\"run_command\"],\"permission_mode\":\"request-review\"}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3\",\"step_index\":4,\"state\":\"DONE\",\"step_type\":\"tool\",\"tool_name\":\"run_command\",\"duration_seconds\":0.07,\"tool_info\":{\"name\":\"run_command\",\"parameters\":{\"CommandLine\":\"npm test\"},\"error\":{\"type\":\"PERMISSION_DENIED\",\"message\":\"run_command requires approval\"}}}}",
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"edb1c8c1-50ba-4f3f-87eb-412d0e9d47c3\",\"status\":\"SUCCESS\",\"response\":\"I could not run the tests.\\n{{REPORT}}\\n\",\"duration_seconds\":3.1,\"num_turns\":1,\"usage\":{\"input_tokens\":2000,\"output_tokens\":50,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":2050}}}"
+      ],
+      "stderr": "Permission denied: run_command(npm test) needs approval. Add \"command(npm)\" to permissions.allow in ~/.gemini/antigravity-cli/settings.json to allow it.\n",
+      "exit": 0
+    },
+    "not-signed-in": {
+      "source": ["headless"],
+      "assumed": "the full sentence; the docs only promise an `authentication required` error and a non-zero exit",
+      "stderr": "Error: authentication required. Run `agy` in an interactive terminal to sign in.\n",
+      "exit": 1
+    },
+    "quota": {
+      "source": ["headless", "issue76"],
+      "assumed": "the error text; issue #76 reports RESOURCE_EXHAUSTED (429) and since 1.1.1 failures set status ERROR with the reason",
+      "stdout": [
+        "{\"event\":\"init\",\"conversation_id\":\"9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[\"run_command\"],\"permission_mode\":\"request-review\"}}",
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"9ec58bfd-4d67-4f5e-83a5-9d907e9c6b1f\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"RESOURCE_EXHAUSTED (429): You have exhausted your quota for Gemini 3.1 Pro (High). Your quota resets in 4h12m.\",\"duration_seconds\":1.2,\"num_turns\":1,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":0}}}"
+      ],
+      "stderr": "RESOURCE_EXHAUSTED (429): You have exhausted your quota for Gemini 3.1 Pro (High). Your quota resets in 4h12m.\n",
+      "exit": 1
+    },
+    "unknown-model": {
+      "source": ["headless"],
+      "stdout": [
+        "{\"event\":\"result\",\"result\":{\"conversation_id\":\"\",\"status\":\"ERROR\",\"response\":\"\",\"error\":\"invalid model selection (--model \\\"does-not-exist-model\\\" --effort \\\"\\\"): model does-not-exist-model is not recognized as a known model or custom model in settings\\nAvailable models:\\n  Gemini 3.6 Flash (High)\\n  ...\",\"duration_seconds\":0,\"num_turns\":0,\"usage\":{\"input_tokens\":0,\"output_tokens\":0,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":0}}}"
+      ],
+      "exit": 1
+    },
+    "api-key-mode": {
+      "source": ["install"],
+      "assumed": "the wording; the docs say the CLI exits at startup reporting that GEMINI_API_KEY is not set",
+      "stderr": "Error: modelProvider is \"gemini\" but GEMINI_API_KEY is not set\n",
+      "exit": 1
+    },
+    "crash": {
+      "source": ["headless"],
+      "stdout": ["{\"event\":\"init\",\"conversation_id\":\"4fae3a70-409d-42a4-86ea-9de206a49ff4\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[],\"permission_mode\":\"request-review\"}}"],
+      "stderr": "panic: runtime error: invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x1029f4]\n",
+      "exit": 2
+    },
+    "malformed": {
+      "source": ["headless"],
+      "stdout": [
+        "{\"event\":\"init\",\"conversation_id\":\"4fae3a70-409d-42a4-86ea-9de206a49ff5\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[],\"permission_mode\":\"request-review\"}}",
+        "{\"event\":\"step_update\",\"step_update\":{\"conversation_id\":\"4fae3a70-409d"
+      ],
+      "exit": 0
+    },
+    "plain-text": {
+      "source": ["headless"],
+      "assumed": "an older CLI that ignores --output-format and prints the reply as text (the default format)",
+      "stdout": ["Wrote hello.txt.", "{{REPORT}}"],
+      "exit": 0
+    },
+    "silent": {
+      "source": ["issue76"],
+      "stdout": [],
+      "exit": 0
+    },
+    "hang": {
+      "source": ["headless"],
+      "stdout": ["{\"event\":\"init\",\"conversation_id\":\"4fae3a70-409d-42a4-86ea-9de206a49ff6\",\"init\":{\"cwd\":\"{{CWD}}\",\"tools\":[],\"permission_mode\":\"request-review\"}}"],
+      "hang": true,
+      "spawnChild": true
+    }
+  }
+}

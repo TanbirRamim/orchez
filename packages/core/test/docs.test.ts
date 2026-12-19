@@ -1,0 +1,46 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+
+const read = (p: string) => readFileSync(fileURLToPath(new URL(`../../../${p}`, import.meta.url)), 'utf8');
+
+test('the README is honest about --allow-shell: agents can run any command, not only in their worktree', () => {
+  const readme = read('README.md');
+  assert.doesNotMatch(readme, /in their worktree/i);
+  assert.match(readme, /--allow-shell/);
+  assert.match(readme, /any command on your computer/i);
+});
+
+test('the README and DECISIONS have no notes about one particular machine', () => {
+  for (const f of ['README.md', 'DECISIONS.md']) {
+    const text = read(f);
+    assert.doesNotMatch(text, /xcode/i, f);
+    assert.doesNotMatch(text, /\bthis mac\b|dev machine|isn't installed here|installs\/node\/22\.14\.0/i, f);
+  }
+});
+
+test('the repo is MIT licensed in the LICENSE file and in every package.json, with links back to the repo', () => {
+  const license = read('LICENSE');
+  assert.match(license, /^MIT License/);
+  assert.match(license, /Copyright \(c\) 2026 Tanbir Hossain Ramim/);
+  assert.match(license, /THE SOFTWARE IS PROVIDED "AS IS"/);
+  for (const f of ['package.json', 'packages/core/package.json', 'apps/cli/package.json', 'apps/daemon/package.json', 'apps/web/package.json']) {
+    const pkg = JSON.parse(read(f));
+    assert.equal(pkg.license, 'MIT', f);
+    assert.equal(pkg.homepage, 'https://orchez.tanbirramim.com', f);
+    assert.match(pkg.repository?.url ?? '', /github\.com\/TanbirRamim\/orchez\.git$/, f);
+    assert.equal(pkg.bugs?.url, 'https://github.com/TanbirRamim/orchez/issues', f);
+  }
+});
+
+test('the Quick start begins with the clone, says how to get pnpm, and names the pnpm version Corepack should fetch', () => {
+  const readme = read('README.md');
+  const quick = readme.slice(readme.indexOf('## Quick start'), readme.indexOf('## The CLI'));
+  assert.match(quick, /git clone https:\/\/github\.com\/TanbirRamim\/orchez\ncd orchez\npnpm install\npnpm start/);
+  assert.match(quick, /corepack enable/);
+  // `corepack enable` must work with the Corepack that ships with Node 22.13+. Corepack 0.31
+  // (Node 22.14) can't start pnpm 12: it looks for bin/pnpm.cjs, which pnpm 12 no longer has.
+  // pnpm 10 was checked from a fresh clone: install, the full test suite and pnpm start.
+  assert.match(JSON.parse(read('package.json')).packageManager ?? '', /^pnpm@10\.\d+\.\d+$/);
+});

@@ -1,0 +1,3 @@
+#!/usr/bin/env node
+// Fake `agy` for tests. See ../cli/fake-cli.mjs.
+import('../cli/fake-cli.mjs').then((m) => m.main('agy'));

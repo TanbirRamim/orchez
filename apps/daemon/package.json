@@ -1,0 +1,32 @@
+{
+  "name": "@orchez/daemon",
+  "version": "0.1.0",
+  "license": "MIT",
+  "author": "Tanbir Hossain Ramim",
+  "homepage": "https://orchez.tanbirramim.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanbirRamim/orchez.git",
+    "directory": "apps/daemon"
+  },
+  "bugs": {
+    "url": "https://github.com/TanbirRamim/orchez/issues"
+  },
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/server.ts"
+  },
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "dev": "tsx watch src/main.ts",
+    "test": "node --disable-warning=ExperimentalWarning --import tsx --test \"test/*.test.ts\"",
+    "typecheck": "tsc -p ."
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.13",
+    "@orchez/core": "workspace:*",
+    "hono": "^5.0.3",
+    "tsx": "^4.19.2"
+  }
+}

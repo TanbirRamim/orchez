@@ -1,0 +1,33 @@
+{
+  "name": "orchez-workspace",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Describe the job, meet your team: a local app that runs a small team of AI agents on a shared task board.",
+  "license": "MIT",
+  "author": "Tanbir Hossain Ramim",
+  "homepage": "https://orchez.tanbirramim.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanbirRamim/orchez.git"
+  },
+  "bugs": {
+    "url": "https://github.com/TanbirRamim/orchez/issues"
+  },
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "packageManager": "pnpm@10.34.10",
+  "scripts": {
+    "start": "pnpm --filter @orchez/web build && pnpm --filter @orchez/daemon start",
+    "dev": "pnpm --parallel --filter @orchez/daemon --filter @orchez/web dev",
+    "orchez": "pnpm --silent --filter @orchez/cli exec tsx src/main.ts",
+    "test": "pnpm -r test",
+    "typecheck": "pnpm -r typecheck"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

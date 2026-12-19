@@ -1,0 +1,204 @@
+# Orchez
+
+Orchestration made easy. Describe the job, meet your team.
+
+Website: https://orchez.tanbirramim.com
+
+You write what you want done. Orchez proposes a small team of AI agents and writes a job card for each one: what it is for, what it does, its rules, who it hands work to, and what "done" means. You can change any of that before the team starts and while it works. Then the agents pick up tasks from a shared board, send each other messages, review each other's work and fix what the reviewer asks for. Each agent works in its own git worktree, and finished work is merged into one result folder.
+
+Orchez does not promise a good result. What it gives you is work you can see: who is doing what, what got reviewed, what was sent back and why. You can pause, step in with a message, edit someone's job card, add or remove an agent, and resume.
+
+## Status
+
+Early and local only. Milestone 1 is done: the engine, the CLI, a background daemon and a first web UI. See "Not done yet" below before you rely on anything.
+
+## Quick start
+
+You need Node 22.13 or newer (it uses the built-in `node:sqlite`), git, and pnpm. No pnpm? Run `corepack enable` once: Corepack comes with Node and fetches the pnpm version this repo asks for.
+
+```sh
+git clone https://github.com/TanbirRamim/orchez
+cd orchez
+pnpm install
+pnpm start          # builds the web UI and starts the daemon
+```
+
+There's no npm package yet, so `npx orchez` doesn't work; install from the repo as above.
+
+Open http://localhost:4317. Pick "Mock (offline demo, no AI)" to try it without spending anything, or Claude Code if you have it installed and signed in.
+
+Orchez calls `git` from the PATH. You can point it somewhere else with `ORCHEZ_GIT=/path/to/git`.
+
+## The CLI
+
+Everything in the UI also works from a terminal:
+
+```sh
+pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
+pnpm orchez runs
+pnpm orchez status <run>
+pnpm orchez log <run> --follow
+pnpm orchez card <run> <agent> --full
+pnpm orchez edit <run> <agent>        # opens the job card in $EDITOR
+pnpm orchez say <run> "Use plain CSS, no frameworks" --to <agent>
+pnpm orchez pause <run>
+pnpm orchez start <run>               # resume
+```
+
+`pnpm orchez help` lists every command and option. In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops.
+
+The CLI and the daemon share one SQLite database in `~/.orchez` (set `ORCHEZ_HOME` to move it), so a run started in the terminal shows up live in the browser, and the other way round. Only one process drives a run at a time. If that process dies, the next one to look at the run takes it over.
+
+## Where the work goes
+
+Each run gets a folder in `~/.orchez/runs/<run>/`:
+
+- `main/` is the merged result. This is the folder to open. Look, but don't edit files there while the team is working: Orchez merges into it, so it pauses the run if it finds unsaved changes and tells you which files. Copy the folder if you want to change things.
+- `main/.team/agents/<agent>.md` is each agent's job card, with the same frontmatter Claude Code uses for agent files plus a `rev` number.
+- `worktrees/<agent>/` is where each agent works, on its own branch.
+
+The run's git history shows every agent's commits and every merge.
+
+## Which AI it uses
+
+| Provider | How you pay | State |
+|---|---|---|
+| Claude Code (`claude -p`) | your Claude subscription | works, tested end to end |
+| Codex (`codex exec`) | your ChatGPT plan | built from the official docs and tested against a fake `codex`; never run against the real CLI (marked experimental) |
+| Antigravity (`agy`) | your Google AI plan | built from the official docs and tested against a fake `agy`; never run against the real CLI (marked experimental) |
+| Ollama | free, local | written and unit-tested with faked HTTP replies; not tried against a real Ollama (marked experimental) |
+| Anthropic API (`anthropic`) | your API key | built on the official SDK; tested against a local fake API, not yet on a paid run (marked experimental) |
+| OpenAI API (`openai`) | your API key | same |
+| Google Gemini API (`google`) | your API key | same |
+| OpenRouter (`openrouter`) | your API key | same |
+| Nebius Token Factory (`nebius`) | your API key | same |
+| Any OpenAI-compatible server (`openai-compatible`) | your key, or none for local servers | same |
+| Mock | nothing | deterministic fake team, used by the tests and for demos |
+
+### API keys
+
+Set the key in the environment Orchez runs in, then start it:
+
+```sh
+export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, NEBIUS_API_KEY
+pnpm start
+```
+
+| Provider | Key | Default model | Change the model |
+|---|---|---|---|
+| Anthropic | `ANTHROPIC_API_KEY` | `claude-sonnet-5-5` | `ORCHEZ_ANTHROPIC_MODEL` |
+| OpenAI | `OPENAI_API_KEY` | `gpt-6.2-sol` | `ORCHEZ_OPENAI_MODEL` |
+| Google Gemini | `GEMINI_API_KEY` or `GOOGLE_API_KEY` | `gemini-3.8-flash` | `ORCHEZ_GEMINI_MODEL` |
+| OpenRouter | `OPENROUTER_API_KEY` | `openrouter/auto` | `ORCHEZ_OPENROUTER_MODEL` |
+| Nebius Token Factory | `NEBIUS_API_KEY` | `meta-llama/Llama-3.3-70B-Instruct` | `ORCHEZ_NEBIUS_MODEL` |
+| OpenAI-compatible | `ORCHEZ_OPENAI_COMPAT_API_KEY` (optional) plus `ORCHEZ_OPENAI_COMPAT_BASE_URL` | none, you name one | `ORCHEZ_OPENAI_COMPAT_MODEL` |
+
+You can also type a model in the box next to the provider picker, or pass `--model` on the CLI. Once a key is set, the provider shows up in the picker. "Test connection" in the provider list, or `pnpm orchez providers --test`, checks the key with a free request that generates no tokens.
+
+Orchez never stores keys: not in its database, not in `~/.orchez`, not in logs. Error messages are scrubbed of anything key-shaped. A rate limit or server error is retried up to 3 times with backoff, and the feed says so. Anything else pauses the run with a sentence saying what went wrong. Keeping a key in an environment variable has risks; [DECISIONS.md](DECISIONS.md#api-keys-where-they-live-and-the-risks) lists them.
+
+### Subscriptions: the rules Orchez keeps
+
+Orchez only uses a subscription by running the official CLI that you installed and signed in to yourself. It never reads, copies or reuses login tokens, and it never calls a vendor's API with your subscription.
+
+For Claude Code that means:
+
+- It runs `claude -p` with your normal login. It never passes `--bare`, because that ignores the subscription login.
+- It removes `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` from the child's environment, so a stray key can't quietly bill an API account instead.
+- Agents get `--safe-mode`, `--strict-mcp-config` and `--no-session-persistence`, and file tools only (Read, Write, Edit, Glob, Grep), confined to their worktree by `--restricted`. Planning calls get no tools at all.
+- The status screen shows only "Signed in with subscription", never your email.
+
+For Codex:
+
+- It runs `codex exec --json` with your saved ChatGPT login. It never passes an API key, `--yolo`, `--dangerously-bypass-approvals-and-sandbox` or `danger-full-access`.
+- It removes `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from the child's environment, because `codex exec` prefers `CODEX_API_KEY` over your ChatGPT login.
+- Agents run with `--sandbox workspace-write` (writes only inside the agent's folder, no network) and `approval_policy="never"`, because exec mode can't ask you anything. Shell commands are switched off (`features.shell_tool=false`) unless you pass `--allow-shell`. Planning calls use `--sandbox read-only`.
+- `--ignore-user-config` keeps your own MCP servers, profiles and model provider out of agent turns. Codex still signs in from `~/.codex` as usual.
+- If `codex login status` says you're signed in with an API key, the provider list says so: those runs bill your OpenAI API account, not your plan.
+
+For Antigravity:
+
+- It runs `agy --output-format stream-json --input-format stream-json` with your cached Google sign-in, and sends the job card and briefing on stdin, not as an argument that other users could read with `ps`. It never passes `--dangerously-skip-permissions`.
+- Agents run in `--mode accept-edits`: file edits in the agent's folder are allowed, commands are not. With `--allow-shell` it uses `--mode auto --sandbox`, so commands run in Antigravity's terminal sandbox.
+- It removes `GEMINI_API_KEY` from the child's environment. If your Antigravity settings say `modelProvider: "gemini"`, the run pauses and tells you, instead of billing the Gemini API.
+
+Both are killed as a whole process group when you stop a run or a turn times out, so commands they started stop too. A planning call runs in an empty temporary folder, never in the folder Orchez was started from.
+
+The provider list shows each subscription CLI as "Signed in", "Not signed in" or "Not installed", with the steps to set it up and a "Check again" button. `pnpm orchez providers` prints the same steps.
+
+### Shell access (`--allow-shell`)
+
+Shell access is off by default. With it off, Claude Code agents can only read and write files in their own worktree. Turning it on gives them the `Bash` tool, and that is not confined: **agents can run any command on your computer, with your permissions.** That includes deleting files, using your network and reading anything your account can read. Turn it on only for jobs you would let a stranger run in your terminal.
+
+- In the CLI, `--allow-shell` asks you to type "yes" (or pass `-y` too).
+- The daemon refuses shell access over its API unless you started it with `pnpm start --allow-shell`. A web page or a script can't turn it on by itself.
+- Codex and Antigravity (both experimental) follow the same setting. With it off, Codex's shell tool is switched off and Antigravity runs in a mode that refuses commands. With it on, their commands run inside the vendor's own sandbox (for Codex: writes only in the agent's folder, no network), which is tighter than Claude Code's Bash.
+
+## How a run works
+
+1. **Plan.** The planner asks the AI for a team and 3 to 8 tasks as JSON. If the reply can't be used after two tries, Orchez falls back to a simple builder and reviewer plan and tells you.
+2. **Pick work.** Each round the scheduler hands out reviews first, then fixes, then new tasks whose dependencies are done, up to the parallel limit.
+3. **Turn.** The agent gets its job card as the system prompt and a briefing with its task, the board, its unread messages and the files. It ends with a short JSON report: what it did, messages to send, and a verdict if it was reviewing.
+4. **Merge.** Its worktree is committed and merged into `main`. If the merge conflicts, the merge is aborted and the task goes back to the agent, who resolves it from its own worktree.
+5. **Review.** A finished task with a reviewer goes to review. "Changes" sends it back with the notes. After too many rounds (2 by default) it goes to "Needs you" on the board.
+6. **Stop.** The run ends when every task is done, the turn budget runs out (you can give it more), or you pause or stop it.
+
+When an AI call fails, crashes or times out, the task is put back and the run pauses with a note saying what happened. The API-key providers retry a rate limit or a server error up to 3 times, and the feed shows each retry. Nothing else is retried behind your back.
+
+If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), the run shows the reason and a **Plan again** button. Fix the cause, then plan the same job again without typing it out again. In the terminal, `orchez start <run>` does the same.
+
+## Tests
+
+```sh
+pnpm test         # 252 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm typecheck
+```
+
+The API-key providers run through their real SDKs against a scripted HTTP server on 127.0.0.1, with replies copied from each vendor's docs (the doc URL is in each fixture). Every provider is checked for a streamed success, a bad key, 429 then success, repeated 5xx, a hung request, a stream that goes silent, stop mid-request, malformed JSON, a context-length error, an empty reply and a reply cut off at the output limit.
+
+Codex and Antigravity run against fake `codex` and `agy` scripts that are put on the PATH, so Orchez finds and starts them exactly as it would the real ones. They replay transcripts copied from each vendor's docs and, for Codex, from its open-source event types; every fixture names its source, and the few places where the docs give no exact wording are marked as assumed (`packages/core/test/fixtures/cli/`). Each one is checked for success, not signed in, a used-up plan, a crash, a hang past the timeout, malformed output, stop mid-turn (including a CLI that ignores SIGTERM and a command it started that keeps running), and a full run through the engine.
+
+They cover the failure paths, not just the happy path: a provider that crashes, hangs past its timeout or returns broken output; the daemon killed with `kill -9` mid-run and restarted (the run picks up and finishes); two agents editing the same file at once; a job card edited while that agent is working; pause from a second process; stop in the middle of a turn; budget, blocked tasks and removing an agent with open work.
+
+The app's tests build the web app and drive it in headless Chrome. They are skipped if Chrome isn't installed; set `ORCHEZ_CHROME` to its path if it's somewhere unusual.
+
+### Real smoke test
+
+This one costs a little of your Claude usage, so it isn't part of `pnpm test`:
+
+```sh
+pnpm orchez run "Make a tic-tac-toe game in a single index.html file (HTML, CSS and JS inline). Two players take turns, show whose turn it is, detect wins and draws, and have a restart button." --provider claude-cli --model sonnet --max-turns 16 -y
+```
+
+The last real run planned three agents and six tasks and finished in 11 turns, about two minutes. To check a result like that one, `scripts/smoke/check-tictactoe.mjs` plays the game in jsdom. It expects the element names that run used (`.cell`, `#status`, `#restart`), so a new run may need small changes to the script:
+
+```sh
+npm i --no-save jsdom
+node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
+```
+
+## Not done yet
+
+- The API-key providers have not done a paid run yet. Their request URLs and key handling were checked against the live services with fake keys (a free 401), but no real reply has come back from any of them. Ollama has never been run against a real Ollama.
+- Codex and Antigravity have never run a real turn. Every `codex exec` flag the adapter passes exists in Codex 0.160.0 (checked with `codex exec --help`), and its sign-in check works against a real, signed-in Codex, but no job has run on it yet. Antigravity hasn't been tried at all. Both stay marked "Experimental" until a real run passes. Things only a real run can confirm:
+  - Codex: that `-c features.shell_tool=false` is honoured by `codex exec` (the docs list it for agent files). If it isn't, agents can still run commands, but only inside Codex's sandbox, which keeps writes in the agent's folder and has no network. Also the exact wording of errors that aren't in its source code.
+  - Antigravity: that it reads the job card from stdin as its headless docs describe (`--input-format stream-json`), the parameter names of its file tools (the docs only show `run_command`), the wording of its sign-in, quota and permission messages (the docs promise them but don't quote them), and whether a worktree counts as a trusted workspace without a prompt.
+  - Antigravity: if a CLI prints plain text instead of JSON events, Orchez uses that text as the reply. An exit with no output at all is treated as a failure, because before version 1.1.1 that is how a failed request (often a used-up quota) looked.
+  - Antigravity's `auto` mode needs its terminal sandbox and a personal account. Where it isn't available, the CLI falls back to its default mode, and with `--allow-shell` file edits may then be refused.
+- Claude Code agents can't run code or open a browser unless you pass `--allow-shell`, so their reviews are code reading only. They say so in their reports. There's no sandbox yet that lets them run code safely.
+- Nothing is packaged yet. There's no desktop app (Tauri is planned) and no one-click install.
+- It runs on Node 22, not 24.
+- Only tested on macOS.
+
+Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+
+## Layout
+
+```
+packages/core   engine, store, git worktrees, planner, protocol, providers
+apps/cli        the orchez command
+apps/daemon     HTTP + live events API on 127.0.0.1:4317, serves the web UI
+apps/web        React UI
+```
+
+Why things are built the way they are is in [DECISIONS.md](DECISIONS.md).

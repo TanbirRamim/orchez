@@ -1,0 +1,111 @@
+{
+  "about": "What the fake `codex` replays. Event shapes come from the official docs and the open-source CLI, never from a paid run. {{CWD}} becomes the working directory, {{REPORT}} a valid Orchez report (both are JSON-escaped inside JSON lines). `exit` is the exit code; `writes` are files created in the working directory; `hang` keeps the process alive; `spawnChild` starts a grandchild that must die with it.",
+  "sources": {
+    "events": "https://learn.chatgpt.com/docs/non-interactive-mode (sample JSONL stream, --json, stdin prompt)",
+    "schema": "https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs (ThreadEvent, ThreadItemDetails, Usage)",
+    "errors": "https://github.com/openai/codex/blob/main/codex-rs/exec/src/event_processor_with_jsonl_output.rs (error and turn.failed events)",
+    "exit": "https://github.com/openai/codex/blob/main/codex-rs/exec/src/lib.rs (exit 1 when an error was seen; the not-logged-in check)",
+    "limits": "https://github.com/openai/codex/blob/main/codex-rs/protocol/src/error.rs (usage limit wording)",
+    "retry": "https://github.com/openai/codex/blob/main/codex-rs/core/src/responses_retry.rs (Reconnecting... n/max)",
+    "login": "https://github.com/openai/codex/blob/main/codex-rs/cli/src/login.rs (`codex login status` output, on stderr)"
+  },
+  "login": {
+    "chatgpt": { "source": "login", "stderr": "Logged in using ChatGPT\n", "exit": 0 },
+    "apikey": { "source": "login", "stderr": "API key configured - sk-proj-***ABCD\nAPI key authentication bills your OpenAI Platform account.\n", "exit": 0 },
+    "none": { "source": "login", "stderr": "Not logged in\n", "exit": 1 },
+    "error": { "source": "login", "stderr": "Error checking login status: failed to read auth storage\n", "exit": 1 }
+  },
+  "scenarios": {
+    "success": {
+      "source": ["events", "schema"],
+      "writes": { "hello.txt": "hi\n" },
+      "stdout": [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a53\"}",
+        "{\"type\":\"turn.started\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"reasoning\",\"text\":\"**Writing the greeting file**\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"item_1\",\"type\":\"todo_list\",\"items\":[{\"text\":\"Write hello.txt\",\"completed\":false}]}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_2\",\"type\":\"file_change\",\"changes\":[{\"path\":\"{{CWD}}/hello.txt\",\"kind\":\"add\"}],\"status\":\"completed\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_3\",\"type\":\"agent_message\",\"text\":\"I'll check the result next.\"}}",
+        "{\"type\":\"item.started\",\"item\":{\"id\":\"item_4\",\"type\":\"command_execution\",\"command\":\"bash -lc 'cat hello.txt'\",\"aggregated_output\":\"\",\"exit_code\":null,\"status\":\"in_progress\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_4\",\"type\":\"command_execution\",\"command\":\"bash -lc 'cat hello.txt'\",\"aggregated_output\":\"hi\\n\",\"exit_code\":0,\"status\":\"completed\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_5\",\"type\":\"agent_message\",\"text\":\"Wrote hello.txt.\\n{{REPORT}}\"}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":24763,\"cached_input_tokens\":24448,\"output_tokens\":122,\"reasoning_output_tokens\":0}}"
+      ],
+      "exit": 0
+    },
+    "retry-then-success": {
+      "source": ["retry", "errors", "events"],
+      "stdout": [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a54\"}",
+        "{\"type\":\"turn.started\"}",
+        "{\"type\":\"error\",\"message\":\"Reconnecting... 1/5 (stream disconnected before completion: error sending request for url (https://chatgpt.com/backend-api/codex/responses))\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"text\":\"Done.\\n{{REPORT}}\"}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":900,\"cached_input_tokens\":0,\"output_tokens\":40,\"reasoning_output_tokens\":0}}"
+      ],
+      "exit": 0
+    },
+    "not-signed-in": {
+      "source": ["exit"],
+      "stderr": "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.\n",
+      "exit": 1
+    },
+    "usage-limit": {
+      "source": ["limits", "errors", "exit"],
+      "stdout": [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a55\"}",
+        "{\"type\":\"turn.started\"}",
+        "{\"type\":\"error\",\"message\":\"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 4:12 PM.\"}",
+        "{\"type\":\"turn.failed\",\"error\":{\"message\":\"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 4:12 PM.\"}}"
+      ],
+      "exit": 1
+    },
+    "sandbox-denied": {
+      "source": ["schema", "events"],
+      "stdout": [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a56\"}",
+        "{\"type\":\"turn.started\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"command_execution\",\"command\":\"bash -lc 'npm install left-pad'\",\"aggregated_output\":\"npm error code EAI_AGAIN\\nnpm error request to https://registry.npmjs.org/left-pad failed: Operation not permitted\\n\",\"exit_code\":1,\"status\":\"failed\"}}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"I can't install the package because network access is blocked in this sandbox.\"}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":3000,\"cached_input_tokens\":0,\"output_tokens\":60,\"reasoning_output_tokens\":0}}"
+      ],
+      "exit": 0
+    },
+    "crash": {
+      "source": ["exit"],
+      "stdout": [
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a57\"}",
+        "{\"type\":\"turn.started\"}"
+      ],
+      "stderr": "thread 'main' panicked at codex-rs/exec/src/lib.rs:1820:9:\ninternal error: entered unreachable code\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+      "exit": 101
+    },
+    "malformed": {
+      "source": ["events"],
+      "stdout": ["Codex v0.1 (formatted output)", "thinking...", "{\"type\":\"thread.sta"],
+      "exit": 0
+    },
+    "noisy-success": {
+      "source": ["events"],
+      "stdout": [
+        "warning: a wrapper script printed this",
+        "{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a58\"}",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_0\",\"type\":\"agent_message\",\"te",
+        "{\"type\":\"item.completed\",\"item\":{\"id\":\"item_1\",\"type\":\"agent_message\",\"text\":\"Done.\\n{{REPORT}}\"}}",
+        "{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":10,\"cached_input_tokens\":0,\"output_tokens\":5,\"reasoning_output_tokens\":0}}"
+      ],
+      "exit": 0
+    },
+    "hang": {
+      "source": ["events"],
+      "stdout": ["{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a59\"}", "{\"type\":\"turn.started\"}"],
+      "hang": true,
+      "spawnChild": true
+    },
+    "hang-ignoring-sigterm": {
+      "source": ["events"],
+      "stdout": ["{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a5a\"}"],
+      "hang": true,
+      "ignoreSigterm": true
+    }
+  }
+}

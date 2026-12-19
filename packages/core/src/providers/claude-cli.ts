@@ -1,0 +1,204 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import type { Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
+import { ProviderError } from './types.ts';
+import { runProcess, shorten, which } from './util.ts';
+
+/**
+ * Drives the user's own installed and logged-in Claude Code CLI in headless mode
+ * (`claude -p --output-format stream-json`). We never read, copy or refresh its
+ * credentials: the CLI authenticates itself, exactly as when the user runs it by hand.
+ *
+ * Isolation flags:
+ * - `--safe-mode` keeps the user's CLAUDE.md, hooks, plugins and MCP servers out of the agent.
+ * - `--restricted` confines file tools to the worktree and drops shell tools unless allowed.
+ * - `--permission-prompts none` denies anything that would need a human, instead of hanging.
+ * We never pass `--bare`: bare mode ignores the subscription login and would need an API key.
+ */
+export class ClaudeCliProvider implements Provider {
+  id = 'claude-cli';
+  label = 'Claude Code (your subscription)';
+  kind = 'agentic' as const;
+  billing = 'subscription-cli' as const;
+  defaultModel: string | null = null; // whatever the user's Claude Code defaults to
+
+  constructor(
+    private bin = process.env.ORCHEZ_CLAUDE_BIN || 'claude',
+    /** One agent turn may not run longer than this. */
+    private timeoutMs = 20 * 60_000,
+  ) {}
+
+  async available(): Promise<ProviderAvailability> {
+    const path = this.bin.includes('/') ? this.bin : which(this.bin);
+    if (!path) return { ok: false, state: 'not-installed', detail: 'Claude Code is not installed.', setup: CLAUDE_SETUP_INSTALL };
+    try {
+      // Same environment as a real turn: an ANTHROPIC_API_KEY meant for the Anthropic API
+      // provider must not make the subscription look like an API-key login.
+      const r = await runProcess({ cmd: path, args: ['auth', 'status'], env: subscriptionEnv(), timeoutMs: 15_000 });
+      const info = JSON.parse(r.stdout) as { loggedIn?: boolean; authMethod?: string; subscriptionType?: string };
+      if (!info.loggedIn) return { ok: false, state: 'signed-out', detail: 'Claude Code is installed but not signed in.', setup: CLAUDE_SETUP_LOGIN };
+      const how = info.authMethod === 'claude.ai' ? `subscription${info.subscriptionType ? ` (${info.subscriptionType})` : ''}` : (info.authMethod ?? 'unknown');
+      return { ok: true, state: 'ready', detail: `Signed in with ${how}` };
+    } catch {
+      // Older CLIs have no `auth status`; assume the user has signed in and let the first run tell.
+      return { ok: true, state: 'unknown', detail: 'Installed (sign-in status unknown)' };
+    }
+  }
+
+  /**
+   * `systemFile` holds the job card. It is passed as a file, not as an argument: arguments
+   * are visible to every user of the machine (`ps`) and limited in length.
+   */
+  buildArgs(req: ProviderRequest, systemFile = '<system-prompt-file>'): string[] {
+    const args = [
+      '-p',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--safe-mode',
+      '--strict-mcp-config',
+      '--no-session-persistence',
+      '--permission-prompts',
+      'none',
+      '--append-system-prompt-file',
+      systemFile,
+    ];
+    if (req.textOnly) {
+      args.push('--tools', '', '--max-turns', '2');
+    } else {
+      const tools = ['Read', 'Write', 'Edit', 'Glob', 'Grep'];
+      if (req.allowShell) tools.push('Bash');
+      args.push('--restricted', '--tools', tools.join(','), '--permission-mode', 'acceptEdits');
+      if (req.allowShell) args.push('--allowedTools', 'Bash');
+      args.push('--max-turns', String(req.maxSteps ?? 12));
+    }
+    if (req.model) args.push('--model', req.model);
+    return args;
+  }
+
+  async run(req: ProviderRequest): Promise<ProviderResult> {
+    const texts: string[] = [];
+    let result: Record<string, unknown> | null = null;
+    let apiKeyWarning = false;
+    const emit = (a: ProviderActivity) => req.onActivity?.(a);
+
+    const env = subscriptionEnv();
+
+    // A folder only this user can read (mkdtemp makes it 0700), removed after the turn.
+    const dir = mkdtempSync(join(tmpdir(), 'orchez-card-'));
+    const systemFile = join(dir, 'job-card.md');
+    writeFileSync(systemFile, req.system, { mode: 0o600 });
+    const proc = await runProcess({
+      cmd: this.bin,
+      args: this.buildArgs(req, systemFile),
+      cwd: req.cwd,
+      stdin: req.prompt,
+      env,
+      signal: req.signal,
+      timeoutMs: this.timeoutMs,
+      onSpawn: req.onSpawn,
+      onLine: (line) => {
+        let ev: Record<string, unknown>;
+        try {
+          ev = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (ev.type === 'system' && ev.subtype === 'init') {
+          const src = ev.apiKeySource as string | undefined;
+          if (src && src !== 'none' && !apiKeyWarning) {
+            apiKeyWarning = true;
+            emit({ kind: 'status', summary: `Claude Code is using an API key (${src}), not your subscription` });
+          }
+          emit({ kind: 'status', summary: `Claude Code started${ev.model ? ` (${ev.model})` : ''}` });
+        } else if (ev.type === 'assistant') {
+          const content = ((ev.message as Record<string, unknown>)?.content ?? []) as Record<string, unknown>[];
+          for (const block of content) {
+            if (block.type === 'text' && typeof block.text === 'string') {
+              texts.push(block.text);
+              const visible = block.text.replace(/<report>[\s\S]*?<\/report>/g, '').trim();
+              if (visible) emit({ kind: 'text', summary: shorten(visible), detail: visible });
+            } else if (block.type === 'tool_use') {
+              emit({ kind: 'tool', ...describeToolUse(String(block.name), (block.input ?? {}) as Record<string, unknown>) });
+            }
+          }
+        } else if (ev.type === 'result') {
+          result = ev;
+        }
+      },
+    })
+      .catch((err: Error) => {
+        throw new ProviderError(`Could not start Claude Code: ${err.message}`, this.id);
+      })
+      .finally(() => rmSync(dir, { recursive: true, force: true }));
+
+    if (proc.aborted && !req.signal?.aborted) {
+      throw new ProviderError(`Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped.`, this.id, true);
+    }
+    if (proc.aborted) throw new ProviderError('Stopped', this.id);
+    const res = result as Record<string, unknown> | null;
+    if (!res) {
+      const why = proc.stderr.trim() || proc.stdout.trim().slice(-500) || `exit code ${proc.code}`;
+      throw new ProviderError(`Claude Code exited without a result: ${shorten(why, 400)}`, this.id, true);
+    }
+    const usage = (res.usage ?? {}) as Record<string, number>;
+    const subtype = String(res.subtype ?? '');
+    if (res.is_error && subtype !== 'error_max_turns') {
+      const msg = typeof res.result === 'string' ? res.result : subtype;
+      throw new ProviderError(`Claude Code reported an error: ${shorten(String(msg), 400)}`, this.id, /limit|overloaded|rate/i.test(String(msg)));
+    }
+    if (subtype === 'error_max_turns') emit({ kind: 'status', summary: 'Hit the step limit for this turn' });
+    const text = typeof res.result === 'string' && res.result.includes('<report>') ? res.result : texts.join('\n\n');
+    return {
+      text,
+      usage: {
+        inputTokens: usage.input_tokens,
+        outputTokens: usage.output_tokens,
+        costUsd: typeof res.total_cost_usd === 'number' ? res.total_cost_usd : undefined,
+        steps: typeof res.num_turns === 'number' ? res.num_turns : undefined,
+      },
+    };
+  }
+}
+
+const CLAUDE_SETUP_INSTALL: ProviderSetup = {
+  steps: ['Install Claude Code with the command on its setup page (macOS and Linux: `curl -fsSL https://claude.ai/install.sh | bash`)', 'Run `claude` once in a terminal and sign in with your Claude account'],
+  docsUrl: 'https://code.claude.com/docs/en/setup',
+};
+const CLAUDE_SETUP_LOGIN: ProviderSetup = {
+  steps: ['Run `claude` in a terminal and sign in with your Claude account'],
+  docsUrl: 'https://code.claude.com/docs/en/setup',
+};
+
+/** The subscription path must not silently fall back to a metered API key from the environment. */
+function subscriptionEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  delete env.CLAUDE_CODE_SIMPLE;
+  return env;
+}
+
+export function describeToolUse(name: string, input: Record<string, unknown>): { summary: string; detail?: string } {
+  const file = typeof input.file_path === 'string' ? basename(input.file_path) : typeof input.path === 'string' ? basename(input.path) : '';
+  switch (name) {
+    case 'Write':
+      return { summary: `Wrote ${file}` };
+    case 'Edit':
+    case 'MultiEdit':
+      return { summary: `Edited ${file}` };
+    case 'Read':
+      return { summary: `Read ${file}` };
+    case 'Glob':
+      return { summary: `Looked for ${String(input.pattern ?? 'files')}` };
+    case 'Grep':
+      return { summary: `Searched for "${shorten(String(input.pattern ?? ''), 40)}"` };
+    case 'Bash':
+      return { summary: `Ran ${shorten(String(input.command ?? ''), 60)}`, detail: String(input.command ?? '') };
+    case 'TodoWrite':
+      return { summary: 'Updated its checklist' };
+    default:
+      return { summary: `Used ${name}` };
+  }
+}

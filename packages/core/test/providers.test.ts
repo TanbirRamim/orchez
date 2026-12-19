@@ -1,0 +1,173 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { ClaudeCliProvider, OllamaProvider, defaultRegistry, type ProviderActivity } from '../src/index.ts';
+
+const FAKE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+
+test('claude-cli: drives the CLI headless with isolation flags and never --bare', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-claude-'));
+  const log = join(dir, 'calls.jsonl');
+  process.env.FAKE_CLAUDE_LOG = log;
+  process.env.ANTHROPIC_API_KEY = 'sk-should-not-leak';
+  try {
+    const p = new ClaudeCliProvider(FAKE);
+    const acts: ProviderActivity[] = [];
+    const res = await p.run({ system: 'SYS', prompt: 'BRIEFING', cwd: dir, maxSteps: 7, onActivity: (a) => acts.push(a) });
+    assert.match(res.text, /<report>/);
+    assert.equal(res.usage?.costUsd, 0.01);
+    assert.equal(res.usage?.steps, 2);
+    assert.ok(existsSync(join(dir, 'hello.txt')));
+    const call = JSON.parse(readFileSync(log, 'utf8').trim());
+    for (const flag of ['-p', '--safe-mode', '--restricted', '--strict-mcp-config', '--no-session-persistence', '--verbose']) assert.ok(call.args.includes(flag), flag);
+    assert.ok(!call.args.includes('--bare'));
+    assert.equal(call.args[call.args.indexOf('--output-format') + 1], 'stream-json');
+    // the job card goes in a private file, not in argv where every user on the machine sees it (ps)
+    assert.ok(!call.args.includes('SYS'), 'job card not in argv');
+    assert.ok(!call.args.includes('--append-system-prompt'));
+    assert.equal(call.system, 'SYS');
+    assert.equal(call.systemMode, 0o600);
+    assert.ok(!existsSync(call.args[call.args.indexOf('--append-system-prompt-file') + 1]), 'removed after the turn');
+    assert.equal(call.args[call.args.indexOf('--max-turns') + 1], '7');
+    assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Write,Edit,Glob,Grep');
+    assert.equal(call.stdin, 'BRIEFING');
+    assert.equal(call.apiKey, null, 'API key must not reach the subscription CLI');
+    assert.ok(acts.some((a) => a.summary === 'Wrote hello.txt'));
+    assert.ok(acts.some((a) => a.kind === 'text' && a.summary === 'All set.'));
+  } finally {
+    delete process.env.FAKE_CLAUDE_LOG;
+    delete process.env.ANTHROPIC_API_KEY;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('claude-cli: planner calls get no tools; shell only when allowed', () => {
+  const p = new ClaudeCliProvider(FAKE);
+  const plan = p.buildArgs({ system: 's', prompt: 'p', textOnly: true });
+  assert.equal(plan[plan.indexOf('--tools') + 1], '');
+  assert.ok(!plan.includes('--restricted'));
+  const shell = p.buildArgs({ system: 's', prompt: 'p', allowShell: true, model: 'sonnet' });
+  assert.match(shell[shell.indexOf('--tools') + 1], /Bash/);
+  assert.equal(shell[shell.indexOf('--model') + 1], 'sonnet');
+});
+
+test('claude-cli: errors surface as ProviderError; availability hides account details', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'error';
+  try {
+    const p = new ClaudeCliProvider(FAKE);
+    await assert.rejects(p.run({ system: 's', prompt: 'p', cwd: tmpdir() }), (e: Error & { retryable?: boolean }) => /Usage limit/.test(e.message) && e.retryable === true);
+    const av = await p.available();
+    assert.equal(av.ok, true);
+    assert.equal(av.detail, 'Signed in with subscription (max)');
+    assert.doesNotMatch(av.detail, /@/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+  }
+});
+
+test('claude-cli: an ANTHROPIC_API_KEY set for the API provider does not change the subscription status', async () => {
+  process.env.ANTHROPIC_API_KEY = 'sk-ant-for-the-api-provider';
+  try {
+    assert.equal((await new ClaudeCliProvider(FAKE).available()).detail, 'Signed in with subscription (max)');
+  } finally {
+    delete process.env.ANTHROPIC_API_KEY;
+  }
+});
+
+test('claude-cli: a hung CLI is killed at the timeout with a clear error', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'hang';
+  try {
+    const started = Date.now();
+    await assert.rejects(new ClaudeCliProvider(FAKE, 400).run({ system: 's', prompt: 'p', cwd: tmpdir() }), /did not finish within 0s/);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+  }
+});
+
+test('claude-cli: a crash without a result is a ProviderError that includes stderr', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'crash';
+  try {
+    await assert.rejects(new ClaudeCliProvider(FAKE).run({ system: 's', prompt: 'p', cwd: tmpdir() }), /exited without a result: segfault-ish crash/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+  }
+});
+
+test('claude-cli: aborting kills the process and reports Stopped', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'hang';
+  try {
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 200);
+    await assert.rejects(new ClaudeCliProvider(FAKE).run({ system: 's', prompt: 'p', cwd: tmpdir(), signal: ac.signal }), /^ProviderError: Stopped$|Stopped/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+  }
+});
+
+test('claude-cli: a missing binary is reported, not thrown', async () => {
+  const av = await new ClaudeCliProvider('definitely-not-a-real-binary-xyz').available();
+  assert.equal(av.ok, false);
+});
+
+test('ollama: sends system + user messages and reads the reply', async () => {
+  const calls: { url: string; body: unknown }[] = [];
+  const fake = (async (url: string, init?: RequestInit) => {
+    calls.push({ url, body: init?.body ? JSON.parse(String(init.body)) : null });
+    if (url.endsWith('/api/tags')) return new Response(JSON.stringify({ models: [{ name: 'qwen2.5-coder:3b' }] }));
+    return new Response(JSON.stringify({ message: { content: 'hello <report>{}</report>' }, eval_count: 3 }));
+  }) as typeof fetch;
+  const p = new OllamaProvider('http://ollama.test', fake);
+  assert.equal((await p.available()).ok, true);
+  const res = await p.run({ system: 'S', prompt: 'P', model: 'm1' });
+  assert.match(res.text, /hello/);
+  const body = calls[1].body as { model: string; messages: { role: string; content: string }[]; stream: boolean };
+  assert.equal(calls[1].url, 'http://ollama.test/api/chat');
+  assert.equal(body.model, 'm1');
+  assert.equal(body.stream, false);
+  assert.deepEqual(body.messages.map((m) => m.role), ['system', 'user']);
+});
+
+test('ollama: not running is a clear "not available"', async () => {
+  const p = new OllamaProvider('http://127.0.0.1:1', (async () => { throw new Error('ECONNREFUSED'); }) as typeof fetch);
+  assert.deepEqual(await p.available(), { ok: false, detail: 'Ollama is not running on this machine.' });
+});
+
+test('providers not yet verified end to end are flagged experimental', () => {
+  const flag = Object.fromEntries(defaultRegistry().list().map((p) => [p.id, !!p.experimental]));
+  assert.equal(flag['claude-cli'], false);
+  // Codex and Antigravity are built from their docs and tested against fake CLIs only.
+  assert.equal(flag['codex-cli'], true);
+  assert.equal(flag['agy-cli'], true);
+  assert.equal(flag['ollama'], true);
+  // API-key providers are built but not yet run against the live services
+  for (const id of ['anthropic', 'openai', 'google', 'openrouter', 'nebius', 'openai-compatible']) assert.equal(flag[id], true, id);
+});
+
+test('codex-cli: an OpenAI API key in the environment does not reach the CLI that runs on the ChatGPT plan', async () => {
+  const { writeFileSync, chmodSync } = await import('node:fs');
+  const { CodexCliProvider } = await import('../src/index.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'pg-codex-test-'));
+  const bin = join(dir, 'codex');
+  const log = join(dir, 'env.json');
+  writeFileSync(
+    bin,
+    // Prints the `codex exec --json` events of a finished turn (see fixtures/cli/codex.json).
+    `#!${process.execPath}\nconst fs = require('node:fs');\nfs.writeFileSync(${JSON.stringify(log)}, JSON.stringify({ key: process.env.OPENAI_API_KEY ?? null, codexKey: process.env.CODEX_API_KEY ?? null }));\nconst out = (o) => process.stdout.write(JSON.stringify(o) + '\\n');\nout({ type: 'thread.started', thread_id: 't' });\nout({ type: 'item.completed', item: { id: 'i', type: 'agent_message', text: '<report>{"status":"done","summary":"ok"}</report>' } });\nout({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } });\n`,
+  );
+  chmodSync(bin, 0o755);
+  process.env.OPENAI_API_KEY = 'sk-should-not-leak';
+  process.env.CODEX_API_KEY = 'sk-should-not-leak-either';
+  try {
+    const res = await new CodexCliProvider(bin).run({ system: 's', prompt: 'p', cwd: dir });
+    assert.match(res.text, /<report>/);
+    assert.deepEqual(JSON.parse(readFileSync(log, 'utf8')), { key: null, codexKey: null });
+  } finally {
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.CODEX_API_KEY;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

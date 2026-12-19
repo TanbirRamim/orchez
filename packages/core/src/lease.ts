@@ -1,0 +1,161 @@
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { dirname, join } from 'node:path';
+
+/** A lease goes stale when its owner hasn't sent a heartbeat for this long. */
+export const LEASE_STALE_MS = 15_000;
+
+/** Is a process with this pid running on this machine? */
+export function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/**
+ * A lease owner is "host:pid:nonce". If that process lived on this machine and is gone
+ * (crashed, killed), its lease can be taken at once instead of waiting for it to go stale.
+ */
+export function leaseOwnerIsDead(owner: string): boolean {
+  const [host, pidText] = owner.split(':');
+  const pid = Number(pidText);
+  if (host !== hostname() || !Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  return !pidAlive(pid);
+}
+
+/** A tiny async mutex: git operations on one repository must not interleave. */
+export class Mutex {
+  private tail: Promise<unknown> = Promise.resolve();
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.tail.then(fn, fn);
+    this.tail = next.catch(() => undefined);
+    return next;
+  }
+}
+
+export interface Lock {
+  run<T>(fn: () => Promise<T>): Promise<T>;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * A lock shared by every process on this machine: an in-process mutex plus a lock folder
+ * (mkdir is atomic). The CLI and the daemon can both touch one run's repository, for
+ * example when a job card is edited in the terminal while the daemon drives the run.
+ * A lock left by a dead process is taken over at once.
+ */
+export class FileLock implements Lock {
+  private mutex = new Mutex();
+  constructor(
+    readonly path: string,
+    private opts: { timeoutMs?: number; staleMs?: number } = {},
+  ) {}
+
+  run<T>(fn: () => Promise<T>): Promise<T> {
+    return this.mutex.run(async () => {
+      await this.acquire();
+      try {
+        return await fn();
+      } finally {
+        rmSync(this.path, { recursive: true, force: true });
+      }
+    });
+  }
+
+  private async acquire() {
+    const deadline = Date.now() + (this.opts.timeoutMs ?? 120_000);
+    mkdirSync(dirname(this.path), { recursive: true });
+    for (;;) {
+      try {
+        mkdirSync(this.path);
+        writeFileSync(join(this.path, 'owner'), `${hostname()}:${process.pid}:${Date.now()}`);
+        return;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+      if (this.isStale()) {
+        rmSync(this.path, { recursive: true, force: true });
+        continue;
+      }
+      if (Date.now() > deadline) throw new Error(`Timed out waiting for another Orchez process to finish with ${dirname(this.path)}.`);
+      await sleep(20);
+    }
+  }
+
+  private isStale(): boolean {
+    let owner = '';
+    let age = 0;
+    try {
+      age = Date.now() - statSync(this.path).mtimeMs;
+      owner = readFileSync(join(this.path, 'owner'), 'utf8');
+    } catch {
+      // being created right now, or just released
+      return age > 30_000;
+    }
+    const [host, pidText] = owner.split(':');
+    if (host === hostname() && !pidAlive(Number(pidText))) return true;
+    return age > (this.opts.staleMs ?? 10 * 60_000);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agent processes. Agents run as process-group leaders, so killing the group takes any
+// helper they started with it. Their pids are recorded in the database so a process
+// that takes over a run can stop an orphan before starting a new turn in the same
+// worktree.
+
+/** When a process started, from `ps` (null if it isn't running). */
+export function processStartedAt(pid: number): number | null {
+  if (!pidAlive(pid) || process.platform === 'win32') return null;
+  const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
+  const t = Date.parse(r.stdout.trim());
+  return Number.isFinite(t) ? t : null;
+}
+
+/** True if `pid` is running and is the process we recorded (not a later process that reused the pid). */
+export function isRecordedProcess(rec: { pid: number; host: string; startedAt: number }): boolean {
+  if (rec.host !== hostname()) return false;
+  const started = processStartedAt(rec.pid);
+  return started !== null && Math.abs(started - rec.startedAt) < 5_000;
+}
+
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** Send a signal to a whole process group, falling back to the process alone. */
+export function signalGroup(pid: number, signal: NodeJS.Signals) {
+  try {
+    if (process.platform !== 'win32') process.kill(-pid, signal);
+    else process.kill(pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // already gone
+    }
+  }
+}
+
+/** SIGTERM a process group, wait up to `graceMs`, then SIGKILL it. Blocks; used only during recovery. */
+export function killGroupSync(pid: number, graceMs = 2000): boolean {
+  signalGroup(pid, 'SIGTERM');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  const end = Date.now() + graceMs;
+  while (Date.now() < end && (groupAlive(pid) || pidAlive(pid))) Atomics.wait(wait, 0, 0, 50);
+  if (groupAlive(pid) || pidAlive(pid)) signalGroup(pid, 'SIGKILL');
+  const hard = Date.now() + 1000;
+  while (Date.now() < hard && pidAlive(pid)) Atomics.wait(wait, 0, 0, 20);
+  return !pidAlive(pid);
+}

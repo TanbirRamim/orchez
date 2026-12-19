@@ -1,0 +1,300 @@
+import type { Agent, Message, Task } from './types.ts';
+import type { ProviderKind } from './providers/types.ts';
+
+/**
+ * The coordination protocol: how an agent learns what to do on a turn (the briefing)
+ * and how it tells the board what happened (the report). It is deliberately plain text
+ * so that any model, from a 1B local model to a coding CLI, can follow it.
+ */
+
+export type TurnKind = 'work' | 'fix' | 'review';
+
+export interface ReportMessage {
+  to: string;
+  body: string;
+}
+
+export interface ReportTask {
+  title: string;
+  description?: string;
+  assignee?: string;
+  reviewer?: string | null;
+}
+
+export interface TurnReport {
+  status: 'done' | 'in_progress' | 'blocked';
+  summary: string;
+  messages: ReportMessage[];
+  newTasks: ReportTask[];
+  review: { verdict: 'approve' | 'changes'; notes: string; reassign?: string } | null;
+  /** False when the agent did not send a readable report and we had to guess. */
+  wellFormed: boolean;
+}
+
+export interface FileWrite {
+  path: string;
+  content: string;
+}
+
+export function protocolInstructions(kind: ProviderKind): string {
+  const files =
+    kind === 'agentic'
+      ? [
+          '- Your current working directory is your own git worktree. Make changes there with your file tools.',
+          '- Do not run git commands; the coordinator commits and merges your work after each turn.',
+          '- Stay inside the working directory.',
+        ]
+      : [
+          '- You cannot run tools. To create or change a file, write the complete new file like this:',
+          '  <file path="relative/path.ext">',
+          '  ...entire file content...',
+          '  </file>',
+          '- Always write whole files, never diffs or fragments. Paths are relative to the project root.',
+        ];
+  return [
+    '# How this team works',
+    'A coordinator runs the team. Each turn you get a briefing with one task, the shared board and your messages.',
+    'Do that one task, then stop. Keep your reply short; the work is what matters.',
+    '',
+    '## Files',
+    ...files,
+    '',
+    '## Report (required)',
+    'End every reply with exactly one report block. It must be valid JSON:',
+    '<report>',
+    '{"status": "done", "summary": "One or two sentences on what you did.", "messages": [{"to": "agent-id", "body": "..."}]}',
+    '</report>',
+    '- status: "done" when the task is finished, "in_progress" if you need another turn, "blocked" if you cannot continue (say why in summary).',
+    '- messages: optional notes to teammates by id, or "all", or "user" for the person running the team.',
+    '- newTasks: optional, only if you discover necessary work nobody owns: [{"title": "...", "description": "...", "assignee": "agent-id"}].',
+    '- When you are asked to REVIEW, also include "review": {"verdict": "approve" | "changes", "notes": "what must change, concretely"}.',
+    '- Be honest. Never claim something works if you did not check it.',
+  ].join('\n');
+}
+
+function boardTable(tasks: Task[], agents: Agent[]): string {
+  const name = (id: string | null) => (id ? (agents.find((a) => a.id === id)?.name ?? id) : 'unassigned');
+  return tasks
+    .map((t) => {
+      const deps = t.dependsOn.length ? ` (after ${t.dependsOn.join(', ')})` : '';
+      return `- ${t.id} [${t.status}] ${t.title} - ${name(t.assignee)}${t.reviewer ? `, reviewed by ${name(t.reviewer)}` : ''}${deps}`;
+    })
+    .join('\n');
+}
+
+export function buildBriefing(input: {
+  kind: TurnKind;
+  agent: Agent;
+  task: Task;
+  tasks: Task[];
+  agents: Agent[];
+  inbox: Message[];
+  workspace: string;
+  conflicts?: string[];
+  previousSummary?: string | null;
+  /** The reviewer's last review of this task had no verdict. */
+  reviewRetry?: boolean;
+}): string {
+  const { kind, agent, task, tasks, agents, inbox } = input;
+  const out: string[] = [];
+  const header =
+    kind === 'review'
+      ? `## Your turn: REVIEW ${task.id}`
+      : kind === 'fix'
+        ? `## Your turn: FIX ${task.id} after review`
+        : `## Your turn: ${task.id}`;
+  out.push(header);
+  out.push(`Title: ${task.title}`);
+  if (task.description) out.push(`Details: ${task.description}`);
+  const assignee = agents.find((a) => a.id === task.assignee);
+  if (kind === 'review') {
+    out.push(
+      '',
+      `${assignee?.name ?? task.assignee} says this task is finished. Check the work against the task and against your "Done when" criteria.`,
+      'Approve only if it is genuinely done. If not, ask for changes and say exactly what to fix.',
+    );
+    if (input.reviewRetry) {
+      out.push(
+        'Your last review of this task had no verdict, so it did not count. Your report must include "review": {"verdict": "approve" | "changes", "notes": "..."}.',
+      );
+    }
+  }
+  if (kind === 'fix' && task.note) {
+    out.push('', 'The reviewer asked for these changes:', task.note);
+  }
+  if (input.previousSummary && kind === 'work') {
+    out.push('', `Your notes from your last turn on this task: ${input.previousSummary}`);
+  }
+  if (input.conflicts?.length) {
+    out.push(
+      '',
+      `Heads up: these files in your worktree contain conflict markers (<<<<<<<, =======, >>>>>>>): ${input.conflicts.join(', ')}.`,
+      'They come from merging the latest shared work. Resolve them first, keeping both sides\' intent. Work with markers left in is never merged.',
+    );
+  }
+  out.push('', '## Board', boardTable(tasks, agents));
+  if (inbox.length) {
+    out.push('', '## Messages for you');
+    for (const m of inbox) {
+      const from = m.from === 'user' ? 'The user (the person running this team)' : (agents.find((a) => a.id === m.from)?.name ?? m.from);
+      out.push(`- From ${from}${m.taskId ? ` about ${m.taskId}` : ''}: ${m.body}`);
+    }
+    if (inbox.some((m) => m.from === 'user')) out.push('Messages from the user take priority over everything else.');
+  }
+  out.push('', '## Project files', input.workspace || '(empty so far)');
+  out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);
+  return out.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Parsing what came back
+
+/** Lenient JSON: tolerates code fences, trailing commas and leading prose. */
+export function parseLooseJson(text: string): unknown {
+  let t = text.trim();
+  const fence = /```(?:json)?\s*([\s\S]*?)```/i.exec(t);
+  if (fence) t = fence[1].trim();
+  const start = t.search(/[{[]/);
+  if (start < 0) throw new Error('no JSON object found');
+  t = t.slice(start);
+  // cut at the matching closing bracket so trailing prose doesn't break parsing
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  let end = -1;
+  for (let i = 0; i < t.length; i++) {
+    const c = t[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (c === '\\') esc = true;
+      else if (c === '"') inStr = false;
+      continue;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '{' || c === '[') depth++;
+    else if (c === '}' || c === ']') {
+      depth--;
+      if (depth === 0) {
+        end = i + 1;
+        break;
+      }
+    }
+  }
+  if (end > 0) t = t.slice(0, end);
+  t = t.replace(/,\s*([}\]])/g, '$1');
+  return JSON.parse(t);
+}
+
+const asStr = (v: unknown, d = '') => (typeof v === 'string' ? v : v == null ? d : String(v));
+
+export function parseReport(text: string): TurnReport {
+  const blocks = [...text.matchAll(/<report>([\s\S]*?)<\/report>/gi)];
+  let raw: unknown = null;
+  let wellFormed = false;
+  const candidates = blocks.length ? [blocks[blocks.length - 1][1]] : [];
+  // Fallback: a bare JSON object with a status field at the end of the reply.
+  if (!candidates.length) {
+    const lastBrace = text.lastIndexOf('{"status"');
+    if (lastBrace >= 0) candidates.push(text.slice(lastBrace));
+  }
+  for (const c of candidates) {
+    try {
+      raw = parseLooseJson(c);
+      wellFormed = true;
+      break;
+    } catch {
+      // fall through to the heuristic report below
+    }
+  }
+  if ((!raw || typeof raw !== 'object') && candidates.length) {
+    // Salvage: models sometimes put unescaped quotes inside "summary", which breaks JSON.
+    // The key fields are simple enough to pull out with patterns.
+    raw = salvageReport(candidates[0]);
+    if (raw) wellFormed = true;
+  }
+  if (!raw || typeof raw !== 'object') {
+    const plain = text.replace(/<file[\s\S]*?<\/file>/g, '').trim();
+    return {
+      status: 'in_progress',
+      summary: plain.slice(0, 300) || 'No report was sent.',
+      messages: [],
+      newTasks: [],
+      review: null,
+      wellFormed: false,
+    };
+  }
+  const r = raw as Record<string, unknown>;
+  const statusRaw = asStr(r.status).toLowerCase();
+  const status: TurnReport['status'] =
+    statusRaw === 'done' || statusRaw === 'complete' || statusRaw === 'completed'
+      ? 'done'
+      : statusRaw === 'blocked'
+        ? 'blocked'
+        : 'in_progress';
+  const messages = Array.isArray(r.messages)
+    ? r.messages
+        .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
+        .map((m) => ({ to: asStr(m.to, 'all') || 'all', body: asStr(m.body ?? m.text ?? m.message) }))
+        .filter((m) => m.body)
+    : [];
+  const newTasks = Array.isArray(r.newTasks ?? r.new_tasks)
+    ? ((r.newTasks ?? r.new_tasks) as unknown[])
+        .filter((t): t is Record<string, unknown> => !!t && typeof t === 'object' && !!(t as Record<string, unknown>).title)
+        .map((t) => ({
+          title: asStr(t.title),
+          description: asStr(t.description),
+          assignee: t.assignee ? asStr(t.assignee) : undefined,
+          reviewer: t.reviewer ? asStr(t.reviewer) : null,
+        }))
+    : [];
+  let review: TurnReport['review'] = null;
+  if (r.review && typeof r.review === 'object') {
+    const rv = r.review as Record<string, unknown>;
+    const v = asStr(rv.verdict).trim().toLowerCase();
+    // An empty verdict is no verdict. Anything that isn't clearly approval asks for changes.
+    if (v) {
+      review = {
+        verdict: v.startsWith('approve') || v === 'pass' || v === 'ok' || v === 'lgtm' ? 'approve' : 'changes',
+        notes: asStr(rv.notes ?? rv.feedback),
+        reassign: rv.reassign ? asStr(rv.reassign) : undefined,
+      };
+    }
+  }
+  return { status, summary: asStr(r.summary).slice(0, 2000), messages, newTasks, review, wellFormed };
+}
+
+function salvageReport(text: string): Record<string, unknown> | null {
+  const status = /"status"\s*:\s*"(\w+)"/.exec(text)?.[1];
+  if (!status) return null;
+  const field = (name: string) => {
+    const m = new RegExp(`"${name}"\\s*:\\s*"([\\s\\S]*?)"\\s*(?:,\\s*"\\w+"\\s*:|\\})`).exec(text);
+    return m ? m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') : '';
+  };
+  const verdict = /"verdict"\s*:\s*"(\w+)"/.exec(text)?.[1];
+  return {
+    status,
+    summary: field('summary'),
+    review: verdict ? { verdict, notes: field('notes') } : undefined,
+  };
+}
+
+export function parseFileBlocks(text: string): FileWrite[] {
+  const out: FileWrite[] = [];
+  // A block ends at the last </file> before the next <file ...> or the final <report>, so
+  // content that itself mentions </file> (docs about markup, this protocol...) stays whole.
+  const openers = [...text.matchAll(/<file\s+path=["']([^"']+)["']\s*>\n?/g)];
+  const report = text.lastIndexOf('<report>');
+  openers.forEach((m, i) => {
+    const start = m.index! + m[0].length;
+    let end = i + 1 < openers.length ? openers[i + 1].index! : text.length;
+    if (report >= start && report < end) end = report;
+    const close = text.lastIndexOf('</file>', end - '</file>'.length);
+    if (close < start) return; // unterminated: don't guess
+    let content = text.slice(start, close);
+    // Models often wrap the content in a code fence inside the block.
+    const fenced = /^\s*```[\w-]*\n([\s\S]*?)\n```\s*$/.exec(content);
+    if (fenced) content = fenced[1] + '\n';
+    out.push({ path: m[1].trim(), content });
+  });
+  return out;
+}

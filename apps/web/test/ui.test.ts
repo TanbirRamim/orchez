@@ -1,0 +1,447 @@
+/**
+ * Browser tests for the app: a real daemon, a real build of the web app and headless Chrome,
+ * driven over the DevTools protocol. They check what the person sees: layout and controls.
+ *
+ * Skipped (with a message) when Chrome is not installed; set ORCHEZ_CHROME to its path.
+ */
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, type Provider, type ProviderAvailability } from '@orchez/core';
+import { startDaemon, type DaemonHandle } from '../../daemon/src/server.ts';
+
+const CHROME =
+  process.env.ORCHEZ_CHROME ??
+  ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+class Page {
+  private id = 0;
+  private waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+  private constructor(private ws: WebSocket) {
+    ws.addEventListener('message', (m) => {
+      const msg = JSON.parse(String(m.data));
+      const w = msg.id && this.waiting.get(msg.id);
+      if (!w) return;
+      this.waiting.delete(msg.id);
+      if (msg.error) w.rej(new Error(msg.error.message));
+      else w.res(msg.result);
+    });
+  }
+  static async open(url: string) {
+    const ws = new WebSocket(url);
+    await new Promise((res, rej) => {
+      ws.addEventListener('open', res, { once: true });
+      ws.addEventListener('error', () => rej(new Error('could not connect to Chrome')), { once: true });
+    });
+    return new Page(ws);
+  }
+  send(method: string, params: Record<string, unknown> = {}): Promise<any> {
+    const id = ++this.id;
+    this.ws.send(JSON.stringify({ id, method, params }));
+    return new Promise((res, rej) => this.waiting.set(id, { res, rej }));
+  }
+  async eval<T = unknown>(expression: string): Promise<T> {
+    const r = await this.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+    if (r.exceptionDetails) throw new Error(`in page: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
+    return r.result.value as T;
+  }
+  async until<T>(expression: string, what: string, ms = 8000): Promise<T> {
+    const end = Date.now() + ms;
+    for (;;) {
+      const v = await this.eval<T>(expression).catch(() => null);
+      if (v) return v;
+      if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+      await sleep(50);
+    }
+  }
+  /** Click the visible button whose text is exactly `text`, the way a person would (real mouse events). */
+  async click(text: string, scope = 'document') {
+    const box = await this.until<{ x: number; y: number }>(
+      `(() => { const b = [...${scope}.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && b.offsetParent && !b.disabled);
+        if (!b) return null; b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
+      `a "${text}" button`,
+    );
+    await this.clickAt(box.x, box.y);
+  }
+  async clickAt(x: number, y: number) {
+    for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
+      await this.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
+    }
+  }
+  async goto(url: string) {
+    await this.send('Page.navigate', { url });
+    await this.until('document.readyState === "complete" && !!document.querySelector(".app")', 'the app to load');
+  }
+  /** With ORCHEZ_UI_SHOTS=<folder>, save what the page looks like (for checking by eye). */
+  async shot(name: string) {
+    const dir = process.env.ORCHEZ_UI_SHOTS;
+    if (!dir) return;
+    const { data } = await this.send('Page.captureScreenshot', { format: 'png' });
+    writeFileSync(join(dir, `${name}.png`), Buffer.from(data, 'base64'));
+  }
+  close() {
+    this.ws.close();
+  }
+}
+
+/** Stands in for an installed subscription CLI in a given sign-in state; it never runs. */
+function fakeCli(id: string, label: string, availability: ProviderAvailability): Provider {
+  return {
+    id,
+    label,
+    kind: 'agentic',
+    billing: 'subscription-cli',
+    defaultModel: null,
+    available: async () => availability,
+    run: async () => {
+      throw new Error('not used');
+    },
+  };
+}
+
+let daemon: DaemonHandle;
+let models: Server;
+let chrome: ChildProcess;
+let page: Page;
+let home: string;
+let profile: string;
+const opened: string[] = [];
+
+before(async () => {
+  if (!CHROME) return;
+  home = mkdtempSync(join(tmpdir(), 'orchez-ui-'));
+  profile = mkdtempSync(join(tmpdir(), 'orchez-chrome-'));
+  // An OpenAI-compatible server that only lists models, for "Test connection".
+  models = createServer((req, res) => {
+    res.setHeader('content-type', 'application/json');
+    if (req.url?.endsWith('/models')) return res.end(JSON.stringify({ object: 'list', data: [{ id: 'local-model', object: 'model' }] }));
+    res.statusCode = 404;
+    res.end('{}');
+  });
+  await new Promise<void>((r) => models.listen(0, '127.0.0.1', r));
+  const modelsUrl = `http://127.0.0.1:${(models.address() as AddressInfo).port}/v1`;
+  const setup = { steps: ['Run `fake login` in a terminal'], docsUrl: 'https://example.com/setup' };
+  daemon = await startDaemon({
+    home,
+    port: 0,
+    quiet: true,
+    providers: new ProviderRegistry([
+      new MockProvider({ latencyMs: 0 }),
+      new MockProvider({ id: 'slow', latencyMs: 4000 }),
+      new MockProvider({ id: 'broken', latencyMs: 0, failOnCalls: [1] }),
+      fakeCli('fake-ready', 'Claude Code (your subscription)', { ok: true, state: 'ready', detail: 'Signed in with subscription (max)' }),
+      fakeCli('fake-signed-out', 'Codex (your ChatGPT plan)', { ok: false, state: 'signed-out', detail: 'Codex CLI is installed but not signed in.', setup }),
+      fakeCli('fake-missing', 'Antigravity (your Google AI plan)', { ok: false, state: 'not-installed', detail: 'Antigravity CLI is not installed.', setup }),
+      new AnthropicProvider({ env: {} }),
+      new OpenAIChatProvider(OPENAI_PRESETS.compatible, { env: { ORCHEZ_OPENAI_COMPAT_BASE_URL: modelsUrl } }),
+    ]),
+    opener: async (p) => {
+      opened.push(p);
+    },
+  });
+  chrome = spawn(
+    CHROME,
+    ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1440,900', '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'],
+    { stdio: 'ignore', detached: true },
+  );
+  const portFile = join(profile, 'DevToolsActivePort');
+  const end = Date.now() + 15_000;
+  while (!existsSync(portFile) || !readFileSync(portFile, 'utf8').includes('\n')) {
+    if (Date.now() > end) throw new Error('Chrome did not start');
+    await sleep(50);
+  }
+  const port = readFileSync(portFile, 'utf8').split('\n')[0];
+  const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as { type: string; webSocketDebuggerUrl: string }[];
+  page = await Page.open(targets.find((t) => t.type === 'page')!.webSocketDebuggerUrl);
+  await page.send('Page.enable');
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  // clipboard writes need a focused, permitted page; not needed for these checks
+});
+
+after(async () => {
+  page?.close();
+  if (chrome?.pid) {
+    try {
+      process.kill(-chrome.pid, 'SIGKILL'); // only the Chrome we started, and its helpers
+    } catch {}
+  }
+  await daemon?.close();
+  models?.close();
+  if (home) rmSync(home, { recursive: true, force: true });
+  if (profile) rmSync(profile, { recursive: true, force: true });
+});
+
+const skip = CHROME ? false : 'Chrome not found (set ORCHEZ_CHROME)';
+const base = () => `http://127.0.0.1:${daemon.port}`;
+const api = async (path: string, init: RequestInit = {}) => {
+  const res = await fetch(base() + path, { ...init, headers: { 'content-type': 'application/json', 'x-orchez': '1' } });
+  return { status: res.status, body: await res.json().catch(() => null) };
+};
+async function draftRun(providerId = 'mock', teamSize = 4) {
+  const run = await daemon.engine.createRun({ task: 'Write a one-page study guide on photosynthesis for a ninth-grade class.', providerId: 'mock', teamSize });
+  if (providerId !== 'mock') daemon.engine.store.updateRun(run.id, { providerId });
+  return run;
+}
+
+test('the board columns never overlap, even with a long blocked task', { skip }, async () => {
+  const run = await draftRun();
+  const store = daemon.engine.store;
+  store.updateTask(run.id, 'T1', {
+    status: 'blocked',
+    attempts: 2,
+    note: 'Still not approved after 2 fix rounds. Last notes: add a short summary line at the end, and a much longer explanation_without_any_spaces_that_could_wrap_nicely_in_a_narrow_column.',
+  });
+  store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Board0/4');
+  await page.until('document.querySelectorAll(".card.task").length === 4', 'four task cards');
+  const r = await page.eval<{ overlaps: string[]; clipped: string[] }>(`(() => {
+    const pane = document.querySelector('.pane').getBoundingClientRect();
+    const cards = [...document.querySelectorAll('.card.task')].map((c) => ({ id: c.querySelector('.task-top span').textContent, r: c.getBoundingClientRect(), c }));
+    const overlaps = [];
+    for (let i = 0; i < cards.length; i++) for (let j = i + 1; j < cards.length; j++) {
+      const a = cards[i].r, b = cards[j].r;
+      if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps.push(cards[i].id + ' over ' + cards[j].id);
+    }
+    // nothing inside a card may stick out of it, and every card is visible in the pane
+    const clipped = [];
+    for (const { id, r, c } of cards) {
+      if (r.left < pane.left - 1 || r.right > pane.right + 1) clipped.push(id + ' outside the pane');
+      for (const el of c.querySelectorAll('*')) {
+        const e = el.getBoundingClientRect();
+        if (e.width && (e.right > r.right + 1 || e.left < r.left - 1)) { clipped.push(id + ' content sticks out'); break; }
+      }
+    }
+    return { overlaps, clipped };
+  })()`);
+  await page.shot('board-blocked');
+  assert.deepEqual(r.overlaps, [], 'task cards overlap');
+  assert.deepEqual(r.clipped, [], 'task cards are cut off or spill over');
+  // the blocked task offers its way out
+  assert.ok(await page.eval('[...document.querySelectorAll("button")].some((b) => b.textContent === "Try again")'));
+});
+
+test('Stop does not land where Start was, and needs a second click', { skip }, async () => {
+  const run = await draftRun('slow', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  const start = await page.until<{ x: number; y: number; w: number }>(
+    `(() => { const b = [...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team');
+      if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.x, y: r.y + r.height / 2, w: r.width }; })()`,
+    'the Start button',
+  );
+  await page.clickAt(start.x + start.w / 2, start.y);
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Pause')`, 'the run to start');
+  // A double-click anywhere on Start must not hit Stop with its second click.
+  const under = await page.eval<string[]>(
+    `[0.05, 0.25, 0.5, 0.75, 0.95].map((f) => document.elementFromPoint(${start.x} + f * ${start.w}, ${start.y})?.closest('button')?.textContent ?? '')`,
+  );
+  assert.ok(!under.includes('Stop'), `Stop sits where Start was (${under.join(', ')})`);
+  await sleep(800); // let the action cooldown pass, as a person would
+  await page.click('Stop');
+  await sleep(300);
+  assert.equal((await api(`/api/runs/${run.id}`)).body.run.status, 'running', 'one click on Stop does not stop the run');
+  await page.shot('stop-armed');
+  await page.click('Click again to stop');
+  const end = Date.now() + 8000;
+  while ((await api(`/api/runs/${run.id}`)).body.run.status === 'running') {
+    if (Date.now() > end) assert.fail('the run did not stop');
+    await sleep(50);
+  }
+  assert.equal((await api(`/api/runs/${run.id}`)).body.run.status, 'stopped');
+});
+
+test('a run can be deleted from the app, after a confirmation', { skip }, async () => {
+  const run = await draftRun();
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('[aria-label="More actions"]')`, 'the actions menu');
+  const listed = await page.until<number>(`document.querySelectorAll('.run-item').length`, 'the run list');
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  await page.click('Delete run');
+  await sleep(200);
+  await page.shot('delete-armed');
+  assert.equal((await api(`/api/runs/${run.id}`)).status, 200, 'one click does not delete');
+  assert.ok(existsSync(run.workspace));
+  await page.click('Click again to delete');
+  await page.until(`location.hash === '#/new'`, 'the app to leave the deleted run');
+  assert.equal((await api(`/api/runs/${run.id}`)).status, 404);
+  assert.ok(!existsSync(run.workspace), 'the run folder is gone');
+  await page.until(`document.querySelectorAll('.run-item').length === ${listed - 1}`, 'the run to leave the sidebar');
+});
+
+test('the result can be seen from the app: its files, a preview, and a button that opens the folder', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  assert.equal(daemon.engine.store.getRun(run.id)!.status, 'done');
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`[...document.querySelectorAll('.file-list button')].some((b) => b.textContent.includes('work/T1.md'))`, 'the file list');
+  await page.click(
+    (await page.eval<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md')).textContent.trim()`)),
+  );
+  await page.until(`document.querySelector('.file-preview pre')?.textContent.includes('Written by builder')`, 'the file preview');
+  await page.shot('result');
+  opened.length = 0;
+  await page.click('Open result folder');
+  const end = Date.now() + 3000;
+  while (!opened.length && Date.now() < end) await sleep(50);
+  assert.deepEqual(opened, [join(run.workspace, 'main')]);
+});
+
+test('the app uses the Orchez mark (three arcs around a dot) in the sidebar and as the favicon', { skip }, async () => {
+  await page.goto(`${base()}/#/new`);
+  const mark = await page.eval<{ arcs: number; dots: number }>(`(() => {
+    const svg = document.querySelector('.brand svg');
+    return { arcs: (svg?.querySelector('path')?.getAttribute('d') ?? '').split('M').length - 1, dots: svg?.querySelectorAll('circle').length ?? 0 };
+  })()`);
+  assert.deepEqual(mark, { arcs: 3, dots: 1 });
+  const href = await page.eval<string>(`document.querySelector('link[rel="icon"]').href`);
+  const res = await fetch(href);
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type') ?? '', /svg/);
+  const icon = await res.text();
+  assert.equal((/ d="([^"]+)"/.exec(icon)?.[1] ?? '').split('M').length - 1, 3);
+  assert.match(icon, /<circle/);
+});
+
+/** Pairs of the given elements whose boxes overlap, and any that stick out of `within`. */
+const layoutCheck = (selectors: string, within: string) => `(() => {
+  const outer = document.querySelector(${JSON.stringify(within)}).getBoundingClientRect();
+  const els = [...document.querySelectorAll(${JSON.stringify(selectors)})].filter((e) => e.offsetParent);
+  const name = (e) => e.getAttribute('aria-label') || e.className || e.tagName;
+  const overlaps = [], outside = [];
+  for (let i = 0; i < els.length; i++) {
+    const a = els[i].getBoundingClientRect();
+    if (a.left < outer.left - 1 || a.right > outer.right + 1 || a.top < outer.top - 1 || a.bottom > outer.bottom + 1) outside.push(name(els[i]));
+    for (let j = i + 1; j < els.length; j++) {
+      const b = els[j].getBoundingClientRect();
+      if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps.push(name(els[i]) + ' / ' + name(els[j]));
+    }
+  }
+  return { count: els.length, overlaps, outside };
+})()`;
+
+/** Set a React-controlled field the way typing or picking would. */
+const setField = (selector: string, value: string) => `(() => {
+  const el = document.querySelector(${JSON.stringify(selector)});
+  const proto = el instanceof HTMLSelectElement ? HTMLSelectElement.prototype : el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, ${JSON.stringify(value)});
+  el.dispatchEvent(new Event(el instanceof HTMLSelectElement ? 'change' : 'input', { bubbles: true }));
+  return true;
+})()`;
+
+for (const width of [1280, 1440]) {
+  test(`at ${width}px the composer and the provider panels fit together: picker, model field, status, Test connection`, { skip }, async () => {
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    try {
+      await page.goto(`${base()}/#/new`);
+      await page.until('document.querySelectorAll(".provider-row").length === 8', 'every provider in the list');
+
+      // The real subscription CLI is picked over the mock, and its model box says it uses the CLI's default.
+      assert.equal(await page.eval('document.querySelector("[aria-label=\\"AI to use\\"]").value'), 'fake-ready');
+      assert.equal(await page.eval('document.querySelector("[aria-label=\\"Model\\"]").placeholder'), 'Model: default');
+      await page.eval(setField('[aria-label="Job description"]', 'Write a short README for a tiny CLI tool.'));
+      const foot = await page.eval<{ count: number; overlaps: string[]; outside: string[] }>(layoutCheck('.job-box-foot select, .job-box-foot input, .job-box-foot button', '.job-box'));
+      assert.equal(foot.count, 4, 'AI picker, model, team size and Propose');
+      assert.deepEqual(foot.overlaps, [], 'composer controls overlap');
+      assert.deepEqual(foot.outside, [], 'composer controls stick out of the box');
+
+      // An API endpoint without a default model needs one typed in before it can propose a team.
+      await page.eval(setField('[aria-label="AI to use"]', 'openai-compatible'));
+      await page.until('document.querySelector("[aria-label=\\"Model\\"]").placeholder === "Model id (required)"', 'the model field to ask for a model');
+      const propose = 'document.querySelector(".job-box-foot .btn.primary")';
+      assert.equal(await page.eval(`${propose}.disabled`), true);
+      await page.eval(setField('[aria-label="Model"]', 'local-model'));
+      await page.until(`!${propose}.disabled`, 'Propose to be enabled once a model is typed');
+      const foot2 = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.job-box-foot select, .job-box-foot input, .job-box-foot button', '.job-box'));
+      assert.deepEqual([...foot2.overlaps, ...foot2.outside], [], 'composer controls with a long provider name');
+
+      // Status panels for the subscription CLIs, with setup steps where something is missing.
+      const pills = await page.eval<string[]>('[...document.querySelectorAll(".provider-row .pill")].map((p) => p.textContent.trim())');
+      for (const want of ['Signed in', 'Not signed in', 'Not installed', 'Experimental']) assert.ok(pills.includes(want), `a "${want}" pill`);
+      assert.equal(await page.eval('[...document.querySelectorAll(".provider-row details.setup")].length'), 2, 'setup steps for the two CLIs that are not ready');
+      const rows = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.provider-row', '.provider-list'));
+      assert.deepEqual([...rows.overlaps, ...rows.outside], [], 'provider rows overlap');
+      const inner = await page.eval<string[]>(`[...document.querySelectorAll('.provider-row')].flatMap((row) => {
+        const r = row.getBoundingClientRect();
+        const parts = [...row.children].filter((c) => c.offsetParent && c.getBoundingClientRect().width);
+        const bad = parts.filter((c) => { const b = c.getBoundingClientRect(); return b.left < r.left - 1 || b.right > r.right + 1; }).map((c) => row.querySelector('.label').textContent + ': ' + c.className + ' sticks out');
+        for (let i = 0; i < parts.length; i++) for (let j = i + 1; j < parts.length; j++) {
+          const a = parts[i].getBoundingClientRect(), b = parts[j].getBoundingClientRect();
+          if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) bad.push(row.querySelector('.label').textContent + ': ' + parts[i].className + ' / ' + parts[j].className);
+        }
+        return bad;
+      })`);
+      assert.deepEqual(inner, [], 'parts of a provider row overlap');
+
+      // Test connection: a missing key is explained; a working endpoint says so.
+      const row = (label: string) => `[...document.querySelectorAll('.provider-row')].find((r) => r.querySelector('.label').textContent.startsWith(${JSON.stringify(label)}))`;
+      await page.click('Test connection', row('Anthropic'));
+      await page.until(`${row('Anthropic')}.querySelector('.detail').textContent.includes('ANTHROPIC_API_KEY')`, 'the missing-key explanation');
+      await page.click('Test connection', row('OpenAI-compatible'));
+      await page
+        .until(`${row('OpenAI-compatible')}.querySelector('.detail').textContent.includes('Connected to 127.0.0.1')`, 'a passing connection test')
+        .catch(async (e) => assert.fail(`${e.message}: ${await page.eval(`${row('OpenAI-compatible')}.textContent`)}`));
+      assert.equal(await page.eval(`${row('OpenAI-compatible')}.querySelector('.detail.bad')`), null);
+      await page.shot(`new-job-${width}`);
+    } finally {
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+  });
+
+  test(`at ${width}px the run header, tabs, board, Result tab and run menu don't overlap`, { skip }, async () => {
+    await page.send('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false });
+    try {
+      const run = await draftRun('mock', 4);
+      daemon.engine.store.updateRun(run.id, { title: 'A deliberately long run title that has to give way to the controls next to it' });
+      await page.goto(`${base()}/#/run/${run.id}`);
+      await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the Start button');
+      const head = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.topbar > *', '.topbar'));
+      assert.deepEqual([...head.overlaps, ...head.outside], [], 'header items overlap');
+      await page.click('Board0/4');
+      await page.until('document.querySelectorAll(".card.task").length === 4', 'four task cards');
+      const cards = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.card.task', '.pane'));
+      assert.deepEqual([...cards.overlaps, ...cards.outside], [], 'task cards overlap');
+      const panes = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.workspace > *', '.workspace'));
+      assert.deepEqual([...panes.overlaps, ...panes.outside], [], 'the board and the feed overlap');
+      await page.click('Result');
+      await page.until('!!document.querySelector(".file-list") || document.body.textContent.includes("result")', 'the Result tab');
+      await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+      await page.until(`[...document.querySelectorAll('button')].some((b) => b.textContent === 'Delete run' && b.offsetParent)`, 'the run menu');
+      const menu = await page.eval<{ inView: boolean; overlaps: string[] }>(`(() => {
+        const items = [...document.querySelectorAll('button')].filter((b) => ['Open result folder', 'Copy folder path', 'Delete run'].includes(b.textContent.trim()) && b.offsetParent && b.closest('[role="menu"], .menu'));
+        const inView = items.length > 0 && items.every((b) => { const r = b.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth && r.bottom <= innerHeight; });
+        const overlaps = [];
+        for (let i = 0; i < items.length; i++) for (let j = i + 1; j < items.length; j++) {
+          const a = items[i].getBoundingClientRect(), b = items[j].getBoundingClientRect();
+          if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) overlaps.push(items[i].textContent + ' / ' + items[j].textContent);
+        }
+        return { inView, overlaps };
+      })()`);
+      assert.ok(menu.inView, 'the run menu is fully on screen');
+      assert.deepEqual(menu.overlaps, []);
+      await page.shot(`run-${width}`);
+      await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    } finally {
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+  });
+}
+
+test('a run whose planning failed shows the reason and a "Plan again" button that plans the same job', { skip }, async () => {
+  await assert.rejects(daemon.engine.createRun({ task: 'Plan me after a failure.', providerId: 'broken', teamSize: 2 }));
+  const run = daemon.engine.store.listRuns().find((r) => r.providerId === 'broken')!;
+  assert.equal(run.status, 'failed');
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`document.querySelector('.status-note')?.textContent.includes('Planning failed: mock failure on call 1')`, 'the planning error');
+  await page.shot('planning-failed');
+  await page.click('Plan again');
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the new team');
+  assert.equal(daemon.engine.store.getAgents(run.id).length, 2);
+});

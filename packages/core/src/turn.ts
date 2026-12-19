@@ -1,0 +1,341 @@
+import type { Agent, Run, Task, TaskStatus } from './types.ts';
+import type { Provider } from './providers/types.ts';
+import { ProviderError } from './providers/types.ts';
+import type { ProviderRegistry } from './providers/index.ts';
+import type { Store } from './store.ts';
+import { hostname } from 'node:os';
+import { isRecordedProcess, type Lock } from './lease.ts';
+import type { WorkPick } from './scheduler.ts';
+import { Workspace, dirtyMainNote } from './git.ts';
+import { slugify } from './prompt.ts';
+import { buildBriefing, parseFileBlocks, parseReport, protocolInstructions, type TurnKind, type TurnReport } from './protocol.ts';
+
+export interface TurnContext {
+  store: Store;
+  providers: ProviderRegistry;
+  /** Serialises git operations on one run's repository, across processes. */
+  gitLock: Lock;
+  /** The lease owner id of the engine running this turn. */
+  owner: string;
+}
+
+/** This process no longer drives the run: another one took it over. Touch nothing. */
+class LeaseLost extends Error {
+  constructor() {
+    super('Another process took over this run.');
+  }
+}
+
+/** The agent was removed from the team while it worked. */
+class Removed extends Error {}
+
+/**
+ * One agent turn: sync the agent's worktree with main, brief it, run the provider, apply
+ * file changes, commit, merge, then move the task on the board. Any failure puts the task
+ * back where it was and pauses the run with a readable note; nothing is half-applied
+ * on the board. Partial file work stays in the agent's own worktree.
+ *
+ * Before anything that changes shared state, the turn checks that this process still holds
+ * the run's lease. And it only moves the task if nobody else changed it during the turn.
+ */
+export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, signal: AbortSignal): Promise<void> {
+  const { store } = ctx;
+  const emit = store.addEvent.bind(store);
+  const owns = () => store.ownsRun(runId, ctx.owner);
+  const run = store.getRun(runId);
+  const agent = store.getAgent(runId, pick.agent.id);
+  const task = store.getTask(runId, pick.task.id);
+  if (!run || !agent || agent.status === 'removed' || !task || !owns()) return;
+  const ref = { agentId: agent.id, taskId: task.id };
+  const statusBefore = task.status;
+  const ws = new Workspace(run.workspace);
+
+  let provider: Provider;
+  try {
+    provider = ctx.providers.get(agent.providerId ?? run.providerId);
+  } catch (err) {
+    pauseRun(store, runId, (err as Error).message);
+    return;
+  }
+
+  // Never two agent processes in one worktree: a process left by an earlier owner must be gone.
+  const leftover = store.processes(runId).find((p) => p.agentId === agent.id);
+  if (leftover) {
+    if (isRecordedProcess(leftover)) {
+      pauseRun(store, runId, `${agent.name}'s earlier process (pid ${leftover.pid}) is still running in its folder. Stop it, then resume.`, 'error');
+      return;
+    }
+    store.clearProcess(runId, agent.id, leftover.pid);
+  }
+
+  store.updateAgent(runId, agent.id, { status: 'working', currentTaskId: task.id });
+  let atStart: Task = task;
+  if (pick.kind !== 'review') {
+    atStart = store.updateTask(runId, task.id, { status: 'doing' });
+    emit(runId, 'task.updated', { status: 'doing', assignee: task.assignee }, { taskId: task.id });
+  }
+  emit(runId, 'turn.start', { kind: pick.kind, rev: agent.rev, provider: provider.id, title: task.title }, ref);
+
+  /** Did someone else (the user, another process removing an agent) change the task during the turn? */
+  const taskChanged = () => {
+    const cur = store.getTask(runId, task.id);
+    if (!cur) return null;
+    const same = cur.status === atStart.status && cur.assignee === atStart.assignee && (pick.kind !== 'review' || cur.reviewer === agent.id);
+    return same ? cur : null;
+  };
+  const stillOnTeam = () => store.getAgent(runId, agent.id)?.status !== 'removed';
+
+  let lost = false;
+  let pid: number | null = null;
+  const startedAt = Date.now();
+  try {
+    const { conflicts } = await ctx.gitLock.run(async () => {
+      if (!owns()) throw new LeaseLost();
+      return ws.syncFromMain(agent.id);
+    });
+    const wt = ws.worktree(agent.id);
+    const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
+    const briefing = buildBriefing({
+      kind: pick.kind,
+      agent,
+      task,
+      tasks: store.getTasks(runId),
+      agents: store.getAgents(runId),
+      inbox: store.inbox(runId, agent.id, agent.inboxCursor),
+      workspace: ws.describe(wt, { withContents: provider.kind === 'chat', skip: ['.team/'] }),
+      conflicts,
+      previousSummary: statusBefore === 'todo' && task.note ? task.note : null,
+      reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
+    });
+    let result;
+    try {
+      result = await provider.run({
+        system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind)}`,
+        prompt: briefing,
+        cwd: wt,
+        model: agent.model ?? run.model,
+        maxSteps: run.settings.agentMaxSteps,
+        allowShell: run.settings.allowShell,
+        signal,
+        onActivity: (a) => emit(runId, 'turn.activity', { ...a }, ref),
+        onSpawn: (p) => {
+          pid = p;
+          store.setProcess({ runId, agentId: agent.id, pid: p, host: hostname(), owner: ctx.owner, startedAt: Date.now() });
+        },
+      });
+    } finally {
+      if (pid !== null) store.clearProcess(runId, agent.id, pid);
+    }
+    if (!owns()) throw new LeaseLost();
+    if (!stillOnTeam()) throw new Removed(`${agent.name} was removed from the team`);
+    if (signal.aborted) throw new ProviderError('Stopped', provider.id);
+
+    const report = parseReport(result.text);
+    if (!report.wellFormed) {
+      emit(runId, 'run.warning', { message: `${agent.name} did not send a readable report; treating the turn as unfinished.` }, ref);
+    }
+    if (provider.kind === 'chat') {
+      for (const f of ws.writeFiles(agent.id, parseFileBlocks(result.text))) emit(runId, 'turn.activity', { kind: 'tool', summary: `Wrote ${f}` }, ref);
+    }
+
+    const merge = await ctx.gitLock.run(async () => {
+      if (!owns()) throw new LeaseLost();
+      const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
+      await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
+      return ws.integrate(agent.id);
+    });
+    if (!owns()) throw new LeaseLost();
+    if (ws.repaired.has(agent.id)) {
+      emit(runId, 'run.warning', { message: `${agent.name} changed its worktree's .git link. Orchez put it back; nothing was committed anywhere else.` }, ref);
+    }
+    if (merge.merged) emit(runId, 'git.merged', { files: merge.files }, ref);
+    if (merge.conflicts.length) emit(runId, 'git.conflict', { files: merge.conflicts }, ref);
+    if (merge.dirty.length) {
+      // The work is safe on the agent's branch; it merges on the next turn once main/ is clean.
+      const note = dirtyMainNote(merge.dirty);
+      if (pick.kind !== 'review' && taskChanged()) {
+        const back: TaskStatus = statusBefore === 'changes' ? 'changes' : 'todo';
+        const nt = store.updateTask(runId, task.id, {
+          status: back,
+          ...(back === 'todo' ? { note: `Finished (${report.summary.slice(0, 200)}) but not merged yet, because main/ had unsaved changes. Check it is complete and report done.` } : {}),
+        });
+        emit(runId, 'task.updated', { status: back, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
+      }
+      if (store.getRun(runId)?.status === 'running') pauseRun(store, runId, note, 'dirty');
+      emit(runId, 'turn.end', { kind: pick.kind, status: report.status, verdict: null, summary: report.summary, ms: Date.now() - startedAt, usage: result.usage ?? null }, ref);
+      return;
+    }
+    if (merge.markers.length) {
+      emit(runId, 'git.conflict', { files: merge.markers, markers: true }, ref);
+      emit(runId, 'run.warning', { message: `${agent.name}'s work still has conflict markers in ${merge.markers.join(', ')}, so it was not merged.` }, ref);
+    }
+
+    store.updateAgent(runId, agent.id, { inboxCursor: Math.max(agent.inboxCursor, lastMsgId) });
+    postMessages(store, runId, agent, task, report);
+    const current = taskChanged();
+    if (current) {
+      addDiscoveredTasks(store, runId, agent, report);
+      applyOutcome(store, run, agent, current, pick.kind, report, merge);
+    } else {
+      emit(
+        runId,
+        'run.warning',
+        { message: `${task.id} was changed while ${agent.name} was working on it, so this turn didn't move it on the board. The files are kept.` },
+        ref,
+      );
+    }
+    emit(
+      runId,
+      'turn.end',
+      {
+        kind: pick.kind,
+        status: report.status,
+        verdict: report.review?.verdict ?? null,
+        summary: report.summary,
+        ms: Date.now() - startedAt,
+        usage: result.usage ?? null,
+      },
+      ref,
+    );
+  } catch (err) {
+    if (err instanceof LeaseLost || !owns()) {
+      // The new owner has reset the board and will run this step again. Stay out of its way.
+      lost = true;
+      return;
+    }
+    const aborted = signal.aborted || err instanceof Removed;
+    const message = (err as Error).message;
+    if (pick.kind !== 'review' && taskChanged()?.status === 'doing') {
+      const back: TaskStatus = statusBefore === 'changes' ? 'changes' : 'todo';
+      store.updateTask(runId, task.id, { status: back });
+      emit(runId, 'task.updated', { status: back, assignee: task.assignee }, { taskId: task.id });
+    }
+    emit(runId, 'turn.error', { message, aborted, kind: pick.kind }, ref);
+    if (!aborted && store.getRun(runId)?.status === 'running') pauseRun(store, runId, `${agent.name} hit a problem: ${message.slice(0, 300)}`, 'error');
+  } finally {
+    if (!lost && owns()) {
+      const latest = store.getAgent(runId, agent.id);
+      if (latest && latest.status !== 'removed') store.updateAgent(runId, agent.id, { status: 'idle', currentTaskId: null, turns: latest.turns + 1 });
+      const r = store.getRun(runId);
+      if (r) store.updateRun(runId, { turnsUsed: r.turnsUsed + 1 });
+      // A removed agent's folder is taken away only now that nothing runs in it.
+      if (latest?.status === 'removed') await ctx.gitLock.run(() => ws.removeWorktree(agent.id)).catch(() => undefined);
+    }
+  }
+}
+
+/** True if the last review turn on this task ended without a verdict. */
+function lastReviewHadNoVerdict(store: Store, runId: string, taskId: string): boolean {
+  const last = store.lastTaskEvent(runId, taskId, 'turn.end');
+  return !!last && last.data.kind === 'review' && !last.data.verdict;
+}
+
+function pauseRun(store: Store, runId: string, note: string, reason?: string) {
+  store.updateRun(runId, { status: 'paused', statusNote: note });
+  store.addEvent(runId, 'run.status', { status: 'paused', note, ...(reason ? { reason } : {}) });
+}
+
+function resolveAgent(store: Store, runId: string, ref: string | undefined | null): string | null {
+  if (!ref) return null;
+  const id = slugify(ref);
+  const a = store.getAgent(runId, id);
+  return a && a.status !== 'removed' ? id : null;
+}
+
+function postMessages(store: Store, runId: string, agent: Agent, task: Task, report: TurnReport) {
+  for (const m of report.messages) {
+    const to = m.to === 'all' || m.to === 'user' ? m.to : (resolveAgent(store, runId, m.to) ?? 'all');
+    const msg = store.addMessage({ runId, from: agent.id, to, body: m.body, taskId: task.id });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
+  }
+}
+
+/** Agents may add up to 3 tasks per turn for work they found that nobody owns. */
+function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: TurnReport) {
+  for (const nt of report.newTasks.slice(0, 3)) {
+    const assignee = resolveAgent(store, runId, nt.assignee) ?? agent.id;
+    const reviewer = resolveAgent(store, runId, nt.reviewer);
+    const created = store.addTask({
+      runId,
+      title: nt.title,
+      description: nt.description ?? '',
+      assignee,
+      reviewer: reviewer === assignee ? null : reviewer,
+      createdBy: agent.id,
+    });
+    store.addEvent(runId, 'task.created', { title: created.title, assignee, by: agent.id }, { taskId: created.id, agentId: agent.id });
+  }
+}
+
+/** Move the task on the board according to what kind of turn it was and what the agent reported. */
+export function applyOutcome(
+  store: Store,
+  run: Run,
+  agent: Agent,
+  task: Task,
+  kind: TurnKind,
+  report: TurnReport,
+  merge: { conflicts: string[]; markers: string[] },
+) {
+  const runId = run.id;
+  const set = (status: TaskStatus, extra: Partial<Task> = {}) => {
+    const nt = store.updateTask(runId, task.id, { status, ...extra });
+    store.addEvent(runId, 'task.updated', { status, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
+  };
+
+  if (kind === 'review') {
+    if (!report.review) {
+      // No readable verdict is never approval. The reviewer is asked once more (its briefing
+      // says why); a second review without a verdict hands the task to the user.
+      if (lastReviewHadNoVerdict(store, runId, task.id)) {
+        return set('blocked', {
+          note: `${agent.name} reviewed this twice without a verdict, so it is not approved. Check it yourself and mark it done, or try again.`,
+        });
+      }
+      store.addEvent(runId, 'run.warning', { message: `${agent.name}'s review of ${task.id} had no verdict, so it doesn't count. Asking again.` }, { agentId: agent.id, taskId: task.id });
+      return;
+    }
+    if (report.review.verdict === 'approve') return set('done', { note: report.review.notes || report.summary });
+    const attempts = task.attempts + 1;
+    if (attempts > run.settings.maxFixCycles) {
+      const reviews = `${attempts} review${attempts === 1 ? '' : 's'}`;
+      const limit = `${run.settings.maxFixCycles} fix round${run.settings.maxFixCycles === 1 ? '' : 's'}`;
+      return set('blocked', { attempts, note: `Not approved after ${reviews} (this run allows ${limit}). Last notes: ${report.review.notes || report.summary}` });
+    }
+    const reassign = resolveAgent(store, runId, report.review.reassign);
+    return set('changes', { attempts, note: report.review.notes || report.summary, ...(reassign ? { assignee: reassign } : {}) });
+  }
+
+  if (merge.markers.length) {
+    // Unresolved markers never reach main. Each refusal counts as a round, so an agent
+    // that keeps ignoring them ends up under "Needs you" instead of spending the budget.
+    const attempts = task.attempts + 1;
+    const files = merge.markers.join(', ');
+    if (attempts > run.settings.maxFixCycles) {
+      return set('blocked', {
+        attempts,
+        note: `Conflict markers are still in ${files} after ${attempts} tries, so nothing was merged. Resolve them in worktrees/${agent.id}/, then try again.`,
+      });
+    }
+    return set('changes', {
+      attempts,
+      note: `Conflict markers (<<<<<<<, =======, >>>>>>>) are still in ${files}, so your work was not merged. Resolve them, keeping both sides' intent.`,
+    });
+  }
+  if (merge.conflicts.length) {
+    return set('changes', { note: `Your work conflicts with work already merged (${merge.conflicts.join(', ')}). Bring it in line with the current files.` });
+  }
+  if (report.status === 'done') {
+    const reviewer = task.reviewer && task.reviewer !== agent.id ? resolveAgent(store, runId, task.reviewer) : null;
+    return set(reviewer ? 'review' : 'done', { note: report.summary });
+  }
+  if (report.status === 'blocked') {
+    set('blocked', { note: report.summary });
+    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body: `I'm blocked on ${task.id}: ${report.summary}`, taskId: task.id });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
+    return;
+  }
+  // In progress: a fix turn keeps the reviewer's notes; a work turn keeps the agent's own notes for next time.
+  if (kind === 'fix') return set('changes');
+  return set('todo', { note: report.summary });
+}

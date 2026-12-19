@@ -1,0 +1,39 @@
+#!/usr/bin/env node
+// Stands in for the real `claude` binary in tests. Records how it was called and
+// prints a stream-json transcript like Claude Code does.
+import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const args = process.argv.slice(2);
+const log = process.env.FAKE_CLAUDE_LOG;
+if (args[0] === 'auth') {
+  // Like the real CLI: a key in the environment wins over the subscription login.
+  const viaKey = !!process.env.ANTHROPIC_API_KEY;
+  process.stdout.write(JSON.stringify({ loggedIn: true, authMethod: viaKey ? 'api_key' : 'claude.ai', subscriptionType: viaKey ? undefined : 'max', email: 'secret@example.com' }));
+  process.exit(0);
+}
+const stdin = readFileSync(0, 'utf8');
+const sysFile = args.includes('--append-system-prompt-file') ? args[args.indexOf('--append-system-prompt-file') + 1] : null;
+const system = sysFile ? readFileSync(sysFile, 'utf8') : null;
+const systemMode = sysFile ? statSync(sysFile).mode & 0o777 : null;
+if (log) appendFileSync(log, JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), stdin, system, systemMode, apiKey: process.env.ANTHROPIC_API_KEY ?? null }) + '\n');
+const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+out({ type: 'system', subtype: 'init', model: 'fake-model', apiKeySource: 'none' });
+if (process.env.FAKE_CLAUDE_MODE === 'hang') {
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
+if (process.env.FAKE_CLAUDE_MODE === 'crash') {
+  process.stderr.write('segfault-ish crash\n');
+  process.exit(3);
+}
+if (process.env.FAKE_CLAUDE_MODE === 'error') {
+  out({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached' });
+  process.exit(1);
+}
+writeFileSync(join(process.cwd(), 'hello.txt'), 'hi\n');
+out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: join(process.cwd(), 'hello.txt') } }] } });
+out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } });
+const report = '<report>{"status":"done","summary":"Wrote hello.txt"}</report>';
+out({ type: 'assistant', message: { content: [{ type: 'text', text: `All set.\n${report}` }] } });
+out({ type: 'result', subtype: 'success', is_error: false, result: `All set.\n${report}`, total_cost_usd: 0.01, num_turns: 2, usage: { input_tokens: 10, output_tokens: 5 } });
