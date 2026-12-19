@@ -71,6 +71,23 @@ export function useEscape(onEscape: () => void) {
   }, [onEscape]);
 }
 
+/** Hamburger toggle for the navigation sidebar on narrow screens. */
+export function MenuButton({ open, onClick }: { open: boolean; onClick: () => void }) {
+  return (
+    <button
+      type="button"
+      className="icon-btn menu-btn"
+      aria-label={open ? 'Close menu' : 'Open menu'}
+      aria-expanded={open}
+      onClick={onClick}
+    >
+      <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>
+        <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      </svg>
+    </button>
+  );
+}
+
 /** The Orchez mark, as on the website: a ring of three arcs around a centre dot. */
 export function BrandMark({ size = 20 }: { size?: number }) {
   return (

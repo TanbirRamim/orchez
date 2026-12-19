@@ -17,6 +17,7 @@ export function App() {
   const [allowShell, setAllowShell] = useState(false);
   const [offline, setOffline] = useState(false);
   const [runId, setRunId] = useState<string | null>(readRoute());
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const toast = useToast();
 
   const loadRuns = useCallback(async () => {
@@ -43,9 +44,19 @@ export function App() {
     };
   }, [loadRuns, loadProviders]);
 
+  useEffect(() => {
+    if (!sidebarOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSidebarOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [sidebarOpen]);
+
   const open = (id: string | null) => {
     window.location.hash = id ? `#/run/${id}` : '#/new';
     setRunId(id);
+    setSidebarOpen(false);
   };
 
   if (offline && !runs) {
@@ -62,7 +73,8 @@ export function App() {
 
   return (
     <div className="app">
-      <aside className="sidebar">
+      {sidebarOpen && <div className="scrim sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden />}
+      <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="brand">
           <BrandMark />
           Orchez
@@ -97,6 +109,8 @@ export function App() {
             runId={runId}
             providers={providers}
             offline={offline}
+            menuOpen={sidebarOpen}
+            onToggleMenu={() => setSidebarOpen((v) => !v)}
             toast={toast.show}
             onChanged={loadRuns}
             onDeleted={() => {
@@ -108,6 +122,8 @@ export function App() {
           <NewJob
             providers={providers}
             allowShell={allowShell}
+            menuOpen={sidebarOpen}
+            onToggleMenu={() => setSidebarOpen((v) => !v)}
             onProvidersChanged={loadProviders}
             onCreated={(r) => {
               loadRuns();

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Run } from '@orchez/core/types';
 import { api, type ProviderInfo } from './api.ts';
-import { Spinner } from './ui.tsx';
+import { BrandMark, MenuButton, Spinner } from './ui.tsx';
 
 const EXAMPLES = [
   'Make a tic-tac-toe game in a single HTML file',
@@ -123,12 +123,16 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
 export function NewJob({
   providers,
   allowShell,
+  menuOpen,
+  onToggleMenu,
   onCreated,
   onProvidersChanged,
 }: {
   providers: ProviderInfo[];
   /** The daemon was started with --allow-shell, so a run may ask for shell access. */
   allowShell: boolean;
+  menuOpen: boolean;
+  onToggleMenu: () => void;
   onCreated: (r: Run) => void;
   /** Reload the provider list, e.g. after the person installed a CLI or signed in. */
   onProvidersChanged: () => Promise<void>;
@@ -175,8 +179,16 @@ export function NewJob({
   };
 
   return (
-    <div className="pane">
-      <div className="compose-job">
+    <>
+      <header className="topbar mobile-topbar">
+        <MenuButton open={menuOpen} onClick={onToggleMenu} />
+        <div className="brand-inline">
+          <BrandMark size={18} />
+          <span>Orchez</span>
+        </div>
+      </header>
+      <div className="pane">
+        <div className="compose-job">
         <h2>Describe the job</h2>
         <p className="lead">Orchez proposes a small team of AI agents with a job card each. You can change anything before it starts, and while it runs.</p>
         <div className="card job-box">
@@ -279,6 +291,7 @@ export function NewJob({
           </div>
         )}
       </div>
-    </div>
+      </div>
+    </>
   );
 }
