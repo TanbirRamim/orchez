@@ -22,7 +22,8 @@ function startDaemon(home: string, port: number, env: Record<string, string> = {
   return new Promise((res, rej) => {
     const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx', MAIN], {
       env: { ...process.env, ORCHEZ_HOME: home, ORCHEZ_PORT: String(port), ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // The IPC channel is how a desktop host (and this test, on Windows) asks for a clean stop.
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     let out = '';
     child.stdout!.on('data', (d) => {
@@ -152,8 +153,9 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     assert.equal(second.cwd, first.cwd);
     assert.ok(alive(second.pid));
 
-    // a clean shutdown takes its agents with it
-    daemon.kill('SIGTERM');
+    // a clean shutdown takes its agents with it (Windows has no SIGTERM: the stop message)
+    if (process.platform === 'win32') daemon.send({ type: 'shutdown' });
+    else daemon.kill('SIGTERM');
     await new Promise((r) => daemon.once('exit', r));
     await until(() => !alive(second.pid), 'the agent to stop with the daemon', 8000).catch(() => undefined);
     assert.ok(!alive(second.pid), 'shutdown killed the running agent');

@@ -154,7 +154,8 @@ test('codex-cli: an OpenAI API key in the environment does not reach the CLI tha
   const { writeFileSync, chmodSync } = await import('node:fs');
   const { CodexCliProvider } = await import('../src/index.ts');
   const dir = mkdtempSync(join(tmpdir(), 'pg-codex-test-'));
-  const bin = join(dir, 'codex');
+  // .cjs: run through its shebang on POSIX, and with node on Windows (no shebangs there).
+  const bin = join(dir, 'codex.cjs');
   const log = join(dir, 'env.json');
   writeFileSync(
     bin,

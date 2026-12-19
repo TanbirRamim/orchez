@@ -73,6 +73,7 @@ function alive(pid: number): boolean {
 
 /** Is any process left in the process group led by `pgid`? */
 function groupAlive(pgid: number): boolean {
+  if (process.platform === 'win32') return false; // no process groups; the tree check is assertChildGone
   try {
     process.kill(-pgid, 0);
     return true;
