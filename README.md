@@ -202,3 +202,13 @@ apps/web        React UI
 ```
 
 Why things are built the way they are is in [DECISIONS.md](DECISIONS.md).
+
+## Contributing
+
+Orchez is open for contributors. Good places to start are the [good first issues](https://github.com/TanbirRamim/orchez/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) and the [roadmap](ROADMAP.md). Comment `/claim` on an issue to take it. [CONTRIBUTING.md](CONTRIBUTING.md) has the setup, the test commands and how reviews work.
+
+Questions go to [Discussions](https://github.com/TanbirRamim/orchez/discussions), bugs to [issues](https://github.com/TanbirRamim/orchez/issues/new/choose), and security problems to [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## License
+
+[MIT](LICENSE)

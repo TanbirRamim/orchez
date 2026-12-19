@@ -1,0 +1,131 @@
+name: claims
+
+# Self-serve issue claims:
+#   /claim    assigns you to the issue
+#   /unclaim  hands it back
+# A daily job frees claims with no pull request and no update for STALE_DAYS.
+
+on:
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "40 6 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: claims-${{ github.event.issue.number || 'sweep' }}
+
+env:
+  MAX_CLAIMS: "2"
+  STALE_DAYS: "14"
+
+jobs:
+  command:
+    if: >-
+      github.event_name == 'issue_comment' && !github.event.issue.pull_request &&
+      github.event.issue.state == 'open' && github.event.comment.user.type != 'Bot' &&
+      (contains(github.event.comment.body, '/claim') || contains(github.event.comment.body, '/unclaim'))
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue = context.payload.issue;
+            const user = context.payload.comment.user.login;
+            // The command must be a whole word outside quotes and code blocks.
+            let inFence = false;
+            const lines = context.payload.comment.body.split(/\r?\n/).filter((l) => {
+              if (/^\s*(```|~~~)/.test(l)) { inFence = !inFence; return false; }
+              return !inFence && !/^\s*>/.test(l);
+            });
+            const text = lines.join('\n').replace(/`[^`]*`/g, '');
+            const m = /(?:^|\s)\/(unclaim|claim)\b/.exec(text);
+            if (!m) return;
+            const assignees = issue.assignees.map((a) => a.login);
+            const labels = issue.labels.map((l) => l.name);
+            const reply = (body) => github.rest.issues.createComment({ owner, repo, issue_number: issue.number, body });
+            const react = (content) =>
+              github.rest.reactions.createForIssueComment({ owner, repo, comment_id: context.payload.comment.id, content });
+
+            if (m[1] === 'unclaim') {
+              if (!assignees.includes(user)) return;
+              await github.rest.issues.removeAssignees({ owner, repo, issue_number: issue.number, assignees: [user] });
+              await react('+1');
+              return reply(`Thanks for letting us know, @${user}. This one is open again for anyone to \`/claim\`.`);
+            }
+
+            if (assignees.includes(user)) return react('+1');
+            if (labels.includes('needs-triage')) {
+              return reply(`@${user} this issue hasn't been triaged yet, so it can't be claimed. A maintainer will take a look soon.`);
+            }
+            if (assignees.length) {
+              return reply(
+                `@${user} this one is already taken by @${assignees.join(', @')}. Claims free up after ` +
+                  `${process.env.STALE_DAYS} quiet days. Meanwhile, here are the ` +
+                  `[unclaimed good first issues](https://github.com/${owner}/${repo}/issues?q=is%3Aissue+is%3Aopen+no%3Aassignee+label%3A%22good+first+issue%22).`,
+              );
+            }
+            const { data: held } = await github.rest.search.issuesAndPullRequests({
+              q: `repo:${owner}/${repo} is:issue is:open assignee:${user}`,
+            });
+            if (held.total_count >= Number(process.env.MAX_CLAIMS)) {
+              return reply(
+                `@${user} you already have ${held.total_count} open issues here, which is the limit for now. ` +
+                  `Finish or \`/unclaim\` one first, so others get a turn too.`,
+              );
+            }
+            await github.rest.issues.addAssignees({ owner, repo, issue_number: issue.number, assignees: [user] });
+            await react('rocket');
+            await reply(
+              `All yours, @${user}. CONTRIBUTING.md has the setup and test commands. ` +
+                `If you get stuck, ask here. A draft PR or a short update every couple of weeks keeps the claim; ` +
+                `after ${process.env.STALE_DAYS} quiet days it's freed for someone else.`,
+            );
+
+  stale:
+    if: github.event_name != 'issue_comment'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const limit = Number(process.env.STALE_DAYS) * 24 * 3600 * 1000;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', assignee: '*', per_page: 100,
+            });
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              const claimers = issue.assignees.map((a) => a.login).filter((l) => l !== owner);
+              if (!claimers.length) continue;
+              // An open PR that mentions the issue counts as work in progress.
+              const { data: prs } = await github.rest.search.issuesAndPullRequests({
+                q: `repo:${owner}/${repo} is:pr is:open ${issue.number}`,
+              });
+              if (prs.items.some((pr) => new RegExp(`#${issue.number}\\b`).test(`${pr.title}\n${pr.body ?? ''}`))) continue;
+              const comments = await github.paginate(github.rest.issues.listComments, {
+                owner, repo, issue_number: issue.number, per_page: 100,
+              });
+              const events = await github.paginate(github.rest.issues.listEvents, {
+                owner, repo, issue_number: issue.number, per_page: 100,
+              });
+              const times = [
+                ...comments.filter((c) => claimers.includes(c.user?.login)).map((c) => Date.parse(c.created_at)),
+                ...events.filter((e) => e.event === 'assigned' && claimers.includes(e.assignee?.login)).map((e) => Date.parse(e.created_at)),
+              ];
+              if (!times.length || Date.now() - Math.max(...times) < limit) continue;
+              await github.rest.issues.removeAssignees({ owner, repo, issue_number: issue.number, assignees: claimers });
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: issue.number,
+                body:
+                  `@${claimers.join(', @')} it's been ${process.env.STALE_DAYS} days without a PR or an update, so I've ` +
+                  `freed this issue for someone else. No problem at all. If you're still on it, just \`/claim\` it again.`,
+              });
+            }

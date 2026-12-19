@@ -1,0 +1,49 @@
+name: Provider request
+description: Ask for an AI tool or API that Orchez should be able to run agents with.
+labels: ["provider", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Orchez uses a subscription only through the vendor's official CLI, signed in by you. It never reuses login tokens or calls a vendor API with a subscription. API-key providers and local servers are fine. See [the rules](https://github.com/TanbirRamim/orchez#subscriptions-the-rules-orchez-keeps).
+  - type: input
+    id: name
+    attributes:
+      label: Provider
+      placeholder: e.g. Mistral API, LM Studio, Cursor CLI
+    validations:
+      required: true
+  - type: dropdown
+    id: kind
+    attributes:
+      label: How would it run?
+      options:
+        - Official CLI with a subscription login
+        - API key
+        - Local server (OpenAI-compatible or its own API)
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: docs
+    attributes:
+      label: Docs
+      description: Links to its API reference or headless/non-interactive CLI docs, and how it reports tool use, errors and token usage if you know.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why this one?
+      description: What does it give you that the current providers don't? Have you tried the `openai-compatible` provider with it?
+  - type: dropdown
+    id: test
+    attributes:
+      label: Can you test it for real?
+      description: We build providers against recorded replies, but someone has to try a real run before the "Experimental" tag comes off.
+      options:
+        - Yes, I have access and can test a pull request
+        - "Yes, and I'd like to write the adapter"
+        - No
+    validations:
+      required: true

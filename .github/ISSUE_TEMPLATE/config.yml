@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or help
+    url: https://github.com/TanbirRamim/orchez/discussions/categories/q-a
+    about: Ask how to use Orchez or why something happened. Please don't open an issue for questions.
+  - name: Idea
+    url: https://github.com/TanbirRamim/orchez/discussions/categories/ideas
+    about: Rough ideas and proposals that aren't ready for an issue yet.
+  - name: Security problem
+    url: https://github.com/TanbirRamim/orchez/security/advisories/new
+    about: Report it privately, please not in a public issue.

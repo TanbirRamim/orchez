@@ -1,0 +1,36 @@
+name: Feature request
+description: Suggest something Orchez should do. For open-ended ideas, Discussions is a better place to start.
+labels: ["enhancement", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://github.com/TanbirRamim/orchez/blob/main/ROADMAP.md) first, it may already be planned. Rough ideas are welcome in [Discussions, Ideas](https://github.com/TanbirRamim/orchez/discussions/categories/ideas).
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve?
+      description: What were you trying to do, and where did Orchez get in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+      description: How it would look or work. Sketches and screenshots welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you've considered
+  - type: dropdown
+    id: help
+    attributes:
+      label: Would you like to work on this?
+      options:
+        - "Yes, I'd like to open a pull request"
+        - Maybe, with some guidance
+        - No
+    validations:
+      required: true
