@@ -463,3 +463,33 @@ test('start with more turns: a whole number from 1 to 1000 in a JSON object, nev
     await t.done();
   }
 });
+
+test('a bundled host passes its own web folder and version: /api/health reports it and the folder is served', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-opts-'));
+  const web = join(home, 'web');
+  mkdirSync(join(web, 'assets'), { recursive: true });
+  writeFileSync(join(web, 'index.html'), '<!doctype html><title>bundled</title>');
+  writeFileSync(join(web, 'assets', 'a.js'), 'console.log(1)');
+  try {
+    const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: web, version: '9.8.7' });
+    try {
+      const h = await (await fetch(`http://127.0.0.1:${d.port}/api/health`)).json();
+      assert.equal(h.version, '9.8.7');
+      assert.equal(d.hasWeb, true);
+      assert.match(await (await fetch(`http://127.0.0.1:${d.port}/`)).text(), /bundled/);
+      assert.equal((await fetch(`http://127.0.0.1:${d.port}/assets/a.js`)).status, 200);
+    } finally {
+      await d.close();
+    }
+    // null: the API only, and no web app is claimed.
+    const api = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+    try {
+      assert.equal(api.hasWeb, false);
+      assert.match(await (await fetch(`http://127.0.0.1:${api.port}/`)).text(), /web UI is not built/);
+    } finally {
+      await api.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

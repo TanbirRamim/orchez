@@ -72,7 +72,7 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
   if (opts.build && FROM_SOURCE && existsSync(join(WEB, 'package.json')) && webIsStale()) builtIn = await buildWeb(ui);
 
   const { startDaemon } = await import('@orchez/daemon');
-  const daemon = await startDaemon({ quiet: true, port: opts.port, allowShell: opts.allowShell }).catch((err: NodeJS.ErrnoException) => {
+  const daemon = await startDaemon({ quiet: true, port: opts.port, allowShell: opts.allowShell, version: opts.version }).catch((err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? 4317);
       throw new CliError(`Port ${port} is already in use`, {

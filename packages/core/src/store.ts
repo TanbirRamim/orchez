@@ -1,4 +1,3 @@
-import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -25,8 +24,9 @@ process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
   return (originalEmitWarning as (...a: unknown[]) => void).call(process, warning, ...rest);
 }) as typeof process.emitWarning;
 
-const require = createRequire(import.meta.url);
-const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
+// getBuiltinModule rather than createRequire(import.meta.url): bundled builds (the npm
+// package, the desktop app's single executable) have no file URL to resolve from.
+const { DatabaseSync } = process.getBuiltinModule('node:sqlite') as typeof import('node:sqlite');
 type Db = InstanceType<typeof DatabaseSync>;
 
 const SCHEMA = `
