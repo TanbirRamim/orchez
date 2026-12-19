@@ -53,15 +53,21 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
     };
   }, [run.id, run.status, lastSeq, toast]);
 
+  // A new file shows the spinner, not the last file's contents under its name.
+  useEffect(() => setPreview(null), [selected]);
   useEffect(() => {
-    if (!selected) return setPreview(null);
+    if (!selected) return;
     let live = true;
-    api.resultFile(run.id, selected).then(
-      (p) => live && setPreview(p),
-      (e: Error) => live && setPreview({ path: selected, size: 0, text: null, reason: e.message }),
-    );
+    // reloads as the team works, debounced like the file list
+    const t = window.setTimeout(() => {
+      api.resultFile(run.id, selected).then(
+        (p) => live && setPreview(p),
+        (e: Error) => live && setPreview({ path: selected, size: 0, text: null, reason: e.message }),
+      );
+    }, 150);
     return () => {
       live = false;
+      window.clearTimeout(t);
     };
   }, [run.id, selected, lastSeq]);
 

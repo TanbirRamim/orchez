@@ -5,11 +5,11 @@ import { isDemo, preferredProvider } from '@orchez/core/choose';
 import { api, type ProviderInfo } from './api.ts';
 import { BrandMark, Kbd, MenuButton, MOD, Skeleton, Spinner } from './ui.tsx';
 
-const EXAMPLES = [
-  'Make a tic-tac-toe game in a single HTML file',
-  'Write a one-page study guide on photosynthesis with a short quiz',
-  'Plan a 3-day trip to Lisbon on a student budget',
-  'Build a small personal website with an about page and a contact form',
+const EXAMPLES: { label: string; task: string }[] = [
+  { label: 'Tic-tac-toe game', task: 'Make a tic-tac-toe game in a single HTML file' },
+  { label: 'Study guide', task: 'Write a one-page study guide on photosynthesis with a short quiz' },
+  { label: 'Lisbon trip', task: 'Plan a 3-day trip to Lisbon on a student budget' },
+  { label: 'Personal website', task: 'Build a small personal website with an about page and a contact form' },
 ];
 
 /** The daemon refuses longer job descriptions; say so before it does. */
@@ -377,21 +377,22 @@ export function NewJob({
           )}
           <section className="examples" aria-labelledby="examples-title">
             <h2 className="examples-title" id="examples-title">
-              Try
+              Try an example
             </h2>
             <div className="example-row">
               {EXAMPLES.map((ex) => (
                 <button
-                  key={ex}
+                  key={ex.label}
+                  title={ex.task}
                   type="button"
                   className="example"
                   onClick={() => {
-                    setTask(ex);
+                    setTask(ex.task);
                     // keep the keyboard in the box, so ⌘↵ works right away
                     box.current?.focus();
                   }}
                 >
-                  {ex}
+                  {ex.label}
                 </button>
               ))}
             </div>

@@ -24,12 +24,12 @@ export interface Command {
 
 interface Registry {
   list: () => Command[];
-  version: number;
   set: (source: string, commands: Command[]) => void;
   remove: (source: string) => void;
 }
 
 const Ctx = createContext<Registry | null>(null);
+const VersionCtx = createContext(0);
 
 export function isEditable(el: EventTarget | null) {
   if (!(el instanceof HTMLElement)) return false;
@@ -70,8 +70,12 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing) return;
       const typing = isEditable(e.target);
-      // While a dialog is open only its own keys apply (the palette handles ⌘K itself).
-      if (document.querySelector('dialog[open]')) return;
+      // While a dialog is open only its own keys apply. ⌘K is still kept from the browser
+      // (Chrome and Firefox would jump to their search bar); the palette closes itself on it.
+      if (document.querySelector('dialog[open]')) {
+        if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) e.preventDefault();
+        return;
+      }
       for (const c of list()) {
         if (!c.hotkey || c.disabled) continue;
         const chord = c.hotkey.includes('mod+');
@@ -88,8 +92,14 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener('keydown', onKey);
   }, [list]);
 
-  const value = useMemo(() => ({ list, version, set, remove }), [list, version, set, remove]);
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  // Two contexts: the registry itself never changes, so registering doesn't re-render the
+  // screens that register; only the palette and the shortcut sheet follow the version.
+  const value = useMemo(() => ({ list, set, remove }), [list, set, remove]);
+  return (
+    <Ctx.Provider value={value}>
+      <VersionCtx.Provider value={version}>{children}</VersionCtx.Provider>
+    </Ctx.Provider>
+  );
 }
 
 /** Register this screen's commands while it is mounted; re-registers when `deps` change. */
@@ -104,7 +114,9 @@ export function useCommands(source: string, make: () => Command[], deps: unknown
 
 export function useCommandList() {
   const reg = useContext(Ctx);
-  return useMemo(() => reg?.list() ?? [], [reg, reg?.version]);
+  const version = useContext(VersionCtx);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  return useMemo(() => reg?.list() ?? [], [reg, version]);
 }
 
 /** Subsequence match with a small bonus for word starts and runs. Lower is better; null = no match. */

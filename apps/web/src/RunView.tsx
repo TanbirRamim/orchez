@@ -223,10 +223,12 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
         { id: 'open-folder', label: 'Open the result folder', group: 'Run', icon: <FolderOpen size={16} />, run: openFolder, disabled: run.status === 'planning' },
         { id: 'copy-path', label: 'Copy the result folder path', group: 'Run', icon: <Copy size={16} />, run: copyPath },
       ];
-      if (primary && !busy && !props.offline) list.unshift({ id: 'primary', label: primary.label, group: 'Run', icon: primary.icon, run: () => act(primary.run) });
+      // With the budget used up, continuing needs a number of turns: that is the header's Continue… popover.
+      const spent = (run.status === 'stopped' || run.status === 'paused') && run.turnsUsed >= run.settings.maxTurns;
+      if (primary && !spent && !busy && !props.offline) list.unshift({ id: 'primary', label: primary.label, group: 'Run', icon: primary.icon, run: () => act(primary.run) });
       return list;
     },
-    [narrow, feedOpen, canMessage, editable, run.status, primary?.label, busy, props.offline, message, openFolder, copyPath, toggleFeed, act],
+    [narrow, feedOpen, canMessage, editable, run.status, run.turnsUsed, run.settings.maxTurns, primary?.label, busy, props.offline, message, openFolder, copyPath, toggleFeed, act],
   );
 
   const tabs: { id: Tab; label: string; icon: ReactNode; count?: string }[] = [
@@ -268,49 +270,56 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
           onCopy={copyPath}
           onDelete={remove}
           onStop={phone && (run.status === 'running' || run.status === 'paused') && !busy ? () => act(api.stop) : undefined}
+          providerLabel={provider?.label ?? run.providerId}
         />
       </header>
-      <div className="subbar">
-        <Tabs tabs={tabs} current={current} onChange={setTab} />
-        <div className="subbar-status">
-          <StatusNote run={run} working={agents.filter((a) => a.status === 'working').length} agents={agents.length} />
-          {run.status !== 'planning' && phone && <BudgetMeter run={run} tasks={tasks} disabled={props.offline} toast={toast} />}
-          {current === 'team' && editable && agents.length > 0 && (
-            <button type="button" className="btn sm subbar-action" onClick={() => setDialog('agent')}>
-              <Plus size={14} aria-hidden /> Add agent
-            </button>
-          )}
-          {current === 'board' && editable && tasks.length > 0 && (
-            <button type="button" className="btn sm subbar-action" onClick={() => setDialog('task')}>
-              <Plus size={14} aria-hidden /> Add task
-            </button>
-          )}
-        </div>
-      </div>
       <div className={`workspace${!narrow && feedOpen ? ' with-feed' : ''}`}>
-        <section className={`pane${current === 'activity' ? ' feed-tab' : ''}`} role="tabpanel" id={`panel-${current}`} aria-labelledby={`tab-${current}`}>
-          {current === 'team' ? (
-            <TeamView
-              snap={snap}
-              providerLabel={provider?.label ?? run.providerId}
-              refresh={refresh}
-              toast={toast}
-              adding={dialog === 'agent'}
-              setAdding={(a) => setDialog(a ? 'agent' : null)}
-              onReplan={primary && run.status === 'failed' && !busy && !props.offline ? () => act(primary.run) : undefined}
-            />
-          ) : current === 'board' ? (
-            <BoardView snap={snap} refresh={refresh} toast={toast} adding={dialog === 'task'} setAdding={(a) => setDialog(a ? 'task' : null)} />
-          ) : current === 'result' ? (
-            <ResultView run={run} agents={agents} lastSeq={snap.lastSeq} toast={toast} onOpen={openFolder} />
-          ) : (
-            feed
-          )}
-        </section>
+        <div className="main-col">
+          <div className="subbar">
+            <Tabs tabs={tabs} current={current} onChange={setTab} />
+            <div className="subbar-status">
+              <StatusNote
+                run={run}
+                working={agents.filter((a) => a.status === 'working').length}
+                agents={agents.length}
+                quiet={current === 'board' && tasks.some((t) => t.status === 'blocked')}
+              />
+              {run.status !== 'planning' && phone && <BudgetMeter run={run} tasks={tasks} disabled={props.offline} toast={toast} />}
+              {current === 'team' && editable && agents.length > 0 && (
+                <button type="button" className="btn sm subbar-action" onClick={() => setDialog('agent')}>
+                  <Plus size={14} aria-hidden /> Add agent
+                </button>
+              )}
+              {current === 'board' && editable && tasks.length > 0 && (
+                <button type="button" className="btn sm subbar-action" onClick={() => setDialog('task')}>
+                  <Plus size={14} aria-hidden /> Add task
+                </button>
+              )}
+            </div>
+          </div>
+          <section className={`pane${current === 'activity' ? ' feed-tab' : ''}`} role="tabpanel" id={`panel-${current}`} aria-labelledby={`tab-${current}`}>
+            {current === 'team' ? (
+              <TeamView
+                snap={snap}
+                refresh={refresh}
+                toast={toast}
+                adding={dialog === 'agent'}
+                setAdding={(a) => setDialog(a ? 'agent' : null)}
+                onReplan={primary && run.status === 'failed' && !busy && !props.offline ? () => act(primary.run) : undefined}
+              />
+            ) : current === 'board' ? (
+              <BoardView snap={snap} refresh={refresh} toast={toast} adding={dialog === 'task'} setAdding={(a) => setDialog(a ? 'task' : null)} />
+            ) : current === 'result' ? (
+              <ResultView run={run} agents={agents} lastSeq={snap.lastSeq} toast={toast} onOpen={openFolder} />
+            ) : (
+              feed
+            )}
+          </section>
+        </div>
         {!narrow && feedOpen && feed}
       </div>
       {/* Dialogs started from the command menu while another tab is showing */}
-      {dialog === 'agent' && current !== 'team' && <TeamView snap={snap} providerLabel="" refresh={refresh} toast={toast} adding dialogOnly setAdding={(a) => setDialog(a ? 'agent' : null)} />}
+      {dialog === 'agent' && current !== 'team' && <TeamView snap={snap} refresh={refresh} toast={toast} adding dialogOnly setAdding={(a) => setDialog(a ? 'agent' : null)} />}
       {dialog === 'task' && current !== 'board' && <BoardView snap={snap} refresh={refresh} toast={toast} adding dialogOnly setAdding={(a) => setDialog(a ? 'task' : null)} />}
     </>
   );
@@ -339,7 +348,7 @@ function Tabs({ tabs, current, onChange }: { tabs: { id: Tab; label: string; ico
           role="tab"
           type="button"
           aria-selected={current === t.id}
-          aria-controls={`panel-${t.id}`}
+          aria-controls={current === t.id ? `panel-${t.id}` : undefined}
           tabIndex={current === t.id ? 0 : -1}
           className={current === t.id ? 'on' : ''}
           onClick={() => onChange(t.id)}
@@ -354,19 +363,20 @@ function Tabs({ tabs, current, onChange }: { tabs: { id: Tab; label: string; ico
 }
 
 /** One line on what the run is doing or waiting for. Always present, so nothing jumps when it changes. */
-function StatusNote({ run, working, agents }: { run: Run; working: number; agents: number }) {
+function StatusNote({ run, working, agents, quiet }: { run: Run; working: number; agents: number; quiet?: boolean }) {
   const warn = run.status === 'paused' || (run.status === 'stopped' && !!run.statusNote) || (run.status === 'done' && run.tested === false);
   const bad = run.status === 'failed';
   // The header pill already says the state; this line only adds what it doesn't.
-  const note =
-    run.status === 'planning'
+  const note = quiet
+    ? ''
+    : run.status === 'planning'
       ? (run.statusNote ?? 'Planning a team')
       : run.status === 'done' && run.tested !== false
         ? ''
         : (run.statusNote ?? (run.status === 'running' ? `${working} of ${agents} agents working` : ''));
   return (
     <div className={`status-note${warn ? ' warn' : ''}${bad ? ' bad' : ''}`} role="status" title={note || undefined}>
-      {run.status === 'planning' ? (
+      {!note ? null : run.status === 'planning' ? (
         <Spinner label="Planning" />
       ) : bad ? (
         <CircleX size={14} aria-hidden />
@@ -478,7 +488,23 @@ function StopButton({ disabled, onStop }: { disabled: boolean; onStop: () => voi
   );
 }
 
-function MoreMenu({ run, disabled, onOpen, onCopy, onDelete, onStop }: { run: Run; disabled: boolean; onOpen: () => void; onCopy: () => void; onDelete: () => void; onStop?: () => void }) {
+function MoreMenu({
+  run,
+  disabled,
+  onOpen,
+  onCopy,
+  onDelete,
+  onStop,
+  providerLabel,
+}: {
+  run: Run;
+  disabled: boolean;
+  onOpen: () => void;
+  onCopy: () => void;
+  onDelete: () => void;
+  onStop?: () => void;
+  providerLabel: string;
+}) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [confirmStop, setConfirmStop] = useState(false);
   const live = run.status === 'running' || run.status === 'planning';
@@ -517,7 +543,9 @@ function MoreMenu({ run, disabled, onOpen, onCopy, onDelete, onStop }: { run: Ru
               onSelect: () => setConfirmDelete(true),
             },
       ]}
-      footer={confirmDelete ? <div className="menu-hint">Deletes the run and its folder, including the result. This can’t be undone.</div> : null}
+      footer={
+        <div className="menu-hint">{confirmDelete ? 'Deletes the run and its folder, including the result. This can’t be undone.' : `Agents work with ${providerLabel}.`}</div>
+      }
     />
   );
 }

@@ -678,7 +678,7 @@ test('at 390px a run works on a phone: tabs include Activity, the board is a lis
     // the board: a grouped list, one status under the other, nothing to scroll sideways
     await page.click('Board0/4');
     const board = await page.until<{ scrolls: boolean; focusable: boolean; colWidth: number; stacked: boolean }>(
-      `(() => { const b = document.querySelector('.board'); if (!b) return null; const cols = [...b.querySelectorAll('.board-col')].map((c) => c.getBoundingClientRect()); return { scrolls: b.scrollWidth > b.clientWidth + 1, focusable: b.tabIndex === 0, colWidth: cols[0].width, stacked: cols.every((c, i) => i === 0 || c.top >= cols[i - 1].bottom - 1) }; })()`,
+      `(() => { const b = document.querySelector('.board'); if (!b) return null; const cols = [...b.querySelectorAll('.board-col')].map((c) => c.getBoundingClientRect()).filter((r) => r.height > 0); return { scrolls: b.scrollWidth > b.clientWidth + 1, focusable: b.tabIndex === 0, colWidth: cols[0].width, stacked: cols.every((c, i) => i === 0 || c.top >= cols[i - 1].bottom - 1) }; })()`,
       'the board',
     );
     assert.ok(!board.scrolls && board.focusable && board.stacked, `the board is a stacked list that takes keyboard focus (${JSON.stringify(board)})`);

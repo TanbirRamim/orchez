@@ -47,13 +47,15 @@ export function BoardView({
       </EmptyState>
     );
 
-  const move = async (t: Task, status: TaskStatus, message: string) => {
+  const move = async (t: Task, status: TaskStatus, message: string, failed?: string): Promise<boolean> => {
     try {
       await api.updateTask(run.id, t.id, { status });
       refresh();
       toast(message, 'success');
+      return true;
     } catch (e) {
-      toast((e as Error).message, 'error');
+      toast(failed ?? (e as Error).message, 'error');
+      return false;
     }
   };
   const resumeHint = run.status === 'paused' ? ' Resume the run to continue.' : '';
@@ -84,7 +86,9 @@ export function BoardView({
                       toast((e as Error).message, 'error');
                       return false;
                     }
-                    await move(t, 'todo', `Answer sent. ${t.id} is back with ${byId(t.assignee)?.name ?? 'the team'}.${resumeHint}`);
+                    // The answer is sent either way; if the requeue fails, say so plainly, and
+                    // Try again does only the requeue (no second message).
+                    await move(t, 'todo', `Answer sent. ${t.id} is back with ${byId(t.assignee)?.name ?? 'the team'}.${resumeHint}`, `Answer sent, but ${t.id} couldn't go back in the queue. Use Try again.`);
                     return true;
                   }}
                   onRetry={() => move(t, 'todo', `${t.id} is back in the queue.${resumeHint}`)}
@@ -150,20 +154,22 @@ function TaskCard({ task, assignee, reviewer }: { task: Task; assignee: Agent | 
     <article className={`card task s-${task.status}`} aria-label={`${task.id}: ${task.title}`}>
       <div className="task-top">
         <span className="task-id">{task.id}</span>
-        {task.dependsOn.length > 0 && task.status === 'todo' && (
-          <span className="task-after" title="Waits for these tasks">
-            after {task.dependsOn.join(', ')}
-          </span>
-        )}
+        <h4 className="task-title">{task.title}</h4>
       </div>
-      <h4 className="task-title">{task.title}</h4>
       {showNote && (
         <p className="task-note" title={task.note ?? undefined}>
           {task.note}
         </p>
       )}
       <div className="task-meta">
-        <span className="pills">{pills}</span>
+        <span className="pills">
+          {pills}
+          {task.dependsOn.length > 0 && task.status === 'todo' && (
+            <span className="task-after" title="Waits for these tasks">
+              after {task.dependsOn.join(', ')}
+            </span>
+          )}
+        </span>
         <People assignee={assignee} reviewer={reviewer} />
       </div>
     </article>
@@ -183,23 +189,30 @@ function AskRow({
   assignee: Agent | null;
   reviewer: Agent | null;
   onAnswer: (text: string) => Promise<boolean>;
-  onRetry: () => void;
-  onAccept: () => void;
+  onRetry: () => Promise<boolean>;
+  onAccept: () => Promise<boolean>;
 }) {
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
+  const guard = (fn: () => Promise<unknown>) => async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await fn();
+    } finally {
+      setBusy(false);
+    }
+  };
   const id = `ask-${task.id}`;
   return (
     <article className="card task s-blocked ask-row" aria-label={`${task.id}: ${task.title}`}>
-      <div className="ask-main">
-        <div className="task-top ask-top">
-          <span className="task-id">{task.id}</span>
-          <h4 className="task-title">{task.title}</h4>
-          <People assignee={assignee} reviewer={reviewer} />
-        </div>
-        {task.note && <p className="task-note">{task.note}</p>}
+      <div className="task-top ask-top">
+        <span className="task-id">{task.id}</span>
+        <h4 className="task-title">{task.title}</h4>
+        <People assignee={assignee} reviewer={reviewer} />
       </div>
-      <div className="ask-side">
+      {task.note && <p className="task-note">{task.note}</p>}
+      <div className="ask-actions">
         <form
           className="ask-form"
           onSubmit={async (e) => {
@@ -218,14 +231,12 @@ function AskRow({
             Answer
           </button>
         </form>
-        <div className="ask-more">
-          <button className="btn sm ghost" onClick={onRetry} title="Put it back in the queue for its owner, without an answer">
-            Try again
-          </button>
-          <button className="btn sm ghost" onClick={onAccept} title="You checked it yourself: count it as done">
-            Mark done
-          </button>
-        </div>
+        <button className="btn ghost" onClick={guard(onRetry)} disabled={busy} title="Put it back in the queue for its owner, without an answer">
+          Try again
+        </button>
+        <button className="btn ghost" onClick={guard(onAccept)} disabled={busy} title="You checked it yourself: count it as done">
+          Mark done
+        </button>
       </div>
     </article>
   );

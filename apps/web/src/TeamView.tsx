@@ -9,7 +9,6 @@ import { AgentDrawer } from './AgentDrawer.tsx';
 
 export function TeamView({
   snap,
-  providerLabel,
   refresh,
   toast,
   adding,
@@ -18,7 +17,6 @@ export function TeamView({
   onReplan,
 }: {
   snap: RunSnapshot;
-  providerLabel: string;
   refresh: () => void;
   toast: Toast;
   adding: boolean;
@@ -63,8 +61,17 @@ export function TeamView({
         </div>
       );
     return (
-      <EmptyState icon={<UserPlus size={20} strokeWidth={1.75} />} title="No team yet">
+      <EmptyState
+        icon={<UserPlus size={20} strokeWidth={1.75} />}
+        title="No team yet"
+        action={
+          <button type="button" className="btn" onClick={() => setAdding(true)}>
+            Add an agent
+          </button>
+        }
+      >
         Add an agent to get started.
+        {dialog}
       </EmptyState>
     );
   }
@@ -75,11 +82,10 @@ export function TeamView({
       <ul className="team-grid" aria-label="The team">
         {agents.map((a) => (
           <li key={a.id}>
-            <AgentCard agent={a} openTasks={tasks.filter((t) => t.assignee === a.id && t.status !== 'done').length} onOpen={() => setOpen(a.id)} title={tasks.find((t) => t.id === a.currentTaskId)?.title} />
+            <AgentCard agent={a} openTasks={tasks.filter((t) => t.assignee === a.id && t.status !== 'done').length} onOpen={() => setOpen(a.id)} title={tasks.find((t) => t.id === a.currentTaskId)?.title} finished={['done', 'stopped'].includes(run.status)} />
           </li>
         ))}
       </ul>
-      <p className="team-provider">Agents work with {providerLabel}.</p>
       {selected && <AgentDrawer run={run} agent={selected} onClose={() => setOpen(null)} refresh={refresh} toast={toast} />}
       {dialog}
     </>
@@ -90,7 +96,7 @@ export function TeamView({
  * A card that opens the agent's job card. The name is the button; it stretches over the whole
  * card for the pointer, so the card's other text stays readable text for screen readers.
  */
-function AgentCard({ agent, openTasks, onOpen, title }: { agent: Agent; openTasks: number; onOpen: () => void; title?: string }) {
+function AgentCard({ agent, openTasks, onOpen, title, finished }: { agent: Agent; openTasks: number; onOpen: () => void; title?: string; finished: boolean }) {
   const card = toJobCard(agent.prompt);
   const working = agent.status === 'working';
   return (
@@ -119,8 +125,12 @@ function AgentCard({ agent, openTasks, onOpen, title }: { agent: Agent; openTask
           </>
         ) : (
           <>
-            <span className="dot" aria-hidden />
-            <span>Idle</span>
+            {!finished && (
+              <>
+                <span className="dot" aria-hidden />
+                <span>Idle</span>
+              </>
+            )}
             {openTasks > 0 && (
               <>
                 <span className="sep" aria-hidden>

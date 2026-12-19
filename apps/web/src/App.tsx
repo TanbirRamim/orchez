@@ -77,10 +77,18 @@ function Shell() {
     setSidebarOpen(true);
   }, [sidebarOpen, closeSidebar]);
 
+  // Once Orchez answers again after an offline start, fetch the AI list it couldn't give before.
+  useEffect(() => {
+    if (!offline && providers.length === 0) loadProviders();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offline]);
+
   useEffect(() => {
     if (!sidebarOpen) return;
     sidebarRef.current?.querySelector<HTMLElement>('a, button')?.focus();
     const onKey = (e: KeyboardEvent) => {
+      // a dialog opened from the sidebar takes its own Escape
+      if (e.defaultPrevented || document.querySelector('dialog[open]')) return;
       if (e.key === 'Escape') closeSidebar();
     };
     window.addEventListener('keydown', onKey);
@@ -291,10 +299,8 @@ function RunGroup({ title, runs, current, onOpen, nth, finished }: { title: stri
             >
               <RunStatusIcon run={r} />
               <span className="visually-hidden">{runStatusOf(r).label}: </span>
-              <span className="run-item-title">
-                {r.title}
-                {nth.has(r.id) && <span className="run-item-n"> {nth.get(r.id)}</span>}
-              </span>
+              <span className="run-item-title">{r.title}</span>
+              {nth.has(r.id) && <span className="run-item-n">· {nth.get(r.id)}</span>}
               <span className="run-item-time">{relTime(r.updatedAt)}</span>
             </a>
           </li>

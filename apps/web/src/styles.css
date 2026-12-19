@@ -523,8 +523,8 @@ select:focus-visible {
 /* A disabled primary is a quiet outline, not a grey slab that looks broken. */
 .btn.primary:disabled {
   opacity: 1;
-  border-color: var(--line-2);
-  background: var(--surface-2);
+  border-color: transparent;
+  background: color-mix(in srgb, var(--text) 8%, transparent);
   color: var(--text-3);
   box-shadow: none;
 }
@@ -919,9 +919,8 @@ kbd {
   flex-shrink: 0;
   width: 20px;
   height: 20px;
-  border-radius: 5px;
-  background: var(--surface-2);
-  box-shadow: inset 0 0 0 1px var(--line-2);
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
   color: var(--text-2);
   font-size: 9.5px;
   font-weight: var(--fw-semibold);
@@ -932,19 +931,19 @@ kbd {
 .avatar.xs {
   width: 16px;
   height: 16px;
-  border-radius: 4px;
+  border-radius: 50%;
   font-size: 9px;
 }
 .avatar.md {
   width: 24px;
   height: 24px;
-  border-radius: 6px;
+  border-radius: 50%;
   font-size: 10.5px;
 }
 .avatar.lg {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: 50%;
   font-size: 12px;
 }
 .avatar.empty {
@@ -2047,12 +2046,9 @@ details[open] > summary .chev {
 }
 .task-top {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
   min-width: 0;
-  height: 16px;
-  color: var(--text-3);
-  font-size: var(--fs-micro);
 }
 .task-id {
   font-family: var(--mono);
@@ -2060,8 +2056,8 @@ details[open] > summary .chev {
   color: var(--text-3);
 }
 .task-after {
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: var(--text-3);
+  font-size: var(--fs-micro);
   white-space: nowrap;
 }
 .task .pill {
@@ -2111,7 +2107,7 @@ details[open] > summary .chev {
   flex-shrink: 0;
 }
 .people .avatar + .avatar {
-  margin-left: -4px;
+  margin-left: -5px;
   outline: 2px solid var(--surface);
 }
 .people-names {
@@ -2136,27 +2132,25 @@ details[open] > summary .chev {
 }
 .needs-you-list {
   display: grid;
-  border: 1px solid var(--line);
-  border-left: 2px solid var(--amber);
-  border-radius: var(--r);
-  background: var(--surface);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
 }
 .needs-you-list > li + li {
   border-top: 1px solid var(--line);
 }
 .ask-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(300px, 420px);
-  gap: var(--s-3) var(--s-6);
-  align-items: start;
-  padding: var(--s-3) var(--s-4);
+  gap: var(--s-2);
+  padding: var(--s-3) 0;
   border: 0;
   border-radius: 0;
   background: none;
 }
+.ask-row:hover {
+  border-color: transparent;
+}
 .ask-top {
-  height: auto;
-  margin-bottom: 4px;
+  align-items: center;
 }
 .ask-top .task-title {
   min-width: 0;
@@ -2170,25 +2164,27 @@ details[open] > summary .chev {
 }
 .ask-row .task-note {
   -webkit-line-clamp: 4;
+  max-width: 72ch;
   color: var(--text);
   font-size: var(--fs-body);
 }
-.ask-side {
-  display: grid;
-  gap: var(--s-2);
+.ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
 }
 .ask-form {
   display: flex;
+  flex: 1 1 360px;
+  max-width: 560px;
   gap: 6px;
+  margin-right: var(--s-2);
 }
 .ask-form .input {
   flex: 1;
   min-width: 0;
-}
-.ask-more {
-  display: flex;
-  gap: 2px;
-  margin-left: -8px;
 }
 
 /* --------------------------------------------------------------- activity */
@@ -2371,7 +2367,7 @@ details[open] > summary .chev {
 .feed-text.clamp {
   display: -webkit-box;
   -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   overflow: hidden;
 }
 .feed-more {
@@ -2618,9 +2614,7 @@ details[open] > summary .chev {
 .checks.ok .checks-icon {
   color: var(--green);
 }
-.checks.warn {
-  border-left: 2px solid var(--amber);
-}
+
 
 .checks.warn .checks-icon,
 .checks.warn .checks-head strong {
@@ -2704,7 +2698,7 @@ details[open] > summary .chev {
 }
 .files {
   display: grid;
-  grid-template-columns: minmax(200px, 280px) minmax(0, 1fr);
+  grid-template-columns: 220px minmax(0, 1fr);
   min-height: 360px;
   border: 1px solid var(--line);
   border-radius: var(--r);
@@ -2818,6 +2812,9 @@ details[open] > summary .chev {
 .file-preview pre {
   flex: 1;
   margin: 0;
+  border-radius: 0;
+  background: none;
+  mask-image: linear-gradient(to right, #000 calc(100% - 24px), transparent);
   max-height: 560px;
   overflow: auto;
   padding: var(--s-3) var(--s-4);
@@ -3002,9 +2999,6 @@ details[open] > summary .chev {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     row-gap: var(--s-6);
   }
-  .ask-row {
-    grid-template-columns: minmax(0, 1fr);
-  }
 }
 
 @media (max-width: 900px) {
@@ -3154,11 +3148,24 @@ details[open] > summary .chev {
     border-radius: 0;
     background: none;
   }
-  .board-col .col-empty {
+  .board-col:has(.col-empty) {
     display: none;
   }
-  .board-col:has(.col-empty) .col {
+  .board-col .col .task {
+    padding: 10px var(--s-3);
+    gap: 2px;
+  }
+  .board-col .col .task-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .board-col .col .task-note {
     display: none;
+  }
+  .board-col .col .task-meta {
+    min-height: 0;
+    margin-top: 0;
   }
   .files {
     grid-template-columns: minmax(0, 1fr);
@@ -3386,10 +3393,16 @@ details[open] > summary .chev {
   flex: 1;
 }
 .run-item-n {
+  flex-shrink: 0;
+  margin-left: -4px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
 }
 /* Job card fields read as the document they are: filled, borderless until focused. */
+:root[data-theme='dark'] .drawer-body .input,
+:root[data-theme='dark'] .drawer-body .textarea {
+  background: rgba(255, 255, 255, 0.055);
+}
 .drawer-body .input,
 .drawer-body .textarea {
   border-color: transparent;
@@ -3424,4 +3437,43 @@ details[open] > summary .chev {
   text-align: right;
   text-indent: 0;
   user-select: none;
+}
+
+.main-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.main-col > .pane {
+  flex: 1;
+}
+.limit-help {
+  max-width: 52ch;
+}
+.drawer-body .field {
+  margin-bottom: var(--s-5);
+}
+.palette-cancel {
+  display: none;
+  height: 32px;
+  padding: 0 var(--s-2);
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font: inherit;
+  font-weight: var(--fw-medium);
+}
+@media (max-width: 640px), (pointer: coarse) {
+  .palette-cancel {
+    display: inline-block;
+  }
+  .palette-esc {
+    display: none;
+  }
+}
+/* dialogs scroll inside themselves on short screens (a phone with the keyboard up) */
+.form-dialog .modal-box {
+  max-height: calc(100dvh - 24px);
+  overflow: auto;
 }

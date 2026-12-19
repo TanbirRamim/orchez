@@ -61,11 +61,16 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
             else if (e.key === 'ArrowUp') setActive((a) => Math.max(0, a - 1));
             else if (e.key === 'Home' && e.metaKey) setActive(0);
             else if (e.key === 'Enter') run(items[active]);
+            else if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) onClose();
             else return;
             e.preventDefault();
           }}
         />
         <kbd className="palette-esc">Esc</kbd>
+        {/* touch screens have no Escape key and, full screen, no backdrop to tap */}
+        <button type="button" className="palette-cancel" onClick={onClose}>
+          Cancel
+        </button>
       </div>
       <div className="palette-list" id={`${id}-list`} role="listbox" aria-label="Commands" ref={list}>
         {items.length === 0 && <div className="palette-empty">No commands match “{q}”.</div>}

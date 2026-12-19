@@ -56,10 +56,6 @@ export function runStatusOf(run: RunLike) {
   return run.status === 'done' && run.tested === false ? NOT_TESTED : RUN_STATUS[run.status];
 }
 
-export function runDotTone(run: RunLike) {
-  return runStatusOf(run).tone;
-}
-
 type GlyphKind = 'todo' | 'planning' | 'running' | 'review' | 'changes' | 'paused' | 'done' | 'done-untested' | 'stopped' | 'failed' | 'blocked';
 
 /** Status glyphs: one family of 14 px circles, so a run or a task reads at a glance, in colour or not. */
@@ -263,11 +259,33 @@ export function useMedia(query: string) {
  * A short label (and shortcut) on hover or keyboard focus, after a beat. Visual only: the
  * control keeps its own accessible name, so the tooltip is hidden from assistive tech.
  */
-export function Tip({ label, keys, children, side = 'bottom' }: { label: string; keys?: string[]; children: ReactElement<HTMLAttributes<HTMLElement>>; side?: 'bottom' | 'top' | 'right' }) {
+export function Tip({
+  label,
+  keys,
+  children,
+  side = 'bottom',
+  off,
+}: {
+  label: string;
+  keys?: string[];
+  children: ReactElement<HTMLAttributes<HTMLElement>>;
+  side?: 'bottom' | 'top' | 'right';
+  /** Suppress the tip (e.g. while the button's menu is open) without remounting the button. */
+  off?: boolean;
+}) {
   const [pos, setPos] = useState<{ x: number; y: number } | null>(null);
   const timer = useRef<number | undefined>(undefined);
+  const offRef = useRef(off);
+  offRef.current = off;
+  useEffect(() => {
+    if (off) {
+      window.clearTimeout(timer.current);
+      setPos(null);
+    }
+  }, [off]);
   const show = (el: HTMLElement, delay: number) => {
     window.clearTimeout(timer.current);
+    if (offRef.current) return;
     timer.current = window.setTimeout(() => {
       if (!el.isConnected) return;
       const r = el.getBoundingClientRect();
@@ -438,13 +456,13 @@ export function Menu({
   tip?: string;
 }) {
   const [open, setOpenState] = useState(false);
-  const setOpen = useCallback(
-    (o: boolean) => {
-      setOpenState(o);
-      onOpenChange?.(o);
-    },
-    [onOpenChange],
-  );
+  // Callers pass onOpenChange inline; a ref keeps setOpen stable so the open effect runs once per opening.
+  const changed = useRef(onOpenChange);
+  changed.current = onOpenChange;
+  const setOpen = useCallback((o: boolean) => {
+    setOpenState(o);
+    changed.current?.(o);
+  }, []);
   const wrap = useRef<HTMLDivElement>(null);
   const btn = useRef<HTMLButtonElement>(null);
   const menuId = useId();
@@ -502,7 +520,13 @@ export function Menu({
   );
   return (
     <div className={`menu-wrap${className ? ' ' + className : ''}`} ref={wrap} onKeyDown={onKey}>
-      {tip && !open ? <Tip label={tip}>{button}</Tip> : button}
+      {tip ? (
+        <Tip label={tip} off={open}>
+          {button}
+        </Tip>
+      ) : (
+        button
+      )}
       {open && (
         <div className={`menu ${align}${up ? ' up' : ''}`} role="menu" id={menuId} aria-label={label}>
           {items.map((it, i) =>

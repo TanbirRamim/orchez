@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Info } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
 import { bulletsToList, CARD_SECTIONS, setSection, toJobCard, type CardSectionKey } from '@orchez/core/prompt';
@@ -49,6 +49,8 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const dirty = draft !== agent.prompt || name.trim() !== agent.name;
+  // A discard confirmation is for the edits it was shown for: new edits ask again.
+  useEffect(() => setConfirmDiscard(false), [draft, name]);
   const canEdit = run.status !== 'failed';
 
   const switchMode = (m: Mode) => {
