@@ -549,7 +549,10 @@ test('a run whose planning failed shows the reason and a "Plan again" button tha
   const run = daemon.engine.store.listRuns().find((r) => r.providerId === 'broken')!;
   assert.equal(run.status, 'failed');
   await page.goto(`${base()}/#/run/${run.id}`);
-  await page.until(`document.querySelector('.status-note')?.textContent.includes('Planning failed: mock failure on call 1')`, 'the planning error');
+  // The reason sits in the note itself, where it can wrap, not cut off in the one-line status strip.
+  await page.until(`document.querySelector('.failed-note .failed-reason')?.textContent.includes('Planning failed: mock failure on call 1')`, 'the planning error in the note');
+  assert.equal(await page.eval(`getComputedStyle(document.querySelector('.failed-reason')).whiteSpace`), 'pre-wrap');
+  assert.equal(await page.eval(`document.querySelector('.status-note').textContent.trim()`), '', 'the status strip does not repeat it');
   await page.shot('planning-failed');
   await page.click('Plan again');
   await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the new team');

@@ -46,7 +46,8 @@ export function TeamView({
           <CircleX size={16} className="failed-icon" aria-hidden />
           <div>
             <h2 id="failed-title">Planning didn’t finish</h2>
-            <p>There is no team yet. Fix the cause shown above, then plan again: the job and its settings are kept.</p>
+            {run.statusNote && <p className="failed-reason">{run.statusNote}</p>}
+            <p>There is no team yet. Fix the cause, then plan again: the job and its settings are kept.</p>
             {onReplan && (
               <div className="failed-actions">
                 <button type="button" className="btn primary" onClick={onReplan}>

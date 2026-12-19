@@ -65,6 +65,11 @@
   --bg: #fafaf9;
   --surface: #ffffff;
   --surface-2: #f4f4f2;
+  /* raised layers: menus and toasts, dialogs, the selected segment, skeletons */
+  --surface-raised: #ffffff;
+  --surface-dialog: #ffffff;
+  --surface-selected: #ffffff;
+  --skeleton: #f4f4f2;
   --sidebar: #f4f4f2;
   --hover: rgba(23, 23, 22, 0.05);
   --active: rgba(23, 23, 22, 0.08);
@@ -100,6 +105,10 @@
   --bg: #0a0a0b;
   --surface: #101012;
   --surface-2: #161618;
+  --surface-raised: #1a1a1d;
+  --surface-dialog: #131315;
+  --surface-selected: #232326;
+  --skeleton: #1a1a1d;
   --sidebar: #0d0d0e;
   --hover: rgba(255, 255, 255, 0.05);
   --active: rgba(255, 255, 255, 0.08);

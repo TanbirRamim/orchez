@@ -884,13 +884,10 @@ kbd {
 }
 .skeleton {
   display: block;
-  background: var(--surface-2);
+  background: var(--skeleton);
   border-radius: var(--r-xs);
   position: relative;
   overflow: hidden;
-}
-:root[data-theme='dark'] .skeleton {
-  background: #1a1a1d;
 }
 .skeleton::after {
   content: '';
@@ -1045,13 +1042,10 @@ code {
   max-width: min(320px, calc(100vw - 24px));
   padding: var(--s-1);
   border-radius: var(--r);
-  background: var(--surface);
+  background: var(--surface-raised);
   box-shadow: var(--shadow-pop);
   transform-origin: top right;
   animation: pop-in var(--t) var(--ease-out);
-}
-:root[data-theme='dark'] .menu {
-  background: #18181b;
 }
 .menu.end {
   right: 0;
@@ -1185,12 +1179,9 @@ dialog.modal:focus-visible {
   outline: none;
 }
 .modal-box {
-  background: var(--surface);
+  background: var(--surface-dialog);
   border-radius: var(--r-lg);
   box-shadow: var(--shadow-sheet);
-}
-:root[data-theme='dark'] .modal-box {
-  background: #131315;
 }
 .form-dialog,
 .sheet-dialog {
@@ -1462,12 +1453,9 @@ dialog.modal:focus-visible {
   font-weight: var(--fw-medium);
 }
 .seg button.on {
-  background: var(--surface);
+  background: var(--surface-selected);
   color: var(--text);
   box-shadow: 0 0 0 1px var(--line-2), var(--shadow-sm);
-}
-:root[data-theme='dark'] .seg button.on {
-  background: #232326;
 }
 
 /* scrim behind the narrow-screen sidebar */
@@ -1497,15 +1485,12 @@ dialog.modal:focus-visible {
   gap: var(--s-2);
   padding: 10px var(--s-2) 10px var(--s-3);
   border-radius: var(--r);
-  background: var(--surface);
+  background: var(--surface-raised);
   box-shadow: var(--shadow-pop);
   color: var(--text);
   line-height: 1.45;
   pointer-events: auto;
   animation: toast-in var(--t-slow) var(--ease-out);
-}
-:root[data-theme='dark'] .toast {
-  background: #1a1a1d;
 }
 @keyframes toast-in {
   from {
@@ -3397,6 +3382,12 @@ details[open] > summary .chev {
   margin-top: var(--s-1);
   color: var(--text-2);
   line-height: 1.5;
+}
+.failed-note .failed-reason {
+  margin-top: var(--s-2);
+  color: var(--red);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .failed-actions {
   display: flex;
