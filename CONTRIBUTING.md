@@ -67,10 +67,14 @@ packages/core     the engine: store (SQLite), scheduler, planner, turns, git wor
 apps/cli          the `orchez` command: main.ts (commands), commands.ts (help, flags), ui.ts (output), live.ts (run view)
 apps/daemon       HTTP + live events API on 127.0.0.1:4317, serves the built web UI
 apps/web          React UI (Vite); test/ui.test.ts drives it in headless Chrome
+packages/orchez   the npm package: build.mjs bundles the CLI, daemon and core into one file, plus the built web UI
+packages/orchez   the npm package: build.mjs bundles the CLI, daemon and core into one file, plus the built web UI
 scripts/smoke     helpers for checking real runs by hand
 ```
 
-Everything is TypeScript run directly with `tsx`. There is no build step except for the web UI.
+Everything is TypeScript run directly with `tsx`. There is no build step except for the web UI and the npm package.
+
+For how a run moves through these packages, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Tests
 

@@ -1,0 +1,102 @@
+# How Orchez fits together
+
+A short map of the code for people who want to change it. CONTRIBUTING.md covers setup, tests and the PR flow; this page is about where things live and how a run moves through them.
+
+## The packages
+
+| Package | What it owns |
+| --- | --- |
+| `packages/core` | Everything that matters: the `Engine`, the SQLite `Store`, the planner, the scheduler, one agent turn, git worktrees, checks and all providers. No HTTP, no UI. |
+| `apps/daemon` | A small Hono server (`createApp`, `startDaemon` in `src/server.ts`). It turns HTTP calls into `Engine` calls, streams run events over SSE and serves the built web app. Default port 4317. |
+| `apps/cli` | The `orchez` command. `src/main.ts` runs commands with its own in-process `Engine`; `orchez serve` (`src/serve.ts`) starts the daemon in the same process instead, and in a clone it rebuilds the web app first when it's out of date. |
+| `apps/web` | The React UI (Vite). It talks to the daemon only through `src/api.ts`; `src/hooks.ts` keeps a run snapshot fresh from the event stream. It also imports a few pure helpers from core (`@orchez/core/types`, `prompt`, `describe`, `estimate`, `choose`), never the engine. |
+| `packages/orchez` | The npm package. `build.mjs` bundles the CLI, daemon and core into `dist/orchez.js` with esbuild and copies the built web app into `web/`; `bin/orchez.js` checks the Node version and loads the bundle. |
+
+The daemon and the CLI both build the same thing: `new Store(dbPath(home))` plus `new Engine({ store, providers: defaultRegistry(), home })`. So anything you add to the engine shows up in both.
+
+## Where state lives
+
+- `~/.orchez/state.db` (or `$ORCHEZ_HOME/state.db`): one SQLite file with the tables `runs`, `agents`, `tasks`, `messages`, `events` and `processes`. See `SCHEMA` and the migrations in `packages/core/src/store.ts`.
+- `~/.orchez/runs/<run id>/main/`: a git repo per run. This is the result the user gets.
+- `~/.orchez/runs/<run id>/worktrees/<agent id>/`: one git worktree per agent, on branch `agents/<agent id>`. Agents never write to `main/` directly.
+- `.team/` inside the run's repo mirrors every job card, so edits to a card are a git diff (`Engine.syncTeamFolder`).
+
+Every change to a run is also an event row. The UI and the CLI never compute state on their own: they read a snapshot and follow events.
+
+## A run, start to finish
+
+```mermaid
+flowchart LR
+  A[createRun] --> B[plan: Workspace.init + planTeam]
+  B --> C[draft: user reviews the team]
+  C --> D[start: Engine loop]
+  D --> E[pickWork]
+  E --> F[runTurn]
+  F --> G[commitAll + integrate into main]
+  G --> H[applyOutcome moves the task]
+  H --> E
+  H --> I[done when every task is done]
+```
+
+1. **Create.** `Engine.createRun` (`packages/core/src/engine.ts`) checks the input, stores a run with status `planning` and starts planning. The daemon passes `wait: false` and returns at once; the CLI waits.
+2. **Plan.** `Engine.plan` calls `Workspace.init` (a fresh repo with `GOAL.md`), then `planTeam` in `planner.ts` asks the provider for a team. The planner prompt sizes the team and the tasks to the job and to the turn budget, and asks for a final check task (`kind: 'check'`) for someone who didn't build the work. `normalizePlan` cleans up whatever came back; after two unusable replies `fallbackPlan` gives a simple two-person team. Agents and tasks go into the store, the cards go into `.team/`, and the run becomes `draft`, with a note from `budgetNote` (`estimate.ts`) if the plan looks too big for the budget. If the provider fails, the run is `failed` and `Engine.replan` can try again with the same job.
+3. **Review the team.** In `draft` the user edits cards, agents and tasks (daemon routes under `/api/runs/:id/agents` and `/tasks`). A job card is one Markdown document; `prompt.ts` parses and writes its sections, so the plain and advanced editors can't drift apart. Renaming an agent also updates its teammates' cards (`renameSelfInPrompt`, `updateTeammateInPrompt`).
+4. **Loop.** `Engine.start` sets `running` and starts the loop. Each round, `pickWork` in `scheduler.ts` gives every idle agent one thing, in this order: a review waiting for it, its own work that came back with changes, then its next `todo` task whose dependencies are done. The settings `parallel` and `maxTurns` cap how many turns run at once and in total. The loop pauses instead of running a turn if `main/` has the user's unsaved edits, and when nothing can move it explains why with `stallReason`.
+5. **One turn.** `runTurn` in `turn.ts`:
+   - syncs the agent's worktree with `main` (`Workspace.syncFromMain`);
+   - on a review or check turn, opens the result's web page in headless Chrome when there is one (see "Checks" below);
+   - builds the briefing (`buildBriefing` in `protocol.ts`) and calls `provider.run`;
+   - reads the agent's report with `parseReport`; for chat providers it also writes the `<file>` blocks from the reply with `Workspace.writeFiles`;
+   - under the run's git lock, commits in the worktree (`commitAll`) and merges into `main` (`integrate`);
+   - moves the task with `applyOutcome`.
+
+   If anything throws, the task goes back to where it was and the run pauses with a readable note. Nothing is half-applied on the board.
+6. **Review.** When a worker reports `done` and the task has a reviewer, the task goes to `review` instead of `done`. The reviewer's turn ends in `approve` (task `done`), changes requested (task `changes`, back to the worker or to someone it names), or `blocked` once the task has used up the run's fix rounds (`maxFixCycles`). A review with no readable verdict never counts as approval: the reviewer is asked once more, and a second miss blocks the task.
+7. **Questions.** An agent can ask the person something: the report's `question` field, a message to the user that asks something (`asksSomething`), or a `blocked` report. The question is stored on the task, and while it is open the task can't be `done` or approved; it waits as `blocked`. `Engine.answerTask` (`POST /api/runs/:id/tasks/:taskId/answer`) records the answer in the task's `answers`, sends it to the owner and puts a blocked task back in its owner's queue. Every later briefing lists the answers. `openQuestions` in `report.ts` is what the app and the CLI show as still waiting.
+8. **Finish.** When every task is `done` the run is `done`. `runReport` in `report.ts` decides whether it was really tested (some check ran the work or opened the page) and the run's note says so. Running out of turns stops it (`stopped`); the user can continue it, and with no number given `moreTurns` in `estimate.ts` picks how many to add.
+
+Run statuses are `planning`, `draft`, `running`, `paused`, `done`, `stopped` and `failed`. Task statuses are `todo`, `doing`, `review`, `changes`, `done` and `blocked`, and a task's kind is `work` or `check`. All are in `packages/core/src/types.ts`.
+
+## Checks
+
+Reviews and check tasks verify the work, unless the run's `verify` setting is off:
+
+- **The page.** If Chrome is installed, `findEntryPage` (`site.ts`) finds the result's web page and `checkPage` in `render.ts` opens it in headless Chrome (`chrome.ts`). The page can only reach its own files. Console errors, blocked requests, text, controls and layout go into the briefing (`formatPageCheck`), and agents that can open files also get screenshots in a `.orchez/` folder that is removed after the turn.
+- **Running code.** On a provider with a sandbox (only Claude Code for now), a check may run code inside it: confined to its own worktree, no network, no secrets (`sandboxPolicy` in `turn.ts`, `claudeSandboxSettings` in `sandbox.ts`). Other providers can only run code when the user turned on `allowShell`, and then it isn't confined.
+- **Honest claims.** The report says how it checked (`executed`, `rendered` or `read`). `checkClaim` in `turn.ts` turns a claim into `read` when the turn ran no command or Orchez opened no page.
+
+`abilities.ts` tells the planner and each turn what the team can and can't do, so nobody plans a check that can't happen. The "Open the page" button uses `startSiteServer` in `site.ts` (`POST /api/runs/:id/site`).
+
+## Git and safety
+
+`Workspace` in `packages/core/src/git.ts` does all git work. `integrate` merges an agent branch with `--no-ff`. On a conflict it aborts the merge, leaves `main` untouched and the agent fixes it on its next turn. A branch whose files still contain conflict markers is not merged at all. When git itself can't run (no Command Line Tools, Xcode licence not accepted), `explainGitFailure` turns the error into what to do, and `checkGit` lets `orchez serve` warn at startup.
+
+Paths that come from a model are treated as hostile. `safe-path.ts` refuses `.git` in any spelling, absolute paths, `..` and symlinks, and one bad path means nothing in the batch is written.
+
+Several processes can share `state.db` (a daemon and a CLI run, for example). A run is driven by whoever holds its lease: the run's owner and heartbeat in the store, with the staleness rules in `lease.ts`. Git work goes through a `FileLock` (also in `lease.ts`) on the run's folder. When the daemon starts, and every 10 seconds after that, `Engine.recover` picks up running runs whose owner went away.
+
+## Providers
+
+A provider gets a system prompt and a user prompt and returns the reply text (`providers/types.ts`). There are two kinds:
+
+- `agentic`: an installed coding CLI that edits files in the worktree with its own tools: `claude-cli.ts`, `codex-cli.ts`, `agy-cli.ts`. The engine only reads their final report.
+- `chat`: text in, text out: the API-key providers in `providers/api/` (Anthropic, OpenAI, Gemini, OpenRouter, Nebius and any OpenAI-compatible server), Ollama in `http.ts`, and the offline `mock.ts`. The engine writes the files they return.
+
+`defaultRegistry` in `providers/index.ts` is the list the app offers. Shared plumbing for the API-key providers, including retries and key redaction, is in `providers/api/common.ts`. `preferredProvider` in `choose.ts` picks the first-run default in the app and the CLI: a ready, real provider, never the demo.
+
+## Live updates
+
+`Store.addEvent` writes an event and tells in-process subscribers. The daemon's `GET /api/runs/:id/events` streams them as SSE, reading with `eventsAfter`, so events written by another process still arrive. The web app follows that stream with `followEvents` in `apps/web/src/api.ts`. `describeEvent` in `packages/core/src/describe.ts` turns events into the one-line sentences you see both in the web activity feed (`ActivityFeed.tsx`) and in the terminal (`apps/cli/src/live.ts`).
+
+## Where to start
+
+- **A new provider:** copy the closest file in `packages/core/src/providers/`, add it to `defaultRegistry` (or to `apiKeyProviders` in `providers/api/index.ts`), and add tests next to `packages/core/test/providers.test.ts`, `api-providers.test.ts` or `cli-adapters.test.ts`. Recorded replies go in `packages/core/test/fixtures/`.
+- **Scheduling or board rules:** `scheduler.ts` and `applyOutcome` in `turn.ts`; tests in `failures.test.ts`, `engine.test.ts`, `review-rules.test.ts` and `questions.test.ts`.
+- **Team size and turn budgets:** `planner.ts` and `estimate.ts`; tests in `planner.test.ts` and `sizing.test.ts`.
+- **Checks:** `render.ts`, `site.ts`, `sandbox.ts` and `checkClaim`; tests in `render.test.ts` and `verify.test.ts`. `sandbox-real.test.ts` uses a real Claude Code sandbox and only runs with `ORCHEZ_REAL_CLAUDE=1`.
+- **What agents are told:** `protocol.ts` (briefing and report format) and `prompt.ts` (job cards); tests in `protocol.test.ts` and `prompt.test.ts`.
+- **Git behaviour:** `git.ts`, with `git.test.ts`, `conflicts.test.ts` and `git-setup.test.ts`.
+- **An API route:** `apps/daemon/src/server.ts`, tests in `apps/daemon/test/api.test.ts`.
+- **A CLI command:** add it to `COMMANDS` in `apps/cli/src/commands.ts` and handle it in `dispatch` in `apps/cli/src/main.ts`. Output style is in `docs/CLI-STYLE.md`.
+- **A screen in the web app:** `apps/web/src/`, starting from `App.tsx`. Shared pieces (icons, menus, modals) are in `ui.tsx`, keyboard commands and the ⌘K palette in `commands.tsx` and `CommandPalette.tsx`, colours and type in `styles/tokens.css`. UI tests are in `apps/web/test/ui.test.ts`.
+- **The npm package:** `packages/orchez/build.mjs`; `smoke.mjs` there starts the built bundle and finishes a demo run. CI runs both.
