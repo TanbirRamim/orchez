@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fileManagerCommand } from '@orchez/core';
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
@@ -87,12 +88,20 @@ export interface AppOptions {
   opener?: (path: string) => Promise<void>;
 }
 
-/** Open a folder with the system's file manager, without a shell. */
+/**
+ * Open a folder with the system's file manager, without a shell. explorer is a GUI program,
+ * so no console window appears; windowsHide would hide the folder window itself.
+ */
 export function openFolder(path: string): Promise<void> {
-  const [cmd, args] =
-    process.platform === 'darwin' ? ['open', [path]] : process.platform === 'win32' ? ['explorer', [path]] : ['xdg-open', [path]];
   return new Promise((res, rej) => {
-    const child = spawn(cmd, args as string[], { stdio: 'ignore', detached: true });
+    let cmd;
+    try {
+      cmd = fileManagerCommand(path);
+    } catch (err) {
+      rej(err);
+      return;
+    }
+    const child = spawn(cmd.command, cmd.args, { stdio: 'ignore', detached: true, windowsHide: false });
     child.once('error', rej);
     child.once('spawn', () => {
       child.unref();

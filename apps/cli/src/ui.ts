@@ -157,8 +157,8 @@ export function binName(env: Env): string {
 }
 
 /** `~/…` for paths under the home folder: shorter, and doesn't print the user name. */
-export function tildify(p: string, home = homedir()) {
-  return home && (p === home || p.startsWith(home + '/')) ? '~' + p.slice(home.length) : p;
+export function tildify(p: string, home = homedir(), separator = process.platform === 'win32' ? '\\' : '/') {
+  return home && (p === home || p.startsWith(home + separator)) ? '~' + p.slice(home.length) : p;
 }
 
 // ---------------------------------------------------------------------------
