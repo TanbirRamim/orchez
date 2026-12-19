@@ -70,6 +70,14 @@ class Page {
     );
     await this.clickAt(box.x, box.y);
   }
+  /** Press a key the way a keyboard would. `mods`: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. */
+  async press(key: string, mods = 0) {
+    const code = key.length === 1 ? (/[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : key === '?' ? 'Slash' : /\d/.test(key) ? `Digit${key}` : '') : key;
+    const vk = key === 'Escape' ? 27 : key === 'Enter' ? 13 : key === 'Tab' ? 9 : key === 'ArrowDown' ? 40 : key === 'ArrowUp' ? 38 : key === 'ArrowRight' ? 39 : key === 'ArrowLeft' ? 37 : key === '?' ? 191 : key.toUpperCase().charCodeAt(0);
+    const text = key.length === 1 && !(mods & 6) ? key : undefined;
+    await this.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers: mods, text });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers: mods });
+  }
   async clickAt(x: number, y: number) {
     for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
       await this.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
@@ -546,4 +554,148 @@ test('a run whose planning failed shows the reason and a "Plan again" button tha
   await page.click('Plan again');
   await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the new team');
   assert.equal(daemon.engine.store.getAgents(run.id).length, 2);
+});
+
+/* ------------------------------------------------- keyboard, palette, dialogs, phones */
+
+const MOD = process.platform === 'darwin' ? 4 : 2;
+
+test('⌘K opens the command menu: it lists commands, filters as you type, runs one with Enter and gives focus back', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the run screen');
+  await page.eval(`document.querySelector('#tab-board').focus()`);
+  await page.press('k', MOD);
+  await page.until(`document.querySelector('dialog.palette')?.open && document.activeElement === document.querySelector('.palette input')`, 'the palette, with focus in its field');
+  const listed = await page.eval<string[]>(`[...document.querySelectorAll('.palette [role=option] .palette-label')].map((e) => e.textContent)`);
+  for (const want of ['Start the team', 'New job', 'Show the board', 'Add a task', 'Theme: dark']) assert.ok(listed.includes(want), `"${want}" in the palette`);
+  // the field is a combobox pointing at the active option
+  assert.equal(await page.eval(`document.querySelector('.palette input').getAttribute('role')`), 'combobox');
+  for (const ch of 'shw rsult') await page.press(ch);
+  await page.until(`document.querySelector('.palette [aria-selected=true] .palette-label')?.textContent === 'Show the result'`, 'a fuzzy match on top');
+  await page.press('Enter');
+  await page.until(`!document.querySelector('dialog.palette') && document.querySelector('#tab-result')?.getAttribute('aria-selected') === 'true'`, 'the command to run and the palette to close');
+  await page.until(`document.activeElement?.id === 'tab-board' || document.activeElement?.closest('.main')`, 'focus back in the page');
+  // Escape closes it without running anything
+  await page.press('k', MOD);
+  await page.until(`!!document.querySelector('dialog.palette')?.open`, 'the palette again');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.palette')`, 'Escape to close the palette');
+});
+
+test('single-key shortcuts switch tabs and screens, open the shortcut sheet, and stay quiet while typing', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-team')`, 'the run tabs');
+  await page.eval(`document.activeElement?.blur()`);
+  await page.press('2');
+  await page.until(`document.querySelector('#tab-board').getAttribute('aria-selected') === 'true'`, '2 to show the board');
+  await page.press('3');
+  await page.until(`document.querySelector('#tab-result').getAttribute('aria-selected') === 'true'`, '3 to show the result');
+  await page.press('1');
+  await page.until(`document.querySelector('#tab-team').getAttribute('aria-selected') === 'true'`, '1 to show the team');
+  // ? opens the sheet, which lists the keys in readable text
+  await page.press('?', 8);
+  await page.until(`!!document.querySelector('dialog.shortcuts')?.open`, 'the shortcut sheet');
+  const rows = await page.eval<string[]>(`[...document.querySelectorAll('.shortcut-row')].map((r) => r.querySelector('dt').textContent + '=' + r.querySelector('dd').textContent)`);
+  assert.ok(rows.includes('Show the board=2'), rows.join(', '));
+  assert.ok(rows.some((r) => r.startsWith('New job=')), 'New job is listed');
+  // keys don't leak through an open dialog
+  await page.press('3');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.shortcuts')`, 'Escape to close the sheet');
+  // typing in the message box doesn't fire shortcuts
+  await page.eval(`document.querySelector('.composer-input').focus()`);
+  await page.press('2');
+  await page.press('c');
+  assert.equal(await page.eval(`document.querySelector('.composer-input').value`), '2c');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true');
+  // C opens a new job
+  await page.eval(`document.activeElement.blur()`);
+  await page.press('c');
+  await page.until(`location.hash === '#/new' && !!document.querySelector('[aria-label="Job description"]')`, 'C to open a new job');
+});
+
+test('dialogs are modal: focus moves in, Tab stays inside, Escape closes and focus returns to the button', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-board')`, 'the run tabs');
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.click('Add task');
+  await page.until(`document.querySelector('dialog.form-dialog')?.open && document.activeElement?.id === 't-title'`, 'the dialog with focus in its first field');
+  assert.equal(await page.eval(`document.querySelector('dialog.form-dialog').getAttribute('aria-labelledby')`), 'add-task-title');
+  // the page behind is inert: Tab cycles through the dialog's own controls only
+  for (let i = 0; i < 12; i++) {
+    await page.press('Tab');
+    assert.ok(await page.eval<boolean>(`!!document.activeElement?.closest('dialog') || document.activeElement === document.body`), 'focus left the dialog');
+  }
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.form-dialog')`, 'Escape to close the dialog');
+  await page.until(`document.activeElement?.textContent?.trim() === 'Add task'`, 'focus back on Add task');
+  // the job card sheet: unsaved edits make Escape ask first
+  await page.eval(`document.querySelector('#tab-team').click()`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').focus(); document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  await page.eval(setField('#card-name', 'Renamed Agent'));
+  await page.press('Escape');
+  await page.until(`[...document.querySelectorAll('dialog.drawer button')].some((b) => b.textContent === 'Click again to discard')`, 'a discard confirmation');
+  assert.ok(await page.eval(`!!document.querySelector('dialog.drawer')?.open`), 'one Escape does not drop the edits');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the second Escape to close');
+  await page.until(`document.activeElement?.classList.contains('stretch')`, 'focus back on the agent card');
+});
+
+test('the theme can be set to light or dark and is remembered', { skip }, async () => {
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('Dark');
+  await page.until(`document.documentElement.dataset.theme === 'dark' && localStorage.getItem('orchez-theme') === 'dark'`, 'dark theme');
+  await page.send('Page.reload');
+  await page.until(`document.readyState === 'complete' && document.documentElement.dataset.theme === 'dark'`, 'dark theme after a reload');
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('Light');
+  await page.until(`document.documentElement.dataset.theme === 'light'`, 'light theme');
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('System');
+  await page.until(`localStorage.getItem('orchez-theme') === null`, 'back to the system theme');
+});
+
+test('at 390px a run works on a phone: tabs include Activity, the board is a list, the job card is a bottom sheet', { skip }, async () => {
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  try {
+    const run = await draftRun('mock', 4);
+    await page.goto(`${base()}/#/run/${run.id}`);
+    await page.until(`!!document.querySelector('#tab-activity')`, 'an Activity tab on a phone');
+    assert.ok(await page.eval<boolean>(`document.documentElement.scrollWidth <= innerWidth`), 'no sideways page scroll');
+    // header items stay on screen and don't overlap
+    const head = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.topbar > *', '.topbar'));
+    assert.deepEqual([...head.overlaps, ...head.outside], [], 'header items overlap at 390px');
+    // the activity is a tab, with the message box
+    await page.click('Activity');
+    await page.until(`!!document.querySelector('.feed-pane.as-tab .composer-input')`, 'the feed as a tab, with the composer');
+    // the board: a grouped list, one status under the other, nothing to scroll sideways
+    await page.click('Board0/4');
+    const board = await page.until<{ scrolls: boolean; focusable: boolean; colWidth: number; stacked: boolean }>(
+      `(() => { const b = document.querySelector('.board'); if (!b) return null; const cols = [...b.querySelectorAll('.board-col')].map((c) => c.getBoundingClientRect()); return { scrolls: b.scrollWidth > b.clientWidth + 1, focusable: b.tabIndex === 0, colWidth: cols[0].width, stacked: cols.every((c, i) => i === 0 || c.top >= cols[i - 1].bottom - 1) }; })()`,
+      'the board',
+    );
+    assert.ok(!board.scrolls && board.focusable && board.stacked, `the board is a stacked list that takes keyboard focus (${JSON.stringify(board)})`);
+    assert.ok(board.colWidth > 320, `a group is the full width (${board.colWidth})`);
+    // the job card opens as a bottom sheet that fills the width
+    await page.click('Team4');
+    await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+    const sheet = await page.until<{ left: number; right: number; bottom: number }>(
+      `(() => { const d = document.querySelector('dialog.drawer'); if (!d?.open) return null; const r = d.getBoundingClientRect(); return { left: r.left, right: r.right, bottom: r.bottom }; })()`,
+      'the job card sheet',
+    );
+    await sleep(300);
+    assert.ok(sheet.left <= 1 && sheet.right >= 389 && Math.abs(sheet.bottom - 844) <= 2, `bottom sheet edge to edge (${JSON.stringify(sheet)})`);
+    await page.press('Escape');
+    await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close');
+    await page.shot('phone-run');
+  } finally {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
 });

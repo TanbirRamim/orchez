@@ -67,27 +67,26 @@ function NumberForm({
     }
   };
   return (
-    <form
-      className="menu budget-pop"
-      role="dialog"
-      aria-label={label}
-      tabIndex={-1}
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submit();
-      }}
-    >
-      <label className="limit">
-        <span>{label}</span>
-        <input className="input" type="number" min={min} max={max} value={value} autoFocus onChange={(e) => setValue(e.target.value)} />
-      </label>
-      <div className="budget-note">{note}</div>
-      {!ok && <div className="budget-note bad">{max < min ? 'This run has used the largest budget there is.' : `A whole number from ${min} to ${max}.`}</div>}
-      {error && <div className="budget-note bad">{error}</div>}
-      <button className="btn primary" type="submit" disabled={!ok || busy}>
-        {action(Number(value))}
-      </button>
-    </form>
+    <div className="menu budget-pop" role="dialog" aria-label={label} tabIndex={-1}>
+      <form
+        className="budget-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <label className="limit">
+          <span>{label}</span>
+          <input className="input" type="number" min={min} max={max} value={value} autoFocus onChange={(e) => setValue(e.target.value)} />
+        </label>
+        <div className="budget-note">{note}</div>
+        {!ok && <div className="budget-note bad">{max < min ? 'This run has used the largest budget there is.' : `A whole number from ${min} to ${max}.`}</div>}
+        {error && <div className="budget-note bad">{error}</div>}
+        <button className="btn primary" type="submit" disabled={!ok || busy}>
+          {action(Number(value))}
+        </button>
+      </form>
+    </div>
   );
 }
 
@@ -98,7 +97,7 @@ function estimateNote(tasks: Task[]) {
 }
 
 /** The turn meter. Click it to change the budget; it shows what the plan is likely to need. */
-export function BudgetMeter({ run, tasks, disabled, toast }: { run: Run; tasks: Task[]; disabled: boolean; toast: (m: string) => void }) {
+export function BudgetMeter({ run, tasks, disabled, toast }: { run: Run; tasks: Task[]; disabled: boolean; toast: (m: string, tone?: 'neutral' | 'success' | 'error') => void }) {
   const [open, setOpen] = useState(false);
   const { ref, trigger, close, onKeyDown } = useDismiss(open, setOpen);
   const left = run.settings.maxTurns - run.turnsUsed;

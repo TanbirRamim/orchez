@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
+import { Info } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
 import { bulletsToList, CARD_SECTIONS, setSection, toJobCard, type CardSectionKey } from '@orchez/core/prompt';
 import { api } from './api.ts';
-import { Avatar } from './ui.tsx';
+import type { Toast } from './hooks.ts';
+import { Avatar, CloseButton, Kbd, Modal, MOD } from './ui.tsx';
 
 type Mode = 'plain' | 'advanced';
 
@@ -23,21 +25,25 @@ function toLines(key: CardSectionKey, body: string): string {
 function fromLines(key: CardSectionKey, text: string): string {
   const isList = CARD_SECTIONS.find((s) => s.key === key)!.list;
   if (!isList) return text.trim();
-  const items = text.split('\n').map((l) => l.trim()).filter(Boolean);
+  const items = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
   return items.map((i) => (key === 'doneWhen' ? `- [ ] ${i}` : `- ${i}`)).join('\n');
 }
 
 /**
- * The job card editor. Plain and Advanced edit the SAME prompt string: plain fields
- * rewrite one section each, advanced edits the whole text.
+ * The job card editor, as a side sheet (a bottom sheet on phones). Plain and Full prompt
+ * edit the SAME prompt string: plain fields rewrite one section each, the full prompt is
+ * the whole text.
  */
-export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run; agent: Agent; onClose: () => void; refresh: () => void; toast: (m: string) => void }) {
+export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run; agent: Agent; onClose: () => void; refresh: () => void; toast: Toast }) {
   const [mode, setMode] = useState<Mode>('plain');
   // The card as it was when the drawer opened: saving fails if someone else changed it since.
   const [openedRev] = useState(agent.rev);
   const [draft, setDraft] = useState(agent.prompt);
   const [name, setName] = useState(agent.name);
-  // Remount plain fields when the text changed in advanced mode, so they re-read it.
+  // Remount plain fields when the text changed in the full prompt, so they re-read it.
   const [plainKey, setPlainKey] = useState(0);
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
@@ -45,28 +51,13 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   const dirty = draft !== agent.prompt || name.trim() !== agent.name;
   const canEdit = run.status !== 'failed';
 
-  // Escape closes; with unsaved edits the first Escape asks, the second discards.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
-      if (dirty && !confirmDiscard) setConfirmDiscard(true);
-      else onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [dirty, confirmDiscard, onClose]);
-  // Move focus into the drawer when it opens, so keyboard users land in it.
-  const panel = useRef<HTMLElement>(null);
-  useEffect(() => {
-    panel.current?.focus();
-  }, []);
-
   const switchMode = (m: Mode) => {
     if (m === 'plain') setPlainKey((k) => k + 1);
     setMode(m);
   };
 
   const save = async () => {
+    if (!dirty || busy || !canEdit) return;
     setBusy(true);
     try {
       const updated = await api.updateAgent(run.id, agent.id, {
@@ -75,10 +66,10 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
         name: name.trim() && name.trim() !== agent.name ? name.trim() : undefined,
       });
       refresh();
-      toast(agent.status === 'working' ? `Saved as rev ${updated.rev}. ${agent.name} uses it from the next turn.` : `Saved as rev ${updated.rev}.`);
+      toast(agent.status === 'working' ? `Saved as rev ${updated.rev}. ${agent.name} uses it from the next turn.` : `Saved as rev ${updated.rev}.`, 'success');
       onClose();
     } catch (e) {
-      toast((e as Error).message);
+      toast((e as Error).message, 'error');
       setBusy(false);
     }
   };
@@ -92,41 +83,62 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
       toast(`${agent.name} left the team. Their open tasks moved to teammates.`);
       onClose();
     } catch (e) {
-      toast((e as Error).message);
+      toast((e as Error).message, 'error');
       setBusy(false);
     }
   };
 
   const card = toJobCard(draft);
-  // Never lose edits silently: with unsaved changes, closing takes a second, explicit click.
+  // Never lose edits silently: with unsaved changes, closing (button, Escape or a click
+  // outside) takes a second, explicit step.
   const close = () => {
     if (dirty && !confirmDiscard) return setConfirmDiscard(true);
     onClose();
   };
 
   return (
-    <>
-      <div className="scrim" onClick={close} />
-      <aside className="drawer" role="dialog" aria-modal="true" aria-label={`${agent.name}'s job card`} ref={panel} tabIndex={-1}>
+    <Modal labelledBy="drawer-title" onClose={close} className="drawer" initialFocus="#drawer-title-btn">
+      <div
+        className="drawer-inner"
+        onKeyDown={(e) => {
+          if (e.key === 's' && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            save();
+          }
+        }}
+      >
         <div className="drawer-head">
           <Avatar agent={agent} size="lg" />
-          <div style={{ flex: 1 }}>
-            <div className="agent-name">{agent.name}'s job card</div>
+          <div className="drawer-titles">
+            <h2 id="drawer-title">
+              {/* a quiet focus target, so the sheet opens without jumping into a field */}
+              <span id="drawer-title-btn" tabIndex={-1}>
+                {agent.name}
+              </span>
+            </h2>
             <div className="agent-sub">
-              rev {agent.rev} · saved in .team/agents/{agent.id}.md
+              Job card · rev {agent.rev} · <span className="mono">.team/agents/{agent.id}.md</span>
             </div>
           </div>
+          <CloseButton onClick={close} />
+        </div>
+        <div className="drawer-tabs">
           <div className="seg" role="tablist" aria-label="Editor view">
-            <button className={mode === 'plain' ? 'on' : ''} onClick={() => switchMode('plain')} role="tab" aria-selected={mode === 'plain'}>
+            <button type="button" className={mode === 'plain' ? 'on' : ''} onClick={() => switchMode('plain')} role="tab" aria-selected={mode === 'plain'} aria-controls="drawer-body">
               Plain
             </button>
-            <button className={mode === 'advanced' ? 'on' : ''} onClick={() => switchMode('advanced')} role="tab" aria-selected={mode === 'advanced'}>
+            <button type="button" className={mode === 'advanced' ? 'on' : ''} onClick={() => switchMode('advanced')} role="tab" aria-selected={mode === 'advanced'} aria-controls="drawer-body">
               Full prompt
             </button>
           </div>
+          {dirty && <span className="unsaved">Unsaved changes</span>}
         </div>
-        <div className="drawer-body">
-          {agent.status === 'working' && <div className="notice blue">{agent.name} is working right now. Changes apply from its next turn.</div>}
+        <div className="drawer-body" id="drawer-body" role="tabpanel">
+          {agent.status === 'working' && (
+            <div className="notice blue">
+              <Info size={14} aria-hidden /> {agent.name} is working right now. Changes apply from its next turn.
+            </div>
+          )}
           {mode === 'plain' ? (
             <div key={plainKey}>
               <div className="field">
@@ -141,30 +153,34 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
           ) : (
             <>
               <div className="notice">
-                This is the exact text {agent.name} receives as its instructions. Orchez adds a short, fixed section on how the team coordinates (the task board, messages and the report format).
+                <Info size={14} aria-hidden /> This is the exact text {agent.name} receives as its instructions. Orchez adds a short, fixed section on how the team coordinates (the task board, messages and the report format).
               </div>
-              <textarea className="textarea mono" style={{ minHeight: '60vh' }} value={draft} disabled={!canEdit} onChange={(e) => setDraft(e.target.value)} aria-label="Full prompt" spellCheck={false} />
+              <textarea className="textarea mono prompt-editor" value={draft} disabled={!canEdit} onChange={(e) => setDraft(e.target.value)} aria-label="Full prompt" spellCheck={false} />
             </>
           )}
         </div>
         <div className="drawer-foot">
           {canEdit && (
-            <button className="btn ghost danger" onClick={remove} disabled={busy}>
+            <button type="button" className={`btn ${confirmRemove ? 'danger-solid' : 'ghost danger'}`} onClick={remove} disabled={busy}>
               {confirmRemove ? 'Click again to remove' : 'Remove from team'}
             </button>
           )}
           <span className="spacer" />
-          <button className={`btn ghost${confirmDiscard ? ' danger' : ''}`} onClick={close}>
-            {!dirty ? 'Close' : confirmDiscard ? 'Click again to discard' : 'Discard changes'}
-          </button>
+          {/* the × closes a clean card; this button only appears once there is something to drop */}
+          {(dirty || !canEdit) && (
+            <button type="button" className={`btn ghost${confirmDiscard ? ' danger' : ''}`} onClick={close}>
+              {!dirty ? 'Close' : confirmDiscard ? 'Click again to discard' : 'Discard changes'}
+            </button>
+          )}
           {canEdit && (
-            <button className="btn primary" onClick={save} disabled={!dirty || busy}>
+            <button type="button" className="btn primary" onClick={save} disabled={!dirty || busy}>
               Save changes
+              <Kbd keys={[MOD, 'S']} />
             </button>
           )}
         </div>
-      </aside>
-    </>
+      </div>
+    </Modal>
   );
 }
 
@@ -183,24 +199,33 @@ function PlainField({ k, initial, onChange, disabled }: { k: CardSectionKey; ini
           rows={Math.max(2, text.split('\n').length)}
           value={text}
           disabled={disabled}
+          aria-describedby={meta.hint ? `${id}-hint` : undefined}
           onChange={(e) => {
             setText(e.target.value);
             onChange(e.target.value);
           }}
         />
       ) : (
-        <input
+        // one paragraph: it wraps like text, and Enter doesn't start a new line
+        <textarea
           id={id}
-          className="input"
+          className="textarea one-line"
+          rows={1}
           value={text}
           disabled={disabled}
+          onKeyDown={(e) => e.key === 'Enter' && e.preventDefault()}
           onChange={(e) => {
-            setText(e.target.value);
-            onChange(e.target.value);
+            const v = e.target.value.replace(/\s*\n\s*/g, ' ');
+            setText(v);
+            onChange(v);
           }}
         />
       )}
-      {meta.hint && <span className="hint">{meta.hint}</span>}
+      {meta.hint && (
+        <span className="hint" id={`${id}-hint`}>
+          {meta.hint}
+        </span>
+      )}
     </div>
   );
 }

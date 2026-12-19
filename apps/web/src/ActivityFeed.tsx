@@ -1,17 +1,51 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { ArrowDown, ArrowUp, CircleCheck, CircleX, MessageSquare, PanelRightClose, TriangleExclamationPoint } from 'lucide-react';
 import type { RunEvent, RunSnapshot } from '@orchez/core/types';
-import { describeEvent } from '@orchez/core/describe';
+import { describeEvent, type DescribedEvent } from '@orchez/core/describe';
 import { api } from './api.ts';
-import { Avatar, timeOf } from './ui.tsx';
+import type { Toast } from './hooks.ts';
+import { Avatar, EmptyState, fullTime, timeOf, Tip } from './ui.tsx';
 
-export function ActivityFeed({ snap, events, live, toast }: { snap: RunSnapshot; events: RunEvent[]; live: boolean | null; toast: (m: string) => void }) {
+/** Rows from the same speaker within this long read as one block, like a chat. */
+const GROUP_MS = 3 * 60_000;
+/** Longer messages show three lines until opened, so one report can't fill the panel. */
+const LONG = 200;
+
+function ToneIcon({ tone }: { tone: DescribedEvent['tone'] }) {
+  if (tone === 'success') return <CircleCheck size={13} className="tone-icon green" aria-hidden />;
+  if (tone === 'warning') return <TriangleExclamationPoint size={13} className="tone-icon amber" aria-hidden />;
+  if (tone === 'danger') return <CircleX size={13} className="tone-icon red" aria-hidden />;
+  return null;
+}
+
+export function ActivityFeed({
+  snap,
+  events,
+  live,
+  toast,
+  composerRef,
+  asTab,
+  onHide,
+}: {
+  snap: RunSnapshot;
+  events: RunEvent[];
+  live: boolean | null;
+  toast: Toast;
+  composerRef?: RefObject<HTMLInputElement | null>;
+  /** Shown as a tab of the run screen (narrow windows) instead of a side panel. */
+  asTab?: boolean;
+  onHide?: () => void;
+}) {
   const { run, agents } = snap;
   const [details, setDetails] = useState(false);
   const [to, setTo] = useState('all');
   const [text, setText] = useState('');
   const [sending, setSending] = useState(false);
+  const [unseen, setUnseen] = useState(0);
+  const [open, setOpen] = useState<Set<number>>(() => new Set());
   const scroller = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
+  const seenCount = useRef(0);
 
   const rows = useMemo(
     () =>
@@ -23,88 +57,178 @@ export function ActivityFeed({ snap, events, live, toast }: { snap: RunSnapshot;
 
   useEffect(() => {
     const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (stick.current) {
+      el.scrollTop = el.scrollHeight;
+      seenCount.current = rows.length;
+      setUnseen(0);
+    } else setUnseen(Math.max(0, rows.length - seenCount.current));
   }, [rows.length]);
 
+  const toBottom = () => {
+    const el = scroller.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    stick.current = true;
+    seenCount.current = rows.length;
+    setUnseen(0);
+  };
+
   const send = async () => {
-    if (!text.trim()) return;
+    if (!text.trim() || sending) return;
     setSending(true);
     try {
       await api.message(run.id, { to, body: text.trim() });
       setText('');
+      toBottom();
     } catch (e) {
-      toast((e as Error).message);
+      toast((e as Error).message, 'error');
     } finally {
       setSending(false);
     }
   };
 
   const canMessage = ['draft', 'running', 'paused', 'stopped'].includes(run.status);
+  const liveLabel = live ? 'Live' : live === false ? 'Not connected' : 'Connecting';
 
   return (
-    <aside className="feed-pane" aria-label="Activity">
+    <section className={`feed-pane${asTab ? ' as-tab' : ''}`} aria-labelledby="feed-title">
       <div className="feed-head">
-        Activity
-        <span className={`dot ${live ? 'green' : live === false ? 'red' : ''}`} title={live ? 'Live' : live === false ? 'Not connected to the daemon' : 'Connecting'} />
-        {live === false && <span className="feed-offline">Not connected</span>}
+        <h2 id="feed-title">Activity</h2>
+        <span className={`live-state${live === false ? ' off' : ''}`} title={live === false ? 'Not connected to Orchez. Reconnecting…' : undefined}>
+          <span className={`dot ${live ? 'green live' : live === false ? 'red' : ''}`} aria-hidden />
+          {liveLabel}
+        </span>
         <span className="spacer" />
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 400, color: 'var(--text-2)', fontSize: 12 }}>
-          <input type="checkbox" checked={details} onChange={(e) => setDetails(e.target.checked)} />
-          Show every step
+        <label className="switch">
+          <input type="checkbox" role="switch" checked={details} onChange={(e) => setDetails(e.target.checked)} />
+          <span className="switch-track" aria-hidden />
+          Every step
         </label>
+        {onHide && (
+          <Tip label="Hide activity" keys={[']']}>
+            <button type="button" className="icon-btn sm" aria-label="Hide activity panel" onClick={onHide}>
+              <PanelRightClose size={15} strokeWidth={1.75} aria-hidden />
+            </button>
+          </Tip>
+        )}
       </div>
       <div
         className="feed"
         ref={scroller}
+        role="log"
+        aria-label="Activity log"
+        aria-live="off"
+        tabIndex={0}
         onScroll={(e) => {
           const el = e.currentTarget;
           stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+          if (stick.current && unseen) {
+            seenCount.current = rows.length;
+            setUnseen(0);
+          }
         }}
       >
-        {rows.length === 0 && <div className="empty">Activity shows up here as the team works.</div>}
-        {rows.map((d) => {
-          const agent = agents.find((a) => a.name === d.who) ?? null;
-          return (
-            <div key={d.seq} className={`feed-row${d.minor ? ' minor' : ''}`}>
-              {agent ? <Avatar agent={agent} /> : <span className="sys-mark"><span className="dot" /></span>}
-              <div>
-                {!d.minor && d.who && <span className="feed-who">{d.who}</span>}
-                <span className={`feed-text ${d.tone}`}>{d.text}</span>
-                {!d.minor && <span className="feed-time">{timeOf(d.at)}</span>}
-              </div>
-            </div>
-          );
-        })}
+        {rows.length === 0 ? (
+          <EmptyState icon={<MessageSquare size={18} strokeWidth={1.75} />} title="Nothing yet">
+            Activity shows up here as the team works.
+          </EmptyState>
+        ) : (
+          <ol className="feed-list">
+            {rows.map((d, i) => {
+              const prev = rows[i - 1];
+              const grouped = !!prev && !d.minor && !prev.minor && prev.who === d.who && d.at - prev.at < GROUP_MS && d.tone !== 'warning';
+              const agent = agents.find((a) => a.name === d.who) ?? null;
+              const toYou = d.text.startsWith('to you:');
+              const fromYou = d.who === 'You';
+              return (
+                <li key={d.seq} className={`feed-row${d.minor ? ' minor' : ''}${grouped ? ' grouped' : ''}${toYou ? ' to-you' : ''}${fromYou ? ' from-you' : ''}`}>
+                  <span className="feed-gutter">
+                    {grouped || d.minor ? null : agent ? <Avatar agent={agent} size="sm" /> : <span className="sys-mark" aria-hidden />}
+                  </span>
+                  <div className="feed-body">
+                    {!grouped && !d.minor && (
+                      <div className="feed-meta">
+                        <span className="feed-who">{d.who ?? 'Orchez'}</span>
+                        <time className="feed-time" dateTime={new Date(d.at).toISOString()} title={fullTime(d.at)}>
+                          {timeOf(d.at)}
+                        </time>
+                      </div>
+                    )}
+                    <p className={`feed-text ${d.tone}${d.text.length > LONG && !open.has(d.seq) ? ' clamp' : ''}`} id={`feed-${d.seq}`}>
+                      <ToneIcon tone={d.tone} />
+                      {d.minor && d.who ? <span className="feed-who-inline">{d.who} </span> : null}
+                      {toYou ? (
+                        <>
+                          <span className="to-you-label">To you</span> {d.text.slice('to you:'.length).trim()}
+                        </>
+                      ) : (
+                        d.text
+                      )}
+                    </p>
+                    {d.text.length > LONG && (
+                      <button
+                        type="button"
+                        className="feed-more"
+                        aria-expanded={open.has(d.seq)}
+                        aria-controls={`feed-${d.seq}`}
+                        onClick={() =>
+                          setOpen((o) => {
+                            const n = new Set(o);
+                            if (n.has(d.seq)) n.delete(d.seq);
+                            else n.add(d.seq);
+                            return n;
+                          })
+                        }
+                      >
+                        {open.has(d.seq) ? 'Show less' : 'Show more'}
+                      </button>
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        )}
       </div>
+      {unseen > 0 && (
+        <button type="button" className="jump" onClick={toBottom}>
+          <ArrowDown size={13} aria-hidden /> {unseen} new
+        </button>
+      )}
       {canMessage && (
-        <div className="composer">
-          <div className="composer-row">
-            <span style={{ color: 'var(--text-3)', fontSize: 12, alignSelf: 'center' }}>To</span>
-            <select className="select" value={to} onChange={(e) => setTo(e.target.value)} aria-label="Recipient">
-              <option value="all">Everyone</option>
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send();
+          }}
+        >
+          <div className="composer-box">
+            <select className="select chip to-pick" value={to} onChange={(e) => setTo(e.target.value)} aria-label="Recipient">
+              <option value="all">To everyone</option>
               {agents.map((a) => (
                 <option key={a.id} value={a.id}>
-                  {a.name}
+                  To {a.name}
                 </option>
               ))}
             </select>
-          </div>
-          <div className="composer-row">
             <input
-              className="input"
+              ref={composerRef}
+              className="composer-input"
               placeholder="Message the team"
               title="Agents read messages at the start of their next turn."
               value={text}
               onChange={(e) => setText(e.target.value)}
-              onKeyDown={(e) => e.key === 'Enter' && send()}
               aria-label="Message"
             />
-            <button className="btn" onClick={send} disabled={!text.trim() || sending}>
-              Send
+            <button type="submit" className="send-btn" disabled={!text.trim() || sending} aria-label="Send">
+              <ArrowUp size={15} strokeWidth={2} aria-hidden />
             </button>
           </div>
-        </div>
+          <p className="composer-hint">Agents read messages at the start of their next turn.</p>
+        </form>
       )}
-    </aside>
+    </section>
   );
 }

@@ -1,0 +1,132 @@
+/*
+ * Orchez design tokens. One brand with the website (orchez.tanbirramim.com): Inter and
+ * Geist Mono, warm neutrals, one blue accent, and semantic colours only where they mean a
+ * status. Every text colour here is at least 4.5:1 on every surface of its theme.
+ */
+
+:root {
+  /* type */
+  --font: 'Inter Variable', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+  --mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --fs-micro: 11px;
+  --fs-small: 12px;
+  --fs-body: 13px;
+  --fs-ui: 14px;
+  --fs-title: 15px;
+  --fs-h2: 18px;
+  --fs-h1: 24px;
+  --lh-tight: 1.25;
+  --lh: 1.5;
+  --fw-regular: 420;
+  --fw-medium: 520;
+  --fw-semibold: 600;
+  --track-tight: -0.011em;
+  --track-display: -0.022em;
+
+  /* space: a 4 px grid */
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+  --s-12: 48px;
+
+  /* sizes */
+  --h-control-sm: 24px;
+  --h-control: 30px;
+  --h-control-lg: 36px;
+  --h-bar: 48px;
+  --h-subbar: 40px;
+  --w-sidebar: 248px;
+  --w-feed: 360px;
+
+  /* radius */
+  --r-xs: 4px;
+  --r-sm: 6px;
+  --r: 8px;
+  --r-lg: 12px;
+  --r-full: 999px;
+
+  /* motion: fast, and only to explain a change */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --t-fast: 100ms;
+  --t: 160ms;
+  --t-slow: 240ms;
+
+  --z-sheet: 40;
+  --z-pop: 60;
+  --z-toast: 80;
+
+  /* light (default before dark is resolved) */
+  --bg: #fafaf9;
+  --surface: #ffffff;
+  --surface-2: #f4f4f2;
+  --sidebar: #f4f4f2;
+  --hover: rgba(23, 23, 22, 0.05);
+  --active: rgba(23, 23, 22, 0.08);
+  --line: #e7e7e4;
+  --line-2: #dadad6;
+  --line-3: #c9c9c4;
+  --text: #171716;
+  --text-2: #55554f;
+  --text-3: #696963;
+  --text-on-strong: #fafaf9;
+  --strong: #171716;
+  --strong-hover: #000000;
+  --accent: #2f5fdc;
+  --accent-soft: rgba(47, 95, 220, 0.1);
+  --focus: rgba(47, 95, 220, 0.55);
+  --sel: rgba(47, 95, 220, 0.16);
+  --green: #1b7340;
+  --green-soft: rgba(27, 115, 64, 0.1);
+  --amber: #8a5000;
+  --amber-soft: rgba(184, 112, 0, 0.12);
+  --red: #c0322a;
+  --red-soft: rgba(192, 50, 42, 0.09);
+  --blue: #2f5fdc;
+  --blue-soft: rgba(47, 95, 220, 0.1);
+  --scrim: rgba(23, 23, 22, 0.16);
+  --shadow-sm: 0 1px 2px rgba(23, 23, 22, 0.06);
+  --shadow-pop: 0 0 0 1px rgba(23, 23, 22, 0.08), 0 4px 12px -2px rgba(23, 23, 22, 0.1), 0 16px 32px -8px rgba(23, 23, 22, 0.12);
+  --shadow-sheet: 0 0 0 1px rgba(23, 23, 22, 0.08), 0 24px 64px -16px rgba(23, 23, 22, 0.24);
+  color-scheme: light;
+}
+
+:root[data-theme='dark'] {
+  --bg: #0a0a0b;
+  --surface: #101012;
+  --surface-2: #161618;
+  --sidebar: #0d0d0e;
+  --hover: rgba(255, 255, 255, 0.05);
+  --active: rgba(255, 255, 255, 0.08);
+  --line: #1f1f22;
+  --line-2: #2a2a2e;
+  --line-3: #38383d;
+  --text: #ededec;
+  --text-2: #a1a1a0;
+  --text-3: #8b8b87;
+  --text-on-strong: #0a0a0b;
+  --strong: #ededec;
+  --strong-hover: #ffffff;
+  --accent: #8aa6f6;
+  --accent-soft: rgba(138, 166, 246, 0.12);
+  --focus: rgba(138, 166, 246, 0.6);
+  --sel: rgba(138, 166, 246, 0.26);
+  --green: #4cc27e;
+  --green-soft: rgba(76, 194, 126, 0.12);
+  --amber: #e0a33a;
+  --amber-soft: rgba(224, 163, 58, 0.12);
+  --red: #f07a70;
+  --red-soft: rgba(240, 122, 112, 0.12);
+  --blue: #8aa6f6;
+  --blue-soft: rgba(138, 166, 246, 0.12);
+  --scrim: rgba(0, 0, 0, 0.6);
+  --shadow-sm: none;
+  --shadow-pop: 0 0 0 1px #2a2a2e, 0 8px 24px -4px rgba(0, 0, 0, 0.6), 0 24px 48px -12px rgba(0, 0, 0, 0.5);
+  --shadow-sheet: 0 0 0 1px #2a2a2e, 0 24px 80px -16px rgba(0, 0, 0, 0.8);
+  color-scheme: dark;
+}
