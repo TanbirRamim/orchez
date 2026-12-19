@@ -1177,6 +1177,94 @@ code.inline {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.checks {
+  margin-bottom: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--panel);
+}
+.checks-head {
+  display: grid;
+  gap: 2px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+  font-size: 13px;
+}
+.checks-head span {
+  color: var(--text-2);
+}
+.checks.warn .checks-head {
+  background: var(--amber-soft);
+  border-radius: var(--r) var(--r) 0 0;
+}
+.checks.warn .checks-head strong {
+  color: var(--amber);
+}
+.checks-group {
+  padding: 10px 14px;
+}
+.checks-group + .checks-group {
+  border-top: 1px solid var(--line);
+}
+.checks-title {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.check-list,
+.asks {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.check-list li {
+  display: grid;
+  grid-template-columns: 8px 28px minmax(0, 1fr);
+  gap: 8px;
+  align-items: start;
+  font-size: 13px;
+}
+.check-list .dot {
+  align-self: start;
+  margin-top: 6px;
+}
+.check-id {
+  padding-top: 2px;
+  font: 11.5px var(--mono);
+  color: var(--text-3);
+}
+.check-name {
+  font-weight: 500;
+}
+.check-how {
+  margin-left: 8px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+.check-body p,
+.asks p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+.asks li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px;
+  align-items: start;
+  font-size: 13px;
+}
+.asks-who {
+  font-weight: 500;
+}
+.asks-task {
+  margin-left: 8px;
+  font: 11.5px var(--mono);
+  color: var(--text-3);
+}
 .result-body {
   display: grid;
   grid-template-columns: minmax(200px, 300px) minmax(0, 1fr);

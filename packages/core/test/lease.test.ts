@@ -40,7 +40,7 @@ function deadPid(): number {
 
 test('the recovery sweep leaves a run that is still planning alone, in this process and in another', async () => {
   const t = setup({ extra: [new MockProvider({ id: 'slowplan', latencyMs: 400 })] });
-  const other = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20 });
+  const other = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20, renderer: null });
   try {
     const run = await t.engine.createRun({ task: 'job', providerId: 'slowplan', teamSize: 2, wait: false });
     await sleep(50);
@@ -92,7 +92,7 @@ test('a loop whose lease was taken over (laptop sleep) stops at once and applies
   const p1 = tagged('ENGINE1', 300);
   const p2 = tagged('ENGINE2', 10);
   const t = setup({ extra: [p1] });
-  const second = new Engine({ store: t.store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), p2]), home: t.home, pollMs: 20 });
+  const second = new Engine({ store: t.store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), p2]), home: t.home, pollMs: 20, renderer: null });
   try {
     const run = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 3 });
     t.store.updateRun(run.id, { providerId: 'slow' });
@@ -119,7 +119,7 @@ test('a loop whose lease was taken over (laptop sleep) stops at once and applies
 test('removing an agent from another process: the owner stops its turn, then removes the worktree; the board keeps the hand-over', async () => {
   const p = tagged('OWNER', 300);
   const t = setup({ extra: [p] });
-  const cli = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20 });
+  const cli = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20, renderer: null });
   try {
     const run = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 3 });
     t.store.updateRun(run.id, { providerId: 'slow' });

@@ -70,8 +70,34 @@ export const api = {
   openResult: (id: string) => call<{ ok: true; path: string }>('POST', `/api/runs/${id}/open`),
   resultFiles: (id: string) => call<ResultFile[]>('GET', `/api/runs/${id}/files`),
   resultFile: (id: string, path: string) => call<ResultFilePreview>('GET', `/api/runs/${id}/file?path=${encodeURIComponent(path)}`),
+  report: (id: string) => call<RunCheckReport>('GET', `/api/runs/${id}/report`),
+  /** Serve the result folder read-only on its own 127.0.0.1 port; returns the page's address. */
+  openSite: (id: string) => call<{ url: string; page: string }>('POST', `/api/runs/${id}/site`),
   health: () => call<{ ok: boolean; version: string; allowShell: boolean }>('GET', '/api/health'),
 };
+
+export type CheckMethod = 'executed' | 'rendered' | 'read' | 'none';
+
+export interface CheckedTask {
+  taskId: string;
+  title: string;
+  by: string | null;
+  method: CheckMethod;
+  how: string;
+  stated: boolean;
+  downgraded: string | null;
+}
+
+/** GET /api/runs/:id/report: what was checked and how, what wasn't, and what the team asks. */
+export interface RunCheckReport {
+  tested: boolean;
+  verified: CheckedTask[];
+  notVerified: CheckedTask[];
+  requests: { from: string; taskId: string | null; body: string; at: number }[];
+  /** The result's web page (index.html), if it has one. */
+  page: string | null;
+  abilities: { checksRunCode: 'none' | 'sandbox' | 'unconfined'; workRunsCode: 'none' | 'sandbox' | 'unconfined'; pageCheck: boolean } | null;
+}
 
 export interface ResultFile {
   path: string;

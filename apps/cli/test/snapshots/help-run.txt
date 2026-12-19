@@ -17,6 +17,8 @@ Flags:
       --parallel <n>    Agents working at the same time (default: 2)
       --steps <n>       Tool steps per agent turn, CLI providers only (default:
                         12)
+      --no-verify       Don't let checks run code in a sandbox or open web
+                        pages; reviews only read the files
       --allow-shell     Let CLI agents run shell commands. They can run any
                         command on your computer, with your permissions; Orchez
                         asks first

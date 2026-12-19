@@ -205,7 +205,7 @@ test('after a crash, another engine resumes the run from the database', async ()
     t.store.updateTask(run.id, 'T1', { status: 'doing' });
     t.store.updateAgent(run.id, 'builder', { status: 'working', currentTaskId: 'T1' });
 
-    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20 });
+    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20, renderer: null });
     assert.deepEqual(second.recover(), [run.id]);
     await second.waitForLoop(run.id);
     assert.equal(t.store.getRun(run.id)!.status, 'done');
@@ -227,7 +227,7 @@ test('a fix cut off by a crash resumes as a fix, with the review notes kept', as
     t.store.updateAgent(run.id, 'builder', { status: 'working', currentTaskId: 'T1' });
     t.store.addEvent(run.id, 'turn.start', { kind: 'fix' }, { agentId: 'builder', taskId: 'T1' });
 
-    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20 });
+    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20, renderer: null });
     stopSecond = () => second.shutdown();
     const firstPick = new Promise<RunEvent>((res) => {
       const off = t.store.subscribe((e) => {

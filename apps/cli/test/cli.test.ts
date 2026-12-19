@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BIN, cleanEnv, ESC, orchez, withHome } from './helpers.ts';
 
@@ -11,7 +12,10 @@ test('orchez run with the mock provider plans, runs and reports the result', () 
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /Builder +builder · rev 1/);
     assert.match(r.stdout, /Every task is done/);
-    assert.match(r.stdout, /✓ Done · Every task on the board is done\./);
+    // the mock only reads the work, so the run is not called tested
+    assert.match(r.stdout, /! Done, not tested · Every task is done, but nobody ran the work or opened the page\./);
+    assert.match(r.stdout, /^Not run or opened\n {2}○ T1 {2}Build the first version · read only, by \w+: Read work\/T1\.md\./m);
+    assert.match(r.stdout, /› Open the result folder: `(open|xdg-open|start) .*\/main`/);
     assert.match(r.stdout, /Tasks {2}3 of 3 done/);
     assert.match(r.stdout, /Turns {2}\d+ of 24/);
     assert.match(r.stdout, /Result {2}.*\/main/);
@@ -32,7 +36,7 @@ test('quiet run prints only the summary', () => {
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(r.stdout, /Working on T1/);
     assert.doesNotMatch(r.stdout, /^Team$/m);
-    assert.match(r.stdout, /✓ Done/);
+    assert.match(r.stdout, /! Done, not tested/);
   });
 });
 
@@ -104,7 +108,7 @@ test('run and start exit codes say how the run ended', () => {
     assert.match(plan.stdout, /› Edit a job card: `orchez edit r[0-9a-f]{10} <agent>`/);
     const start = orchez(home, ['start', 'last']);
     assert.equal(start.status, 0, start.stdout + start.stderr);
-    assert.match(start.stdout, /✓ Done/);
+    assert.match(start.stdout, /! Done, not tested/);
   });
 });
 
@@ -119,4 +123,41 @@ test('bad flag values are usage errors with the rule spelled out', () => {
     assert.match(p.stderr, /orchez providers/);
     assert.equal(orchez(home, ['runs']).stdout, '', 'nothing was planned');
   });
+});
+
+test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-cli-'));
+  try {
+    assert.equal(orchez(home, ['run', 'make a page', '--agents', '2', '-y', '-q']).status, 0);
+    const none = orchez(home, ['open', 'last']);
+    assert.equal(none.status, 1);
+    assert.match(none.stderr, /has no web page in its result/);
+    assert.match(none.stderr, /Open the result folder instead/);
+    const main = join(home, 'runs', readdirSync(join(home, 'runs'))[0], 'main');
+    writeFileSync(join(main, 'index.html'), '<h1>hi</h1>');
+    const child = spawn(process.execPath, [BIN, 'open', 'last'], { env: cleanEnv(home, { ORCHEZ_NO_BROWSER: '1' }) });
+    let out = '';
+    child.stdout.on('data', (b: Buffer) => (out += b.toString()));
+    const url = await new Promise<string>((res, rej) => {
+      const t = setTimeout(() => rej(new Error(`no address in: ${out}`)), 20_000);
+      child.stdout.on('data', () => {
+        const m = /http:\/\/127\.0\.0\.1:\d+\/index\.html/.exec(out);
+        if (m) {
+          clearTimeout(t);
+          res(m[0]);
+        }
+      });
+    });
+    assert.match(out, /Serving .*\/main \(read-only\)/);
+    assert.equal(await (await fetch(url)).text(), '<h1>hi</h1>');
+    assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+    const code = await new Promise<number | null>((res) => {
+      child.once('exit', (c) => res(c));
+      child.kill('SIGINT');
+    });
+    assert.equal(code, 0);
+    await assert.rejects(fetch(url));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });

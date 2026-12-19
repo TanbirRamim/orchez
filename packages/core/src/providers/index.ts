@@ -7,7 +7,7 @@ import { apiKeyProviders } from './api/index.ts';
 import { MockProvider, type MockOptions } from './mock.ts';
 
 export * from './types.ts';
-export { ClaudeCliProvider, describeToolUse } from './claude-cli.ts';
+export { ClaudeCliProvider, bwrapWorks, claudeSandboxAvailable, describeToolUse } from './claude-cli.ts';
 export { CodexCliProvider, explainCodexError, type CliProviderOptions } from './codex-cli.ts';
 export { AgyCliProvider, explainAgyError } from './agy-cli.ts';
 export { sweepTempDirs, TEMP_PREFIXES } from './cli-shared.ts';

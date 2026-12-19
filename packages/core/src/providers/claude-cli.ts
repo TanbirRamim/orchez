@@ -1,9 +1,41 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
+import { existsSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import type { Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
+import type { CodeAccess, Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
 import { ProviderError } from './types.ts';
 import { runProcess, shorten, which } from './util.ts';
+import { claudeSandboxSettings } from '../sandbox.ts';
+import { makeTempDir } from '../temp.ts';
+
+/**
+ * Claude Code's sandbox needs Seatbelt (`sandbox-exec`, part of macOS) or, on Linux and WSL2,
+ * bubblewrap and socat. Without them a check turn gets no Bash at all instead of an
+ * unsandboxed one; the settings also tell Claude Code to refuse to start rather than fall back.
+ */
+export function claudeSandboxAvailable(platform: NodeJS.Platform = process.platform): boolean {
+  if (platform === 'darwin') return existsSync('/usr/bin/sandbox-exec');
+  if (platform === 'linux') {
+    const bwrap = which('bwrap');
+    return !!bwrap && !!which('socat') && bwrapWorks(bwrap);
+  }
+  return false;
+}
+
+const bwrapChecked = new Map<string, boolean>();
+
+/**
+ * bubblewrap can be installed and still not work, for example on Ubuntu 24.04, where AppArmor
+ * stops unprivileged user namespaces. Then every sandboxed command would fail, so try it once.
+ */
+export function bwrapWorks(bin: string): boolean {
+  let ok = bwrapChecked.get(bin);
+  if (ok === undefined) {
+    const r = spawnSync(bin, ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-net', 'true'], { stdio: 'ignore', timeout: 5000 });
+    ok = r.status === 0;
+    bwrapChecked.set(bin, ok);
+  }
+  return ok;
+}
 
 /**
  * Drives the user's own installed and logged-in Claude Code CLI in headless mode
@@ -14,6 +46,8 @@ import { runProcess, shorten, which } from './util.ts';
  * - `--safe-mode` keeps the user's CLAUDE.md, hooks, plugins and MCP servers out of the agent.
  * - `--restricted` confines file tools to the worktree and drops shell tools unless allowed.
  * - `--permission-prompts none` denies anything that would need a human, instead of hanging.
+ * - On a check turn without shell access, Bash runs inside Claude Code's own sandbox
+ *   (`--settings`, see sandbox.ts): writes only in the worktree, no network, no home folder.
  * We never pass `--bare`: bare mode ignores the subscription login and would need an API key.
  */
 export class ClaudeCliProvider implements Provider {
@@ -27,7 +61,14 @@ export class ClaudeCliProvider implements Provider {
     private bin = process.env.ORCHEZ_CLAUDE_BIN || 'claude',
     /** One agent turn may not run longer than this. */
     private timeoutMs = 20 * 60_000,
+    /** Whether Claude Code's sandbox can run on this machine. Tests replace it. */
+    private sandboxAvailable: () => boolean = claudeSandboxAvailable,
   ) {}
+
+  codeAccess({ allowShell, sandbox }: { allowShell: boolean; sandbox: boolean }): CodeAccess {
+    if (allowShell) return 'unconfined';
+    return sandbox && this.sandboxAvailable() ? 'sandbox' : 'none';
+  }
 
   async available(): Promise<ProviderAvailability> {
     const path = this.bin.includes('/') ? this.bin : which(this.bin);
@@ -50,7 +91,7 @@ export class ClaudeCliProvider implements Provider {
    * `systemFile` holds the job card. It is passed as a file, not as an argument: arguments
    * are visible to every user of the machine (`ps`) and limited in length.
    */
-  buildArgs(req: ProviderRequest, systemFile = '<system-prompt-file>'): string[] {
+  buildArgs(req: ProviderRequest, systemFile = '<system-prompt-file>', settingsFile = '<settings-file>'): string[] {
     const args = [
       '-p',
       '--output-format',
@@ -67,18 +108,26 @@ export class ClaudeCliProvider implements Provider {
     if (req.textOnly) {
       args.push('--tools', '', '--max-turns', '2');
     } else {
+      const sandboxed = this.sandboxed(req);
       const tools = ['Read', 'Write', 'Edit', 'Glob', 'Grep'];
-      if (req.allowShell) tools.push('Bash');
+      if (req.allowShell || sandboxed) tools.push('Bash');
       args.push('--restricted', '--tools', tools.join(','), '--permission-mode', 'acceptEdits');
-      if (req.allowShell) args.push('--allowedTools', 'Bash');
+      if (req.allowShell || sandboxed) args.push('--allowedTools', 'Bash');
+      if (sandboxed) args.push('--settings', settingsFile);
       args.push('--max-turns', String(req.maxSteps ?? 12));
     }
     if (req.model) args.push('--model', req.model);
     return args;
   }
 
+  /** Bash in the sandbox: asked for, possible here, and not already unconfined. */
+  private sandboxed(req: ProviderRequest): boolean {
+    return !req.textOnly && !req.allowShell && !!req.sandbox && this.sandboxAvailable();
+  }
+
   async run(req: ProviderRequest): Promise<ProviderResult> {
     const texts: string[] = [];
+    let commands = 0;
     let result: Record<string, unknown> | null = null;
     let apiKeyWarning = false;
     const emit = (a: ProviderActivity) => req.onActivity?.(a);
@@ -86,12 +135,14 @@ export class ClaudeCliProvider implements Provider {
     const env = subscriptionEnv();
 
     // A folder only this user can read (mkdtemp makes it 0700), removed after the turn.
-    const dir = mkdtempSync(join(tmpdir(), 'orchez-card-'));
+    const dir = makeTempDir('orchez-card-');
     const systemFile = join(dir, 'job-card.md');
     writeFileSync(systemFile, req.system, { mode: 0o600 });
+    const settingsFile = join(dir, 'settings.json');
+    if (this.sandboxed(req)) writeFileSync(settingsFile, JSON.stringify(claudeSandboxSettings(req.sandbox!, { env })), { mode: 0o600 });
     const proc = await runProcess({
       cmd: this.bin,
-      args: this.buildArgs(req, systemFile),
+      args: this.buildArgs(req, systemFile, settingsFile),
       cwd: req.cwd,
       stdin: req.prompt,
       env,
@@ -120,6 +171,7 @@ export class ClaudeCliProvider implements Provider {
               const visible = block.text.replace(/<report>[\s\S]*?<\/report>/g, '').trim();
               if (visible) emit({ kind: 'text', summary: shorten(visible), detail: visible });
             } else if (block.type === 'tool_use') {
+              if (block.name === 'Bash') commands++;
               emit({ kind: 'tool', ...describeToolUse(String(block.name), (block.input ?? {}) as Record<string, unknown>) });
             }
           }
@@ -140,6 +192,12 @@ export class ClaudeCliProvider implements Provider {
     const res = result as Record<string, unknown> | null;
     if (!res) {
       const why = proc.stderr.trim() || proc.stdout.trim().slice(-500) || `exit code ${proc.code}`;
+      if (this.sandboxed(req) && /sandbox/i.test(why)) {
+        throw new ProviderError(
+          `Claude Code's sandbox could not start, so the check did not run anything. Turn off "Checks run code" for this run, or fix the sandbox (on Linux it needs bubblewrap and socat). Claude Code said: ${shorten(why, 300)}`,
+          this.id,
+        );
+      }
       throw new ProviderError(`Claude Code exited without a result: ${shorten(why, 400)}`, this.id, true);
     }
     const usage = (res.usage ?? {}) as Record<string, number>;
@@ -152,6 +210,7 @@ export class ClaudeCliProvider implements Provider {
     const text = typeof res.result === 'string' && res.result.includes('<report>') ? res.result : texts.join('\n\n');
     return {
       text,
+      commandsRun: commands,
       usage: {
         inputTokens: usage.input_tokens,
         outputTokens: usage.output_tokens,

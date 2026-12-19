@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import type { Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
+import type { CodeAccess, Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
 import { ProviderError } from './types.ts';
 import { resolveBin, runProcess, shorten } from './util.ts';
 import { combinedPrompt, envWithout, formatDuration, tail, withoutReport, withScratchDir } from './cli-shared.ts';
@@ -86,6 +86,15 @@ export class AgyCliProvider implements Provider {
    */
   readsFiles(): boolean {
     return false;
+  }
+
+  /**
+   * Commands run only with the person's shell access. Antigravity then runs them in its own
+   * terminal sandbox (`--mode auto --sandbox`), but that is not confined the way Claude Code's
+   * sandbox is for reads, so it counts as unconfined.
+   */
+  codeAccess({ allowShell }: { allowShell: boolean }): CodeAccess {
+    return allowShell ? 'unconfined' : 'none';
   }
 
   async available(): Promise<ProviderAvailability> {

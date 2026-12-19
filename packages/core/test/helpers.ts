@@ -1,14 +1,14 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Engine, MockProvider, ProviderRegistry, Store, type MockOptions, type Provider } from '../src/index.ts';
+import { Engine, MockProvider, ProviderRegistry, Store, type MockOptions, type PageRenderer, type Provider } from '../src/index.ts';
 
-export function setup(opts: { mock?: MockOptions; extra?: Provider[] } = {}) {
+export function setup(opts: { mock?: MockOptions; extra?: Provider[]; renderer?: PageRenderer | null } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
   const store = new Store(join(home, 'state.db'));
   const mock = new MockProvider({ latencyMs: 0, ...opts.mock });
   const providers = new ProviderRegistry([mock, ...(opts.extra ?? [])]);
-  const engine = new Engine({ store, providers, home, pollMs: 20 });
+  const engine = new Engine({ store, providers, home, pollMs: 20, renderer: opts.renderer ?? null });
   return {
     home,
     store,

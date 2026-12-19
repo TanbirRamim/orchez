@@ -1,15 +1,21 @@
+import { rmSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { join } from 'node:path';
 import type { Agent, Run, Task, TaskStatus } from './types.ts';
 import type { Provider } from './providers/types.ts';
-import { ProviderError, canReadFiles } from './providers/types.ts';
+import { ProviderError, canReadFiles, codeAccessOf } from './providers/types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
 import { scrubSecrets } from './providers/api/common.ts';
 import type { Store } from './store.ts';
-import { hostname } from 'node:os';
 import { isRecordedProcess, type Lock } from './lease.ts';
 import type { WorkPick } from './scheduler.ts';
-import { Workspace, dirtyMainNote } from './git.ts';
+import { TURN_FOLDER, Workspace, dirtyMainNote } from './git.ts';
 import { slugify } from './prompt.ts';
-import { buildBriefing, parseFileBlocks, parseReport, protocolInstructions, type TurnKind, type TurnReport } from './protocol.ts';
+import { buildBriefing, parseFileBlocks, parseReport, protocolInstructions, type TurnKind, type TurnReport, type Verification } from './protocol.ts';
+import { turnAbilities } from './abilities.ts';
+import { formatPageCheck, type PageRenderer } from './render.ts';
+import { findEntryPage } from './site.ts';
+import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
 
 export interface TurnContext {
   store: Store;
@@ -18,6 +24,40 @@ export interface TurnContext {
   gitLock: Lock;
   /** The lease owner id of the engine running this turn. */
   owner: string;
+  /** The Orchez home (database and every run): never readable from a sandboxed turn. */
+  home: string;
+  /** Opens web pages for checks; null when there is no Chrome. */
+  renderer: PageRenderer | null;
+}
+
+/** What a check turn may touch when it runs code in the provider's sandbox. */
+export function sandboxPolicy(home: string, ws: Workspace, agentId: string): SandboxPolicy {
+  const root = ws.worktree(agentId);
+  // main/ holds the run's repository; the worktree's own `.git` file points git at it. Both are
+  // read by Orchez's unsandboxed git after the turn, so a check must not be able to change them.
+  return { root, denyRead: [home], denyWrite: [ws.repo, join(root, '.git')] };
+}
+
+/**
+ * Hold a review to what really happened on its turn. A claim to have run code on a turn that
+ * ran no command, or to have looked at a page Orchez never opened, counts as reading only.
+ */
+export function checkClaim(
+  claimed: Verification | null,
+  facts: { code: CodeAccess; commandsRun?: number; pageChecked: boolean },
+): { verified: Verification; stated: boolean; downgraded: string | null } {
+  if (!claimed) return { verified: { method: 'read', how: '' }, stated: false, downgraded: null };
+  if (claimed.method === 'executed' && (facts.code === 'none' || facts.commandsRun === 0)) {
+    return {
+      verified: { method: 'read', how: claimed.how },
+      stated: true,
+      downgraded: facts.code === 'none' ? 'it said it ran the work, but it could not run anything on this turn' : 'it said it ran the work, but it ran no command on this turn',
+    };
+  }
+  if (claimed.method === 'rendered' && !facts.pageChecked) {
+    return { verified: { method: 'read', how: claimed.how }, stated: true, downgraded: 'it said it looked at the page, but Orchez did not open one on this turn' };
+  }
+  return { verified: claimed, stated: true, downgraded: null };
 }
 
 /** This process no longer drives the run: another one took it over. Touch nothing. */
@@ -98,6 +138,57 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
     // the files' text in the briefing. A CLI agent's context is large, so it gets more of it.
     const filesInBriefing = !canReadFiles(provider, run.settings.allowShell);
+    // Reviews and check tasks verify: they may run code in the provider's sandbox and get a
+    // look at the web page, unless the person turned that off for this run.
+    const verifying = pick.kind === 'review' || task.kind === 'check';
+    const verify = verifying && run.settings.verify;
+    const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: verify });
+    const sandbox = verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id) : undefined;
+    let pageCheck: string | null = null;
+    let pageState: 'given' | 'none' | 'failed' = 'none';
+    if (verify && ctx.renderer) {
+      const entry = findEntryPage(wt, ws.files(wt));
+      if (entry) {
+        emit(runId, 'turn.activity', { kind: 'status', summary: `Orchez is opening ${entry} in a headless browser` }, ref);
+        const shots = canReadFiles(provider, run.settings.allowShell);
+        // A fresh folder for the screenshots: whatever was left at that name goes first.
+        rmSync(join(wt, TURN_FOLDER), { recursive: true, force: true });
+        const attempt = () =>
+          ctx.renderer!.check(wt, entry, {
+            ...(shots ? { shotsDir: join(wt, TURN_FOLDER), shotsPrefix: `${TURN_FOLDER}/` } : {}),
+            signal,
+            // Recorded like an agent's process, so a restarted Orchez can stop a Chrome left running.
+            onSpawn: (p) => {
+              pid = p;
+              store.setProcess({ runId, agentId: agent.id, pid: p, host: hostname(), owner: ctx.owner, startedAt: Date.now() });
+            },
+          });
+        try {
+          // A headless Chrome very rarely drops its connection; one more try for that, but not
+          // for a page that is too slow or a turn that was stopped.
+          const page = await attempt()
+            .catch((err: Error) => {
+              if (signal.aborted || /did not finish within|^Stopped$/.test(err.message)) throw err;
+              rmSync(join(wt, TURN_FOLDER), { recursive: true, force: true });
+              return attempt();
+            })
+            .finally(() => {
+              if (pid !== null) store.clearProcess(runId, agent.id, pid);
+              pid = null;
+            });
+          pageCheck = formatPageCheck(page);
+          pageState = 'given';
+          const errs = page.errors.length;
+          emit(runId, 'turn.activity', { kind: 'status', summary: `Opened ${entry}: ${errs ? `${errs} error${errs === 1 ? '' : 's'} in the console` : 'no console errors'}${page.blocked.length ? `, ${page.blocked.length} blocked request${page.blocked.length === 1 ? '' : 's'}` : ''}` }, ref);
+        } catch (err) {
+          if (signal.aborted) throw new ProviderError('Stopped', provider.id);
+          pageState = 'failed';
+          const why = scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200);
+          pageCheck = `## Orchez could not open ${entry}\n${why}\nCheck the page by reading its code, and say so.`;
+          emit(runId, 'run.warning', { message: `Orchez could not open ${entry} for ${agent.name}: ${why}` }, ref);
+        }
+      }
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -110,16 +201,22 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       conflicts,
       previousSummary: statusBefore === 'todo' && task.note ? task.note : null,
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
+      pageCheck,
     });
     let result;
     try {
       result = await provider.run({
-        system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind, { filesInBriefing })}`,
+        system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind, {
+          filesInBriefing,
+          verifying,
+          abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
+        })}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
         maxSteps: run.settings.agentMaxSteps,
         allowShell: run.settings.allowShell,
+        sandbox,
         signal,
         onActivity: (a) => emit(runId, 'turn.activity', { ...a }, ref),
         onSpawn: (p) => {
@@ -129,12 +226,18 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       });
     } finally {
       if (pid !== null) store.clearProcess(runId, agent.id, pid);
+      // The screenshots were for this turn only.
+      rmSync(join(wt, TURN_FOLDER), { recursive: true, force: true });
     }
     if (!owns()) throw new LeaseLost();
     if (!stillOnTeam()) throw new Removed(`${agent.name} was removed from the team`);
     if (signal.aborted) throw new ProviderError('Stopped', provider.id);
 
     const report = parseReport(result.text);
+    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given' }) : null;
+    if (claim?.downgraded) {
+      emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
+    }
     if (!report.wellFormed) {
       emit(runId, 'run.warning', { message: `${agent.name} did not send a readable report; treating the turn as unfinished.` }, ref);
     }
@@ -198,6 +301,8 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         summary: report.summary,
         ms: Date.now() - startedAt,
         usage: result.usage ?? null,
+        ...(claim ? { verified: { ...claim.verified, stated: claim.stated, ...(claim.downgraded ? { downgraded: claim.downgraded } : {}) }, check: task.kind === 'check' } : {}),
+        ...(result.commandsRun !== undefined ? { commands: result.commandsRun } : {}),
       },
       ref,
     );

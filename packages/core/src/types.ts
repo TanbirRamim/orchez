@@ -23,6 +23,12 @@ export interface RunSettings {
    * confined to the worktree: they run as the user, with the user's permissions.
    */
   allowShell: boolean;
+  /**
+   * Let reviews and check tasks verify for real: Orchez opens web pages in headless Chrome
+   * for them, and on providers with a sandbox (Claude Code) they may run code inside it,
+   * confined to their own folder, with no network. On by default.
+   */
+  verify: boolean;
 }
 
 export const DEFAULT_SETTINGS: RunSettings = {
@@ -31,6 +37,7 @@ export const DEFAULT_SETTINGS: RunSettings = {
   parallel: 2,
   agentMaxSteps: 12,
   allowShell: false,
+  verify: true,
 };
 
 export interface Run {
@@ -49,6 +56,11 @@ export interface Run {
   updatedAt: number;
   owner: string | null;
   heartbeatAt: number | null;
+  /**
+   * For a finished run: did any check run the work or open the page? False shows as
+   * "Done, not tested". Null while the run isn't done.
+   */
+  tested: boolean | null;
 }
 
 export type AgentStatus = 'idle' | 'working' | 'removed';
@@ -76,11 +88,15 @@ export interface Agent {
 
 export type TaskStatus = 'todo' | 'doing' | 'review' | 'changes' | 'done' | 'blocked';
 
+/** 'work' produces something; 'check' tests or checks work that others produced (the final check). */
+export type TaskKind = 'work' | 'check';
+
 export interface Task {
   id: string; // T1, T2 ...
   runId: string;
   title: string;
   description: string;
+  kind: TaskKind;
   assignee: string | null;
   reviewer: string | null;
   status: TaskStatus;
@@ -164,6 +180,8 @@ export interface TaskBlueprint {
   assignee: string;
   reviewer?: string | null;
   dependsOn?: number[]; // 1-based indexes into the task list
+  /** True for a task that tests or checks work instead of producing it. */
+  check?: boolean;
 }
 
 export interface TeamPlan {

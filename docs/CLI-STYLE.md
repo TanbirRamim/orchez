@@ -158,9 +158,23 @@ hint: List runs: `orchez runs`
 
   A run that didn't finish shows `! Paused`, `! Stopped` or `✗ Failed` with the reason, then the next step (`› Continue: orchez start <id>`). Cost is shown only when the provider reports it. For subscription CLIs it is labelled as the API-equivalent, because the person's plan covers it.
 
+  A finished run where no check ran the work or opened the page is `! Done, not tested` in yellow, never a green `✓ Done`. The stored `tested` flag decides, as in the app, so a run finished before 0.2 (no flag) stays `✓ Done`. Under the block, up to three short sections, each only when it has something:
+
+```
+Checked
+  ✓ T2  Write the tests · ran it, by Reviewer: Ran `node test.js`, 18 passed.
+Not run or opened
+  ○ T3  Write the README · read only, by Reviewer: Read it against the job.
+The team asks you
+  ! Reviewer: Please try it on your phone.
+```
+
+  A downgraded claim shows why in brackets instead of the agent's own words (`· read only, by Reviewer (it said it ran the work, but it ran no command on this turn)`). The next step for a result with a web page is `› Open the page: orchez open <id>`; otherwise it is the result folder.
+
 ## Ctrl-C
 
 - During `run`/`start`, the first Ctrl-C prints `Pausing after the current step. Press Ctrl-C again to stop now.` right away and pauses. The second stops. Either way the exit code is 130.
+- `serve` and `open` are servers: Ctrl-C is how they stop, so they exit with 0.
 - Everywhere else, Ctrl-C exits immediately with 130.
 
 ## Prompts
@@ -190,6 +204,18 @@ hint: List runs: `orchez runs`
 - `pnpm orchez …` runs the CLI's bin directly (the CLI is a root devDependency), so pnpm echoes nothing and `ELIFECYCLE` never appears.
 - Warnings, such as shell access being allowed or runs being resumed, go below the block as `!` lines.
 - On Ctrl-C it prints one line (`Stopping… running teams resume next time.`) and exits with 0.
+
+## `orchez open <run>`
+
+```
+Serving ~/.orchez/runs/r313fffa084/main (read-only)
+  http://127.0.0.1:62910/index.html
+Opened it in your browser. Press Ctrl-C to stop.
+```
+
+- The address is on stdout, so `orchez open last | head -2` gives it to a script; the browser line goes to stderr. `ORCHEZ_NO_BROWSER=1` serves without opening a browser.
+- Like `serve`, it is a server: Ctrl-C (or SIGTERM) stops it with exit code 0, not 130.
+- A run without a web page is an error with the result folder as the hint.
 
 ## Width
 

@@ -31,7 +31,9 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
   return new Promise((res, rej) => {
     execFile(
       GIT(),
-      ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args],
+      // No hooks, no file-system monitor, no transports: nothing in a repository's config or
+      // folders gets to start a program. Orchez never fetches or pushes.
+      ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...args],
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,
@@ -77,7 +79,10 @@ export function hasConflictHunk(text: string): boolean {
   return /^<{7}(?: .*)?\r?$[\s\S]*?^={7}\r?$[\s\S]*?^>{7}(?: .*)?\r?$/m.test(text);
 }
 
-const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__']);
+const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__', '.orchez']);
+
+/** Where Orchez puts things for one turn inside a worktree (the page check's screenshots). Never committed. */
+export const TURN_FOLDER = '.orchez';
 
 /**
  * One run = one git repository. `main/` holds the integrated result. Each agent works
@@ -276,7 +281,7 @@ export class Workspace {
     } catch {
       mkdirSync(dirname(p), { recursive: true });
     }
-    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini'].filter((l) => !text.split('\n').includes(l));
+    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini', `/${TURN_FOLDER}/`].filter((l) => !text.split('\n').includes(l));
     if (missing.length) writeFileSync(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
   }
 
@@ -352,7 +357,7 @@ export class Workspace {
     const walk = (d: string) => {
       for (const name of readdirSync(d).sort()) {
         if (out.length >= limit) return;
-        if (name.toLowerCase() === '.git' || (d === this.repo && name === '.team')) continue;
+        if (name.toLowerCase() === '.git' || (d === this.repo && (name === '.team' || name === TURN_FOLDER))) continue;
         const p = join(d, name);
         const st = lstatSync(p);
         if (st.isSymbolicLink()) continue;
@@ -378,9 +383,8 @@ export class Workspace {
     return { path: rel, size: st.size, text };
   }
 
-  /** A compact view of a directory for briefings: a file list, plus contents for small text files. */
-  describe(dir: string, opts: { withContents: boolean; maxChars?: number; skip?: string[] }): string {
-    const maxChars = opts.maxChars ?? 24_000;
+  /** The files in a folder, as relative paths: no links, no .git, no build or dependency folders. */
+  files(dir: string): string[] {
     const files: string[] = [];
     const walk = (d: string) => {
       for (const name of readdirSync(d).sort()) {
@@ -394,6 +398,13 @@ export class Workspace {
       }
     };
     if (existsSync(dir)) walk(dir);
+    return files;
+  }
+
+  /** A compact view of a directory for briefings: a file list, plus contents for small text files. */
+  describe(dir: string, opts: { withContents: boolean; maxChars?: number; skip?: string[] }): string {
+    const maxChars = opts.maxChars ?? 24_000;
+    const files = this.files(dir);
     const visible = files.filter((f) => !(opts.skip ?? []).some((s) => f.startsWith(s)));
     if (!visible.length) return '';
     const lines = visible.map((f) => `- ${f}`);

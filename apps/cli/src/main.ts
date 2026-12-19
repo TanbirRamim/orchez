@@ -147,6 +147,7 @@ function settingsFrom(values: Values): Partial<RunSettings> {
   if (maxTurns) s.maxTurns = maxTurns;
   if (parallel) s.parallel = parallel;
   if (steps) s.agentMaxSteps = steps;
+  if (values['no-verify']) s.verify = false;
   if (values['allow-shell']) s.allowShell = true;
   return s;
 }
@@ -408,6 +409,12 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
       noExtraArgs(ui, cmd, rest, 1);
       const run = mustRun(ctx, rest[0]);
       return followLog(ctx, run.id, { verbose, json: !!values.json, follow: !!values.follow });
+    }
+    case 'open': {
+      noExtraArgs(ui, cmd, rest, 1);
+      const run = mustRun(ctx, rest[0]);
+      const { openPage } = await import('./open.ts');
+      return openPage(ctx, run);
     }
     case 'card': {
       noExtraArgs(ui, cmd, rest, 2);

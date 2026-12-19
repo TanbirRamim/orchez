@@ -11,7 +11,7 @@ export class SettingsError extends Error {
   }
 }
 
-const LIMITS: Record<Exclude<keyof RunSettings, 'allowShell'>, { min: number; max: number; label: string }> = {
+const LIMITS: Record<Exclude<keyof RunSettings, 'allowShell' | 'verify'>, { min: number; max: number; label: string }> = {
   maxTurns: { min: 1, max: 1000, label: 'Turn budget' },
   maxFixCycles: { min: 0, max: 10, label: 'Fix rounds' },
   parallel: { min: 1, max: 8, label: 'Agents working at once' },
@@ -22,7 +22,7 @@ export const SHELL_WARNING = 'Agents will be able to run any command on your com
 
 /**
  * Check run settings coming from outside (the HTTP API, the CLI). Whole numbers in range,
- * a real boolean for allowShell, no unknown keys. Turning shell access on needs
+ * real booleans for allowShell and verify, no unknown keys. Turning shell access on needs
  * `allowShell: true` in the options: the caller must have the user's local consent
  * (the daemon started with --allow-shell, or the CLI flag plus a yes).
  */
@@ -37,6 +37,12 @@ export function validateSettings(input: unknown, opts: { allowShell: boolean }):
         throw new SettingsError(`Shell access can't be turned on from here. ${SHELL_WARNING} To allow it, start Orchez with --allow-shell.`, true);
       }
       out.allowShell = value;
+      continue;
+    }
+    if (key === 'verify') {
+      // Safe either way: the sandbox and the page check confine more than they allow.
+      if (typeof value !== 'boolean') throw new SettingsError('"verify" must be true or false.');
+      out.verify = value;
       continue;
     }
     const limit = LIMITS[key as keyof typeof LIMITS];

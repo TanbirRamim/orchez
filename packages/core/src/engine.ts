@@ -13,6 +13,10 @@ import { pickWork, stallReason } from './scheduler.ts';
 import { runTurn } from './turn.ts';
 import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
+import { chromeRenderer, type PageRenderer } from './render.ts';
+import { doneNote, runReport } from './report.ts';
+import { codeAccessOf, type Provider } from './providers/types.ts';
+import type { TeamAbilities } from './abilities.ts';
 
 const PAUSING_NOTE = 'Pausing. Agents finish their current step first.';
 
@@ -23,6 +27,11 @@ export interface EngineOptions {
   home: string;
   /** How often the loop re-checks the database for pauses and edits made elsewhere. */
   pollMs?: number;
+  /**
+   * Opens web pages for reviews and check tasks. Default: a headless Chrome if one is
+   * installed. Null turns the page check off (tests use a stand-in).
+   */
+  renderer?: PageRenderer | null;
 }
 
 /**
@@ -45,12 +54,23 @@ export class Engine {
   private wakers = new Map<string, () => void>();
   private pollMs: number;
   private shuttingDown = false;
+  readonly renderer: PageRenderer | null;
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
     this.providers = opts.providers;
     this.home = opts.home;
     this.pollMs = opts.pollMs ?? 400;
+    this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
+  }
+
+  /** What agents of a run on this provider can do: the planner and the app show it. */
+  abilities(provider: Provider, settings: RunSettings): TeamAbilities {
+    return {
+      checksRunCode: codeAccessOf(provider, { allowShell: settings.allowShell, sandbox: settings.verify }),
+      workRunsCode: codeAccessOf(provider, { allowShell: settings.allowShell, sandbox: false }),
+      pageCheck: settings.verify && !!this.renderer,
+    };
   }
 
   private ws(run: Run) {
@@ -164,6 +184,7 @@ export class Engine {
       this.store.updateRun(runId, { statusNote: `Planning a team with ${provider.label}` });
       const res = await planTeam(provider, run.task, {
         teamSize,
+        abilities: this.abilities(provider, run.settings),
         model: run.model,
         signal: ac.signal,
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
@@ -218,6 +239,7 @@ export class Engine {
         runId,
         title: t.title,
         description: t.description,
+        kind: t.check ? 'check' : 'work',
         assignee: t.assignee,
         reviewer: t.reviewer ?? null,
         dependsOn: (t.dependsOn ?? []).map((n) => ids[n - 1]).filter(Boolean),
@@ -375,13 +397,14 @@ export class Engine {
     if (assignee && reviewer && assignee === reviewer) throw new Error("An agent can't review its own work. Pick another reviewer.");
   }
 
-  addTask(runId: string, input: { title: string; description?: string; assignee?: string | null; reviewer?: string | null; dependsOn?: string[] }) {
+  addTask(runId: string, input: { title: string; description?: string; kind?: Task['kind']; assignee?: string | null; reviewer?: string | null; dependsOn?: string[] }) {
     this.mustRun(runId);
     this.checkPeople(runId, input.assignee, input.reviewer);
     const task = this.store.addTask({
       runId,
       title: input.title,
       description: input.description ?? '',
+      kind: input.kind,
       assignee: input.assignee ?? null,
       reviewer: input.reviewer ?? null,
       dependsOn: input.dependsOn ?? [],
@@ -455,7 +478,7 @@ export class Engine {
     if (run.status !== 'running') {
       // a fresh budget after a stop, so "continue" means continue
       const settings = run.status === 'stopped' && run.turnsUsed >= run.settings.maxTurns ? { ...run.settings, maxTurns: run.turnsUsed + run.settings.maxTurns } : undefined;
-      this.store.updateRun(runId, { status: 'running', statusNote: null, ...(settings ? { settings } : {}) });
+      this.store.updateRun(runId, { status: 'running', statusNote: null, tested: null, ...(settings ? { settings } : {}) });
       this.emit(runId, 'run.status', { status: 'running' });
     }
     return this.ensureLoop(runId);
@@ -633,7 +656,7 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId };
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer };
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {
@@ -648,8 +671,10 @@ export class Engine {
 
         if (tasks.length && tasks.every((t) => t.status === 'done')) {
           if (!inflight.size) {
-            this.store.updateRun(runId, { status: 'done', statusNote: 'Every task on the board is done.' });
-            this.emit(runId, 'run.status', { status: 'done' });
+            // Done says what was really checked: a run where nothing was run or opened is "not tested".
+            const report = runReport(this.store, runId);
+            this.store.updateRun(runId, { status: 'done', statusNote: doneNote(report), tested: report.tested });
+            this.emit(runId, 'run.status', { status: 'done', tested: report.tested });
             break;
           }
         } else {
