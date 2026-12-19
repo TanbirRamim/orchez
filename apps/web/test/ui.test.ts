@@ -149,12 +149,18 @@ before(async () => {
   chrome = spawn(
     CHROME,
     ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1440,900', '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'],
-    { stdio: 'ignore', detached: true },
+    { stdio: ['ignore', 'ignore', 'pipe'], detached: true },
   );
+  // Keep the end of Chrome's own output, so a failed start says why.
+  let chromeLog = '';
+  let chromeExit: string | null = null;
+  chrome.stderr!.on('data', (d: Buffer) => (chromeLog = (chromeLog + d.toString()).slice(-4000)));
+  chrome.once('exit', (code, signal) => (chromeExit = `exited (${signal ?? code})`));
+  chrome.once('error', (e) => (chromeExit = `could not be started (${e.message})`));
   const portFile = join(profile, 'DevToolsActivePort');
   const end = Date.now() + 15_000;
   while (!existsSync(portFile) || !readFileSync(portFile, 'utf8').includes('\n')) {
-    if (Date.now() > end) throw new Error('Chrome did not start');
+    if (chromeExit || Date.now() > end) throw new Error(`Chrome did not start: ${chromeExit ?? 'no DevTools port after 15s'}\n${chromeLog.trim()}`);
     await sleep(50);
   }
   const port = readFileSync(portFile, 'utf8').split('\n')[0];
