@@ -270,6 +270,8 @@ Orchez is open for contributors. Good places to start are the [good first issues
 
 Questions go to [Discussions](https://github.com/TanbirRamim/orchez/discussions), bugs to [issues](https://github.com/TanbirRamim/orchez/issues/new/choose), and security problems to [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
+Thanks to everyone who has contributed: [@adarshcode007](https://github.com/adarshcode007) (narrow-screen sidebar, #13).
+
 ## License
 
 [MIT](LICENSE)

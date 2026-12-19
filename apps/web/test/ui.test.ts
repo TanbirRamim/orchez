@@ -447,6 +447,55 @@ for (const width of [1280, 1440]) {
   });
 }
 
+test('at 390px the sidebar is hidden, opens with the menu button, closes with Escape/outside click/run selection, and page does not scroll sideways', { skip }, async () => {
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+  try {
+    const run = await draftRun('mock', 4);
+    await page.goto(`${base()}/#/new`);
+    await page.until('!!document.querySelector(".menu-btn")', 'the menu button');
+
+    // Sidebar starts hidden off-screen and page does not scroll horizontally. The
+    // previous test left the page at 1440px, so wait out the slide-out transition.
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to be hidden at 390px');
+    assert.ok(await page.eval<boolean>('document.documentElement.scrollWidth <= window.innerWidth'), 'New job page should not scroll sideways at 390px');
+
+    const btnBox = await page.eval<{ x: number; y: number; expanded: string | null; label: string | null }>(
+      `(() => { const b = document.querySelector('.menu-btn'); const r = b.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, expanded: b.getAttribute('aria-expanded'), label: b.getAttribute('aria-label') }; })()`,
+    );
+    assert.equal(btnBox.expanded, 'false');
+    assert.ok(btnBox.label && btnBox.label.length > 0, 'menu button should have an accessible name');
+
+    // Open with the menu button, close with Escape.
+    await page.clickAt(btnBox.x, btnBox.y);
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().left >= -1 && document.querySelector(".sidebar").getBoundingClientRect().right > 0', 'sidebar to open');
+    assert.equal(await page.eval('document.querySelector(".menu-btn").getAttribute("aria-expanded")'), 'true');
+    await page.until('document.querySelector(".sidebar").contains(document.activeElement)', 'focus to move into the open sidebar');
+    await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to close on Escape');
+    assert.equal(await page.eval('document.querySelector(".menu-btn").getAttribute("aria-expanded")'), 'false');
+    assert.ok(await page.eval<boolean>('document.activeElement === document.querySelector(".menu-btn")'), 'Escape should give focus back to the menu button');
+    // Off-screen buttons must not stay in the Tab order.
+    await page.until('getComputedStyle(document.querySelector(".sidebar")).visibility === "hidden"', 'closed sidebar to leave the tab order');
+
+    // Open again, close by clicking the scrim outside.
+    await page.clickAt(btnBox.x, btnBox.y);
+    await page.until('!!document.querySelector(".sidebar-scrim") && document.querySelector(".sidebar").getBoundingClientRect().right > 0', 'sidebar and scrim to appear');
+    await page.clickAt(350, 400);
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to close on outside click');
+
+    // Open again, pick a run, and verify it navigates and closes the sidebar.
+    await page.clickAt(btnBox.x, btnBox.y);
+    await page.until('document.querySelectorAll(".run-item").length > 0 && document.querySelector(".sidebar").getBoundingClientRect().right > 0', 'run items in open sidebar');
+    await page.eval(`document.querySelector(".run-item").click()`);
+    await page.until(`window.location.hash.startsWith('#/run/') && !!document.querySelector(".topbar:not(.mobile-topbar) .menu-btn")`, 'run view to load');
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to close after picking a run');
+    assert.ok(await page.eval<boolean>('document.documentElement.scrollWidth <= window.innerWidth'), 'Run view should not scroll sideways at 390px');
+    await page.shot('run-390');
+  } finally {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
+});
+
 test('a run whose planning failed shows the reason and a "Plan again" button that plans the same job', { skip }, async () => {
   await assert.rejects(daemon.engine.createRun({ task: 'Plan me after a failure.', providerId: 'broken', teamSize: 2 }));
   const run = daemon.engine.store.listRuns().find((r) => r.providerId === 'broken')!;

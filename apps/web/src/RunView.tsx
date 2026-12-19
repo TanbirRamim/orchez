@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Run } from '@orchez/core/types';
 import { api, ApiError, type ProviderInfo } from './api.ts';
 import { useRun } from './hooks.ts';
-import { RunStatusPill, Spinner } from './ui.tsx';
+import { MenuButton, RunStatusPill, Spinner } from './ui.tsx';
 import { TeamView } from './TeamView.tsx';
 import { BoardView } from './BoardView.tsx';
 import { ActivityFeed } from './ActivityFeed.tsx';
@@ -17,6 +17,8 @@ export function RunView(props: {
   runId: string;
   providers: ProviderInfo[];
   offline: boolean;
+  menuOpen: boolean;
+  onToggleMenu: () => void;
   toast: (m: string) => void;
   onChanged: () => void;
   onDeleted: () => void;
@@ -94,6 +96,7 @@ export function RunView(props: {
   return (
     <>
       <header className="topbar">
+        <MenuButton open={props.menuOpen} onClick={props.onToggleMenu} />
         <h1 title={run.task}>{run.title}</h1>
         <RunStatusPill status={run.status} />
         {run.settings.allowShell && (
