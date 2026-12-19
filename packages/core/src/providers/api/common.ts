@@ -16,8 +16,10 @@ import { ProviderError } from '../types.ts';
  *   Retry-After), and say so in the activity feed. A failed request of that kind is
  *   not billed. We never retry once any part of the reply has arrived, after a
  *   timeout, or for anything else, because those can cost money.
- * - One attempt may take at most `timeoutMs`. Aborting `req.signal` (pause/stop) cancels
- *   the request in flight, including a backoff wait.
+ * - An attempt is cancelled when the service sends nothing for `timeoutMs` (an idle
+ *   timeout: a long reply that keeps streaming is never cut off), or after
+ *   `totalTimeoutMs` in all. Aborting `req.signal` (pause/stop) cancels the request in
+ *   flight, including a backoff wait.
  * - Anything that goes wrong becomes a `ProviderError` with a sentence a person can act
  *   on. The engine turns that into a paused run, never a crash.
  */
@@ -62,8 +64,10 @@ export interface ApiProviderOptions {
   baseURL?: string;
   /** Inject a fetch implementation (tests). */
   fetch?: typeof fetch;
-  /** Per attempt. Default 10 minutes, or ORCHEZ_API_TIMEOUT_MS. */
+  /** Cancel an attempt when nothing arrives for this long. Default 10 minutes, or ORCHEZ_API_TIMEOUT_MS. */
   timeoutMs?: number;
+  /** Cancel an attempt after this long, however much is still arriving. Default 60 minutes, or ORCHEZ_API_TOTAL_TIMEOUT_MS. */
+  totalTimeoutMs?: number;
   /** Retries after the first attempt for 429/5xx/connection errors. Default 3. */
   maxRetries?: number;
   /** First backoff delay; doubles each retry, with jitter. Default 1000 ms. */
@@ -78,8 +82,10 @@ export interface CallContext {
   req: ProviderRequest;
   signal: AbortSignal;
   timeoutMs: number;
-  /** Feed every streamed text delta here. */
+  /** Feed every streamed text delta here. It also counts as a sign of life. */
   onText: (delta: string) => void;
+  /** Call for every chunk the stream delivers, text or not: it resets the idle timeout. */
+  alive: () => void;
 }
 
 export interface CallResult {
@@ -96,18 +102,73 @@ const KEY_PATTERNS: RegExp[] = [
   /(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi,
   /((?:x-api-key|x-goog-api-key|api[_-]?key|authorization)["']?\s*[:=]\s*["']?)[^\s"',&}]{8,}/gi,
   /([?&]key=)[^&\s"']+/gi,
+  // user:password@ in a URL
+  /(\b[a-z][a-z0-9+.-]*:\/\/)[^\s/?#@]+(?=@)/gi,
 ];
 
-/** Remove anything that looks like a secret, plus the exact keys we know about. */
+/** At least this many characters from the start of a known key count as a leak of it. */
+const MIN_KEY_FRAGMENT = 10;
+
+/**
+ * Remove anything that looks like a secret, plus the exact keys we know about. A known key
+ * is also caught when only its start is there: a service that echoes part of it, or a
+ * message cut short in the middle of it.
+ */
 export function redact(text: string, secrets: (string | undefined | null)[] = []): string {
   let out = text;
   for (const s of secrets) {
-    if (s && s.length >= 6) out = out.split(s).join('[redacted]');
+    if (!s || s.length < 6) continue;
+    out = out.split(s).join('[redacted]');
+    if (s.length > MIN_KEY_FRAGMENT) out = redactFragments(out, s);
   }
   for (const re of KEY_PATTERNS) {
     out = out.replace(re, (_m, prefix?: string) => (typeof prefix === 'string' ? `${prefix}[redacted]` : '[redacted]'));
   }
   return out;
+}
+
+function redactFragments(text: string, secret: string): string {
+  const head = secret.slice(0, MIN_KEY_FRAGMENT);
+  let out = '';
+  let from = 0;
+  for (let i = text.indexOf(head); i >= 0; i = text.indexOf(head, from)) {
+    let n = MIN_KEY_FRAGMENT;
+    while (n < secret.length && i + n < text.length && text[i + n] === secret[n]) n++;
+    out += text.slice(from, i) + '[redacted]';
+    from = i + n;
+  }
+  return out + text.slice(from);
+}
+
+/** Environment variables that hold keys for the providers Orchez knows, or that its CLIs would bill with. */
+export const SECRET_ENV = [
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'CODEX_API_KEY',
+  'GEMINI_API_KEY',
+  'GOOGLE_API_KEY',
+  'OPENROUTER_API_KEY',
+  'NEBIUS_API_KEY',
+  'ORCHEZ_OPENAI_COMPAT_API_KEY',
+];
+
+/**
+ * `redact` with every key set in the environment. Used on any error text before it is
+ * stored (a run's status note, the activity feed), whichever provider it came from.
+ */
+export function scrubSecrets(text: string, env: NodeJS.ProcessEnv = process.env): string {
+  return redact(text, SECRET_ENV.map((n) => env[n]?.trim()));
+}
+
+/** A base URL fit to show: no user name, password, query or fragment. */
+export function displayUrl(url: string): string {
+  try {
+    const u = new URL(url);
+    return `${u.protocol}//${u.host}${u.pathname === '/' ? '' : u.pathname}`;
+  } catch {
+    return redact(url);
+  }
 }
 
 const oneLine = (s: string, n = 300) => {
@@ -155,26 +216,36 @@ export function classifyStatus(status: number, message: string, code?: string | 
 }
 
 /**
- * Link the caller's signal (pause/stop) with a per-attempt timeout. `timedOut` tells a
- * timeout apart from a stop, because both look like an abort to the SDK.
+ * Link the caller's signal (pause/stop) with an attempt's timeouts: `idleMs` without a sign
+ * of life (`alive()`), or `totalMs` in all. `timedOut` tells a timeout apart from a stop,
+ * because both look like an abort to the SDK.
  */
-function attemptSignal(parent: AbortSignal | undefined, timeoutMs: number) {
+function attemptSignal(parent: AbortSignal | undefined, idleMs: number, totalMs = idleMs) {
   const ac = new AbortController();
-  let timedOut = false;
+  let timedOut: 'idle' | 'total' | null = null;
   const onAbort = () => ac.abort(parent?.reason);
   if (parent?.aborted) ac.abort(parent.reason);
   else parent?.addEventListener('abort', onAbort, { once: true });
-  const timer = setTimeout(() => {
-    timedOut = true;
+  const fire = (why: 'idle' | 'total') => () => {
+    if (ac.signal.aborted) return;
+    timedOut = why;
     ac.abort(new Error('timeout'));
-  }, timeoutMs);
+  };
+  let idle = setTimeout(fire('idle'), idleMs);
+  const total = setTimeout(fire('total'), totalMs);
   return {
     signal: ac.signal,
     get timedOut() {
       return timedOut;
     },
+    alive() {
+      if (ac.signal.aborted) return;
+      clearTimeout(idle);
+      idle = setTimeout(fire('idle'), idleMs);
+    },
     dispose() {
-      clearTimeout(timer);
+      clearTimeout(idle);
+      clearTimeout(total);
       parent?.removeEventListener('abort', onAbort);
     },
   };
@@ -250,6 +321,7 @@ export abstract class ApiKeyProvider implements Provider {
   protected baseURL?: string;
   protected fetchImpl?: typeof fetch;
   protected timeoutMs: number;
+  protected totalTimeoutMs: number;
   protected maxRetries: number;
   protected retryBaseMs: number;
   protected maxRetryDelayMs: number;
@@ -259,6 +331,7 @@ export abstract class ApiKeyProvider implements Provider {
     this.baseURL = opts.baseURL;
     this.fetchImpl = opts.fetch;
     this.timeoutMs = opts.timeoutMs ?? (Number(this.env.ORCHEZ_API_TIMEOUT_MS) || 10 * 60_000);
+    this.totalTimeoutMs = Math.max(this.timeoutMs, opts.totalTimeoutMs ?? (Number(this.env.ORCHEZ_API_TOTAL_TIMEOUT_MS) || 60 * 60_000));
     this.maxRetries = opts.maxRetries ?? 3;
     this.retryBaseMs = opts.retryBaseMs ?? 1000;
     this.maxRetryDelayMs = opts.maxRetryDelayMs ?? 30_000;
@@ -310,7 +383,7 @@ export abstract class ApiKeyProvider implements Provider {
       return { ok: true, detail: redact(await this.ping(key, att.signal), [key]) };
     } catch (err) {
       const f: Failure = att.timedOut ? { kind: 'timeout' } : err instanceof ReplyProblem ? err.failure : this.classify(err);
-      return { ok: false, detail: this.explain(f, this.defaultModel ?? 'the model', key, { attempts: 1, timeoutMs: 15_000 }) };
+      return { ok: false, detail: this.explain(f, this.defaultModel ?? 'the model', key, { attempts: 1, timeoutMs: 15_000, idle: false }) };
     } finally {
       att.dispose();
     }
@@ -328,10 +401,14 @@ export abstract class ApiKeyProvider implements Provider {
 
     for (let attempt = 1; ; attempt++) {
       if (req.signal?.aborted) throw new ProviderError('Stopped', this.id);
-      const att = attemptSignal(req.signal, this.timeoutMs);
+      const att = attemptSignal(req.signal, this.timeoutMs, this.totalTimeoutMs);
       const watch = new StreamWatch(emit);
+      const onText = (delta: string) => {
+        att.alive();
+        watch.push(delta);
+      };
       try {
-        const out = await this.call({ model, key, req, signal: att.signal, timeoutMs: this.timeoutMs, onText: watch.push });
+        const out = await this.call({ model, key, req, signal: att.signal, timeoutMs: this.timeoutMs, onText, alive: att.alive });
         // Some SDKs end a stream quietly when it is aborted; a cut-off reply must not pass as complete.
         if (att.signal.aborted) throw new ReplyProblem({ kind: 'aborted' });
         const text = stripThinking(out.text ?? '');
@@ -358,7 +435,11 @@ export abstract class ApiKeyProvider implements Provider {
           continue;
         }
         throw new ProviderError(
-          this.explain(f, model, key, { attempts: attempt, timeoutMs: this.timeoutMs }),
+          this.explain(f, model, key, {
+            attempts: attempt,
+            timeoutMs: att.timedOut === 'total' ? this.totalTimeoutMs : this.timeoutMs,
+            idle: att.timedOut === 'idle' && watch.received,
+          }),
           this.id,
           RETRYABLE.includes(f.kind) || f.kind === 'timeout',
         );
@@ -375,8 +456,9 @@ export abstract class ApiKeyProvider implements Provider {
   }
 
   /** The sentence the person sees on the paused run. */
-  protected explain(f: Failure, model: string, key: string, ctx: { attempts: number; timeoutMs: number }): string {
-    const said = f.message ? oneLine(f.message) : '';
+  protected explain(f: Failure, model: string, key: string, ctx: { attempts: number; timeoutMs: number; idle: boolean }): string {
+    // Redact before cutting: a key cut in half by the length limit would no longer match.
+    const said = f.message ? oneLine(redact(f.message, [key])) : '';
     const tail = said ? ` The service said: "${said}"` : '';
     const tries = ctx.attempts > 1 ? ` after ${ctx.attempts} tries` : '';
     const msg = ((): string => {
@@ -392,9 +474,11 @@ export abstract class ApiKeyProvider implements Provider {
         case 'server':
           return `${this.label} had a server problem${f.status ? ` (${f.status})` : ''}${tries}. Try again later.${tail}`;
         case 'network':
-          return `Could not reach ${this.label}${tries}. Check the internet connection${this.baseURL ? ` and the address ${this.baseURL}` : ''}.${tail}`;
+          return `Could not reach ${this.label}${tries}. Check the internet connection${this.baseURL ? ` and the address ${displayUrl(this.baseURL)}` : ''}.${tail}`;
         case 'timeout':
-          return `${this.label} did not finish within ${Math.round(ctx.timeoutMs / 1000)}s. The request was cancelled; resume the run to try again.`;
+          return ctx.idle
+            ? `${this.label} stopped sending its reply and was silent for ${Math.round(ctx.timeoutMs / 1000)}s. The request was cancelled; resume the run to try again.`
+            : `${this.label} did not finish within ${Math.round(ctx.timeoutMs / 1000)}s. The request was cancelled; resume the run to try again.`;
         case 'context':
           return `The briefing is too long for ${model}'s context window. Pick a model with a larger context, or split the work into smaller tasks.${tail}`;
         case 'not-found':

@@ -23,6 +23,18 @@ pnpm install
 pnpm start          # builds the web UI and starts the daemon
 ```
 
+`pnpm start` prints where Orchez is running and which AI providers are ready:
+
+```text
+  Orchez 0.1.0
+
+  Local      http://localhost:4317
+  Runs       ~/.orchez
+  Providers  ✓ claude-cli, codex-cli · 8 more can be set up: pnpm orchez providers
+
+  Press Ctrl-C to stop.
+```
+
 There's no npm package yet, so `npx orchez` doesn't work; install from the repo as above.
 
 Open http://localhost:4317. Pick "Mock (offline demo, no AI)" to try it without spending anything, or Claude Code if you have it installed and signed in.
@@ -36,16 +48,64 @@ Everything in the UI also works from a terminal:
 ```sh
 pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
 pnpm orchez runs
-pnpm orchez status <run>
-pnpm orchez log <run> --follow
-pnpm orchez card <run> <agent> --full
-pnpm orchez edit <run> <agent>        # opens the job card in $EDITOR
-pnpm orchez say <run> "Use plain CSS, no frameworks" --to <agent>
-pnpm orchez pause <run>
-pnpm orchez start <run>               # resume
+pnpm orchez status last                  # <run> is an id, the start of one, or "last"
+pnpm orchez log last --follow
+pnpm orchez card last builder --full
+pnpm orchez edit last builder            # opens the job card in $EDITOR
+pnpm orchez say last "Use plain CSS, no frameworks" --to builder
+pnpm orchez pause last
+pnpm orchez start last                   # continue
 ```
 
-`pnpm orchez help` lists every command and option. In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops.
+`pnpm orchez --help` lists every command, and `pnpm orchez <command> --help` shows its flags and examples. Here is a real run with Claude Code, 2 agents and a 5-turn budget, shortened (the colours and the live status line at the bottom don't show here):
+
+```text
+$ pnpm orchez run "Write primes.py with a function first_primes(n) ..." --provider claude-cli --model sonnet --agents 2 --max-turns 5 -y
+Planned with Claude Code (your subscription) in 11s
+
+Small Prime Numbers Script
+rb0bfcd5ee3 · draft · claude-cli (sonnet) · 0 of 5 turns · created just now
+
+Team
+  Builder   builder · rev 1
+            Writes the primes.py file with the first_primes function and the script entry point.
+  Checker   checker · rev 1
+            Reviews primes.py by reading it and running it, then checks the final result against the job.
+
+Tasks
+  ○ todo  T1  Write the first_primes function     Builder → Checker
+  ○ todo  T2  Add the script entry point          Builder → Checker, after T1
+  ...
+
+03:15:28           ● Run started
+03:15:28  Builder  ● Working on T1: Write the first_primes function
+03:15:33  Builder  ✓ Finished T1: Wrote primes.py with first_primes(n), which returns a list of the first n
+                     primes using trial division by earlier primes (standard library only). ...
+03:15:33  Checker  ● Reviewing T1: Write the first_primes function
+03:15:41  Checker  ! Asked for changes on T1: Read primes.py and it looks correct for n=0, 1, 5 and 10, but I
+                     have no way to run code in this session, so I can't approve without running it.
+...
+03:16:00           ! Stopped: turn budget used up
+
+! Stopped · Used all 5 turns in the budget. Continue to give it more.
+
+   Tasks  0 of 4 done
+   Turns  5 of 5
+    Time  32s
+    Cost  $0.08 (API-equivalent; your plan covers it)
+  Result  ~/.orchez/runs/rb0bfcd5ee3/main
+
+› Continue: pnpm orchez start rb0bfcd5ee3
+```
+
+(The checker kept asking for changes because it had no shell to run the file. `--allow-shell` gives it one, after you agree to what that means.)
+
+- In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops. `-q` prints only the summary, and `-v` adds tool steps.
+- Exit codes: 0 when every task is done, 1 when a run ends any other way or a command fails, 2 for a mistyped command or flag, and 130 after Ctrl-C.
+- `runs`, `status`, `providers` and `log` take `--json`. Piped, `runs` and `providers` print tab-separated rows without colour, so `grep`, `cut` and `jq` work.
+- Colour follows `NO_COLOR`, `FORCE_COLOR` and `--no-color`. Spinners only appear on a terminal.
+- Shell completions: `pnpm orchez completion bash|zsh|fish`. For a plain `orchez` command anywhere, add `alias orchez="node /path/to/orchez/apps/cli/bin/orchez.mjs"` to your shell config.
+- How the CLI looks and behaves, and why, is written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md).
 
 The CLI and the daemon share one SQLite database in `~/.orchez` (set `ORCHEZ_HOME` to move it), so a run started in the terminal shows up live in the browser, and the other way round. Only one process drives a run at a time. If that process dies, the next one to look at the run takes it over.
 
@@ -64,7 +124,7 @@ The run's git history shows every agent's commits and every merge.
 | Provider | How you pay | State |
 |---|---|---|
 | Claude Code (`claude -p`) | your Claude subscription | works, tested end to end |
-| Codex (`codex exec`) | your ChatGPT plan | built from the official docs and tested against a fake `codex`; never run against the real CLI (marked experimental) |
+| Codex (`codex exec`) | your ChatGPT plan | works on small real jobs (reads, writes and reviews files with shell access off); not yet tried with `--allow-shell` or on a large project (marked experimental) |
 | Antigravity (`agy`) | your Google AI plan | built from the official docs and tested against a fake `agy`; never run against the real CLI (marked experimental) |
 | Ollama | free, local | written and unit-tested with faked HTTP replies; not tried against a real Ollama (marked experimental) |
 | Anthropic API (`anthropic`) | your API key | built on the official SDK; tested against a local fake API, not yet on a paid run (marked experimental) |
@@ -112,7 +172,8 @@ For Codex:
 
 - It runs `codex exec --json` with your saved ChatGPT login. It never passes an API key, `--yolo`, `--dangerously-bypass-approvals-and-sandbox` or `danger-full-access`.
 - It removes `CODEX_API_KEY`, `OPENAI_API_KEY` and `OPENAI_BASE_URL` from the child's environment, because `codex exec` prefers `CODEX_API_KEY` over your ChatGPT login.
-- Agents run with `--sandbox workspace-write` (writes only inside the agent's folder, no network) and `approval_policy="never"`, because exec mode can't ask you anything. Shell commands are switched off (`features.shell_tool=false`) unless you pass `--allow-shell`. Planning calls use `--sandbox read-only`.
+- Agents run with `--sandbox workspace-write` (writes only inside the agent's folder, no network) and `approval_policy="never"`, because exec mode can't ask you anything. Shell commands are switched off (`features.shell_tool=false` and `features.unified_exec=false`) unless you pass `--allow-shell`. Planning calls use `--sandbox read-only`.
+- Codex opens files only through its shell, so with shell access off it can't read them. Its briefing then includes the text of the project's files (up to 100,000 characters; bigger files are listed by name only), the way the API-key providers get them. It still edits files with its own patch tool.
 - `--ignore-user-config` keeps your own MCP servers, profiles and model provider out of agent turns. Codex still signs in from `~/.codex` as usual.
 - If `codex login status` says you're signed in with an API key, the provider list says so: those runs bill your OpenAI API account, not your plan.
 
@@ -120,7 +181,7 @@ For Antigravity:
 
 - It runs `agy --output-format stream-json --input-format stream-json` with your cached Google sign-in, and sends the job card and briefing on stdin, not as an argument that other users could read with `ps`. It never passes `--dangerously-skip-permissions`.
 - Agents run in `--mode accept-edits`: file edits in the agent's folder are allowed, commands are not. With `--allow-shell` it uses `--mode auto --sandbox`, so commands run in Antigravity's terminal sandbox.
-- It removes `GEMINI_API_KEY` from the child's environment. If your Antigravity settings say `modelProvider: "gemini"`, the run pauses and tells you, instead of billing the Gemini API.
+- It removes `GEMINI_API_KEY` and `GOOGLE_API_KEY` from the child's environment. If your Antigravity settings say `modelProvider: "gemini"`, the run pauses and tells you, instead of billing the Gemini API.
 
 Both are killed as a whole process group when you stop a run or a turn times out, so commands they started stop too. A planning call runs in an empty temporary folder, never in the folder Orchez was started from.
 
@@ -150,7 +211,7 @@ If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), 
 ## Tests
 
 ```sh
-pnpm test         # 252 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm test         # 307 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
 pnpm typecheck
 ```
 
@@ -180,15 +241,15 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
 ## Not done yet
 
 - The API-key providers have not done a paid run yet. Their request URLs and key handling were checked against the live services with fake keys (a free 401), but no real reply has come back from any of them. Ollama has never been run against a real Ollama.
-- Codex and Antigravity have never run a real turn. Every `codex exec` flag the adapter passes exists in Codex 0.160.0 (checked with `codex exec --help`), and its sign-in check works against a real, signed-in Codex, but no job has run on it yet. Antigravity hasn't been tried at all. Both stay marked "Experimental" until a real run passes. Things only a real run can confirm:
-  - Codex: that `-c features.shell_tool=false` is honoured by `codex exec` (the docs list it for agent files). If it isn't, agents can still run commands, but only inside Codex's sandbox, which keeps writes in the agent's folder and has no network. Also the exact wording of errors that aren't in its source code.
+- Codex has done two small real runs with Codex 0.160.0 and a ChatGPT sign-in. In the second, one agent wrote a file, a teammate reviewed it, the next task read it and wrote a result from it, and that was reviewed too: 4 turns, a correct result. With shell access off it ran no commands, and nothing was left running. It stays marked "Experimental" because it hasn't been tried with `--allow-shell`, on a project bigger than its briefing can hold, or through a used-up plan, whose error wording comes from its source code rather than a real run.
+- Antigravity has never run a real turn. Things only a real run can confirm:
   - Antigravity: that it reads the job card from stdin as its headless docs describe (`--input-format stream-json`), the parameter names of its file tools (the docs only show `run_command`), the wording of its sign-in, quota and permission messages (the docs promise them but don't quote them), and whether a worktree counts as a trusted workspace without a prompt.
   - Antigravity: if a CLI prints plain text instead of JSON events, Orchez uses that text as the reply. An exit with no output at all is treated as a failure, because before version 1.1.1 that is how a failed request (often a used-up quota) looked.
   - Antigravity's `auto` mode needs its terminal sandbox and a personal account. Where it isn't available, the CLI falls back to its default mode, and with `--allow-shell` file edits may then be refused.
 - Claude Code agents can't run code or open a browser unless you pass `--allow-shell`, so their reviews are code reading only. They say so in their reports. There's no sandbox yet that lets them run code safely.
 - Nothing is packaged yet. There's no desktop app (Tauri is planned) and no one-click install.
-- It runs on Node 22, not 24.
-- Only tested on macOS.
+- Tested on Node 22 and 23. Node 24 hasn't been tried.
+- Tested on macOS and Linux (the CI runs on Ubuntu). Windows hasn't been tried.
 
 Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 

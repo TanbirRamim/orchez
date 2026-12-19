@@ -84,3 +84,41 @@ test('a task that runs out of fix rounds says how many reviews it had, not "0 fi
     await t.cleanup();
   }
 });
+
+test('the mock demo never has an agent review its own task, so a first demo shows no warning', async () => {
+  for (const teamSize of [2, 3, 4, 5]) {
+    const t = setup();
+    try {
+      const run = await t.engine.createRun({ task: 'Make a small game', providerId: 'mock', teamSize });
+      const warnings = t.store.eventsAfter(run.id, 0, 10_000).filter((e) => e.type === 'run.warning');
+      assert.deepEqual(warnings.map((e) => e.data.message), [], `team of ${teamSize}`);
+      for (const task of t.store.getTasks(run.id)) assert.notEqual(task.reviewer, task.assignee, `${task.id} in a team of ${teamSize}`);
+      // and nobody's job card tells them to hand work to themselves
+      for (const a of t.store.getAgents(run.id)) assert.doesNotMatch(a.prompt, new RegExp(`Tell ${a.name} when`), a.id);
+    } finally {
+      await t.cleanup();
+    }
+  }
+});
+
+test('a long job is titled at a word boundary with an ellipsis, never cut mid-word', async () => {
+  const { cutAtWord } = await import('../src/index.ts');
+  const t = setup({ mock: { failOnCalls: [1] } }); // planning fails, so the title stays the engine's own
+  try {
+    const goal = 'Build a timer app that lets me start, pause and resume a countdown from the keyboard';
+    const run = await t.engine.createRun({ task: goal, providerId: 'mock' }).catch(() => null);
+    const title = (run ?? t.store.listRuns()[0]).title;
+    assert.equal(title, 'Build a timer app that lets me start, pause and resume a…');
+    assert.ok(title.length <= 60);
+  } finally {
+    await t.cleanup();
+  }
+  assert.equal(cutAtWord('short', 60), 'short');
+  assert.equal(cutAtWord('x'.repeat(80), 10), 'xxxxxxxxx…', 'one long word is cut, still with an ellipsis');
+});
+
+test('planning again reads as a sentence in the feed, not "Status: planning"', async () => {
+  const { describeEvent } = await import('../src/index.ts');
+  const d = describeEvent({ seq: 1, runId: 'r', type: 'run.status', data: { status: 'planning', note: 'Planning again' }, agentId: null, taskId: null, ts: 0 } as never);
+  assert.equal(d?.text, 'Planning the team again');
+});

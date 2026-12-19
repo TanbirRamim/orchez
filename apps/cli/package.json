@@ -23,6 +23,8 @@
   },
   "dependencies": {
     "@orchez/core": "workspace:*",
+    "@orchez/daemon": "workspace:*",
+    "picocolors": "^1.1.1",
     "tsx": "^4.19.2"
   }
 }

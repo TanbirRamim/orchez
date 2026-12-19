@@ -19,13 +19,13 @@
   },
   "packageManager": "pnpm@10.34.10",
   "scripts": {
-    "start": "pnpm --filter @orchez/web build && pnpm --filter @orchez/daemon start",
+    "start": "orchez serve",
     "dev": "pnpm --parallel --filter @orchez/daemon --filter @orchez/web dev",
-    "orchez": "pnpm --silent --filter @orchez/cli exec tsx src/main.ts",
     "test": "pnpm -r test",
     "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
+    "@orchez/cli": "workspace:*",
     "@types/node": "^22.10.0",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"

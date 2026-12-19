@@ -1,0 +1,16 @@
+Show a run's activity feed.
+
+With --json, prints one JSON object per line (NDJSON), which works with
+--follow too.
+
+Usage: orchez log <run> [flags]
+
+Flags:
+  -f, --follow    Keep printing new activity until the run ends
+      --json      Print JSON instead of text
+  -v, --verbose   Also show minor steps: tool calls, merges, retries
+  -h, --help      Show help for a command
+
+Examples:
+  orchez log last
+  orchez log last --follow

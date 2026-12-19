@@ -9,10 +9,13 @@ import {
   apiKeyProviders,
   defaultRegistry,
   redact,
+  scrubSecrets,
   parseRetryAfter,
   type ApiKeyProvider,
   type ApiProviderOptions,
+  MockProvider,
   type ProviderActivity,
+  type ProviderRequest,
 } from '../src/index.ts';
 import { FakeApi, type Reply } from './fixtures/api/fake-server.ts';
 import * as A from './fixtures/api/anthropic.ts';
@@ -243,9 +246,29 @@ for (const s of SPECS) {
       assert.equal(api.calls(s.gen.path).length, 1);
     });
 
-    test('a stream that goes silent half way times out too', async () => {
+    test('a stream that goes silent half way times out too, and says it went quiet', async () => {
       api.on(s.gen.method, s.gen.path, s.partial);
-      await assert.rejects(s.make(api, env(), { timeoutMs: 400 }).run(req()), /did not finish within/);
+      await assert.rejects(s.make(api, env(), { timeoutMs: 400 }).run(req()), /stopped sending its reply and was silent for 0s/);
+    });
+
+    test('a long reply that keeps streaming is not cut off: the timeout is for silence, not for the whole reply', async () => {
+      // 12 text pieces 120 ms apart take well over the 400 ms timeout, but nothing is ever quiet for that long.
+      const pieces = ['<file path="index.html">\n', ...Array.from({ length: 10 }, (_, i) => `<p>line ${i}</p>\n`), '</file>\n<report>{"status":"done","summary":"Slow but fine."}</report>'];
+      const ok = s.ok(pieces) as { sse: string };
+      api.on(s.gen.method, s.gen.path, { sse: ok.sse, chunkDelayMs: 120 });
+      const started = Date.now();
+      const res = await s.make(api, env(), { timeoutMs: 400 }).run(req());
+      assert.ok(Date.now() - started > 1000, 'the reply really took longer than the timeout');
+      assert.match(res.text, /<p>line 9<\/p>/);
+      assert.match(res.text, /Slow but fine/);
+    });
+
+    test('a reply that never ends is still cancelled at the total limit', async () => {
+      const pieces = Array.from({ length: 30 }, (_, i) => `piece ${i} `);
+      const ok = s.ok(pieces) as { sse: string };
+      api.on(s.gen.method, s.gen.path, { sse: ok.sse, chunkDelayMs: 100 });
+      await assert.rejects(s.make(api, env(), { timeoutMs: 400, totalTimeoutMs: 900 }).run(req()), /did not finish within 1s/);
+      assert.equal(api.calls(s.gen.path).length, 1, 'a timeout is never retried');
     });
 
     test('pause/stop aborts the request in flight', async () => {
@@ -562,6 +585,16 @@ describe('gemini specifics', () => {
     await assert.rejects(make().run(req()), /declined to answer/);
   });
 
+  test('an API error whose status is ABORTED is reported as the service\'s answer, not as the user pressing Stop', async () => {
+    // google.rpc ABORTED is a concurrency conflict (409). Only a real abort is a stop.
+    api.on('POST', /streamGenerateContent/, json(409, { error: { code: 409, message: 'The operation was aborted.', status: 'ABORTED' } }));
+    await assert.rejects(make().run(req()), (e: ProviderError) => {
+      assert.notEqual(e.message, 'Stopped');
+      assert.match(e.message, /rejected the request \(409\)\. The service said: "ABORTED: The operation was aborted\."/);
+      return true;
+    });
+  });
+
   test('a 500 then success retries; an unknown model is a 404', async () => {
     api.on('POST', /streamGenerateContent/, json(500, G.errors[500]), { sse: G.stream(['ok']) });
     assert.equal((await make().run(req())).text, 'ok');
@@ -577,6 +610,48 @@ describe('shared behaviour', () => {
     for (const leak of [A.KEY, G.KEY, 'abcdefghijklmnop', 'SECRET123', 'plain-secret-value']) assert.ok(!out.includes(leak), leak);
     assert.match(out, /Bearer \[redacted\]/);
     assert.equal(redact('nothing to hide here'), 'nothing to hide here');
+  });
+
+  test('a key cut in half by the length limit of an error message is still redacted', async () => {
+    // A 99-character key with no known prefix, echoed after 250 characters: the 300-character
+    // trim used to cut through it, and the half that was left no longer matched the key.
+    const key = 'nb_' + 'A1b2C3d4'.repeat(12);
+    api.on('POST', /chat\/completions/, json(403, { error: { message: `${'x'.repeat(250)} bad token ${key}` } }));
+    const p = new OpenAIChatProvider(OPENAI_PRESETS.nebius, { env: { NEBIUS_API_KEY: key }, baseURL: `${api.url}/v1`, ...fast, maxRetries: 0 });
+    await assert.rejects(p.run(req()), (e: Error) => {
+      assert.match(e.message, /refused the request \(403\)/);
+      assert.ok(!e.message.includes(key.slice(0, 10)), `no part of the key: ${e.message}`);
+      return true;
+    });
+  });
+
+  test('redact also removes the start of a known key on its own, and passwords in URLs', () => {
+    const key = 'nb_' + 'A1b2C3d4'.repeat(12);
+    const out = redact(`token ${key.slice(0, 40)}… and http://admin:hunter2secret@127.0.0.1:4599/v1`, [key]);
+    assert.ok(!out.includes(key.slice(0, 10)), out);
+    assert.ok(!out.includes('hunter2secret') && !out.includes('admin:'), out);
+    assert.match(out, /http:\/\/\[redacted\]@127\.0\.0\.1:4599\/v1/);
+    assert.equal(redact('a 10-char-ish word like nb_A1b2C3 alone', [key]), 'a 10-char-ish word like nb_A1b2C3 alone', 'shorter than 10 characters is not a leak');
+  });
+
+  test('scrubSecrets removes every key set in the environment', () => {
+    const env = { OPENROUTER_API_KEY: 'or-unprefixed-secret-0123456789', CODEX_API_KEY: 'codex-secret-abcdefghij' };
+    const out = scrubSecrets('said or-unprefixed-secret-0123456789 and codex-secret-abcdefghij', env);
+    assert.equal(out, 'said [redacted] and [redacted]');
+  });
+
+  test('a password in the base URL is never shown in an error', async () => {
+    const p = new OpenAIChatProvider(OPENAI_PRESETS.compatible, {
+      env: { ORCHEZ_OPENAI_COMPAT_BASE_URL: 'http://admin:hunter2secret@127.0.0.1:9/v1', ORCHEZ_OPENAI_COMPAT_MODEL: 'm' },
+      ...fast,
+      maxRetries: 0,
+    });
+    await assert.rejects(p.run(req()), (e: Error) => {
+      assert.match(e.message, /Could not reach/);
+      assert.match(e.message, /the address http:\/\/127\.0\.0\.1:9\/v1/);
+      assert.ok(!e.message.includes('hunter2secret') && !e.message.includes('admin'), e.message);
+      return true;
+    });
   });
 
   test('Retry-After accepts seconds and HTTP dates', () => {
@@ -652,6 +727,37 @@ describe('engine integration', () => {
       const everything = JSON.stringify(t.store.eventsAfter(run.id, 0, 10_000)) + JSON.stringify(r);
       assert.ok(!everything.includes(A.KEY), 'key must not reach the database');
     } finally {
+      await t.cleanup();
+    }
+  });
+
+  test('a key in any provider\'s error (a CLI, a planner) is removed before the note is stored', async () => {
+    const { setup } = await import('./helpers.ts');
+
+    const key = 'or-' + 'Zq9'.repeat(20);
+    const saved = process.env.OPENROUTER_API_KEY;
+    process.env.OPENROUTER_API_KEY = key;
+    // A provider that repeats the key in its error, the way a CLI might print its config.
+    class Leaky extends MockProvider {
+      override async run(r: ProviderRequest) {
+        if (r.textOnly || r.system.includes('You design small teams')) return super.run(r);
+        throw new ProviderError(`request failed with key ${key}`, 'leaky');
+      }
+    }
+    const leaky = new Leaky({ id: 'leaky' });
+    const t = setup({ extra: [leaky] });
+    try {
+      const run = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+      t.store.updateRun(run.id, { providerId: 'leaky' });
+      await t.engine.start(run.id);
+      const r = t.store.getRun(run.id)!;
+      assert.equal(r.status, 'paused');
+      assert.match(r.statusNote ?? '', /request failed with key \[redacted\]/);
+      const everything = JSON.stringify(t.store.eventsAfter(run.id, 0, 10_000)) + JSON.stringify(r);
+      assert.ok(!everything.includes(key.slice(0, 10)), 'no part of the key reaches the database');
+    } finally {
+      if (saved === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = saved;
       await t.cleanup();
     }
   });

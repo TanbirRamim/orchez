@@ -8,8 +8,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- A reworked terminal experience, written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md):
+  - Grouped help with examples on every command (`orchez <command> --help` or `orchez help <command>`), and `orchez --version`.
+  - Errors say what happened and how to fix it, with "did you mean" for commands, flags, providers, runs and agents. Exit codes: 0 done, 1 failed, 2 usage error, 130 Ctrl-C.
+  - `--json` on `runs`, `status`, `providers` and `log` (NDJSON, works with `--follow`).
+  - `run` and `start` show a live feed with a colour per agent, a status line (turn, tasks done, time) on a terminal, and a summary at the end with the result folder and, when the provider reports it, the cost. `-q` prints only the summary.
+  - `orchez providers` is an aligned table. Piped output from `runs` and `providers` is tab-separated, with no colour and no header.
+  - `NO_COLOR`, `FORCE_COLOR` and `--no-color` are respected, and there are ASCII symbols for terminals that can't draw Unicode.
+  - `orchez completion bash|zsh|fish`.
+  - `orchez serve`, which is what `pnpm start` now runs. It rebuilds the web app only when it changed, and prints one short block with the version, the address, the runs folder and which providers are ready.
 - Contributor guide, code of conduct, security policy, support page and roadmap.
 - Issue forms for bugs, features, provider requests and docs, a pull request template, and `/claim` to take an issue.
+
+### Changed
+
+- `pnpm orchez …` no longer echoes its own command line or prints `ELIFECYCLE` on errors: the CLI is now a root dev dependency, so pnpm runs its bin directly. `log --follow` stops when the run ends.
+- Codex now works with shell access off: it can only open files through its shell, so its briefing carries the files' text (up to 100,000 characters). `unified_exec` is turned off along with the shell tool. Tried on two small real runs; still marked experimental.
+- The API timeout counts silence, not the whole reply, so a long healthy stream isn't cut off. A 60-minute total limit stays.
+- Tested on Node 22 and 23, on macOS and Linux.
+
+### Fixed
+
+- Stopping Orchez now waits for planning that runs in the background, so it no longer returns while a planner is still writing to git.
+- Job-card and planner folders left in the temp folder by a killed daemon are cleaned up when the daemon or `orchez run/start` starts.
+- Without `ps` (slim Linux images), process start times are read from `/proc`.
+- Agent names can't be empty, messages must go to someone on the team, and model names can't look like command-line options.
+- A Gemini error that says ABORTED is no longer treated as a Stop.
+- The mock demo no longer has an agent review its own task, and titles are cut at a word.
+
+### Security
+
+- API errors are redacted before they are shortened, so half a key can't slip through. Key fragments, passwords in URLs and keys from the environment are removed before any note is saved, and base URLs are shown without credentials.
+- Claude Code no longer inherits `ANTHROPIC_BASE_URL`, and Antigravity no longer inherits `GOOGLE_API_KEY`.
+- The result preview opens files without following symlinks.
 
 ## [0.1.0] - 2026-12-19
 

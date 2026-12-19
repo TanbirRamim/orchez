@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -102,7 +102,11 @@ const alive = (pid: number) => {
 test('kill -9 the daemon while Claude Code works: the restart kills the orphan before starting again, and shutdown kills its children', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-orphan-'));
   const log = join(home, 'fake.log');
-  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log };
+  // The daemon's temp folder is inside `home`, so the job-card folder the kill -9 leaves
+  // behind is removed with it instead of piling up in the real temp folder.
+  const tmp = join(home, 'tmp');
+  mkdirSync(tmp);
+  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log, TMPDIR: tmp };
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
@@ -113,7 +117,8 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     });
     return (await r.json()) as T;
   };
-  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { pid: number; cwd: string }) : []);
+  const calls = () =>
+    existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { pid: number; cwd: string; earlierAlive: number[] }) : [];
   const until = async (fn: () => boolean, what: string, ms = 20_000) => {
     const end = Date.now() + ms;
     while (!fn()) {
@@ -141,8 +146,9 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     daemon = await startDaemon(home, port, env);
     await until(() => calls().length === 2, 'the restarted turn');
     const second = calls()[1];
-    await until(() => !alive(first.pid), 'the orphan to be killed', 5000).catch(() => undefined);
-    assert.ok(!alive(first.pid), 'the old agent process was killed before a new one started');
+    // Recorded by the new process as it started: the orphan was already dead by then.
+    assert.deepEqual(second.earlierAlive, [], 'the old agent process was killed before a new one started');
+    assert.ok(!alive(first.pid));
     assert.equal(second.cwd, first.cwd);
     assert.ok(alive(second.pid));
 

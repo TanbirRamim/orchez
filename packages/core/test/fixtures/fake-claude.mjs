@@ -16,7 +16,27 @@ const stdin = readFileSync(0, 'utf8');
 const sysFile = args.includes('--append-system-prompt-file') ? args[args.indexOf('--append-system-prompt-file') + 1] : null;
 const system = sysFile ? readFileSync(sysFile, 'utf8') : null;
 const systemMode = sysFile ? statSync(sysFile).mode & 0o777 : null;
-if (log) appendFileSync(log, JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), stdin, system, systemMode, apiKey: process.env.ANTHROPIC_API_KEY ?? null }) + '\n');
+// Which earlier fake processes are still alive at the moment this one starts: lets a test
+// check that an orphan was gone before its replacement was started, not just afterwards.
+const earlierAlive = () => {
+  let lines = [];
+  try {
+    lines = readFileSync(log, 'utf8').trim().split('\n').filter(Boolean);
+  } catch {
+    return [];
+  }
+  return lines
+    .map((l) => JSON.parse(l).pid)
+    .filter((pid) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+};
+if (log) appendFileSync(log, JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), stdin, system, systemMode, apiKey: process.env.ANTHROPIC_API_KEY ?? null, baseUrl: process.env.ANTHROPIC_BASE_URL ?? null, earlierAlive: earlierAlive() }) + '\n');
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
 out({ type: 'system', subtype: 'init', model: 'fake-model', apiKeySource: 'none' });
 if (process.env.FAKE_CLAUDE_MODE === 'hang') {
