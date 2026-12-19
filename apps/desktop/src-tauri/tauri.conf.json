@@ -1,0 +1,53 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Orchez",
+  "version": "../package.json",
+  "identifier": "com.tanbirramim.orchez",
+  "build": {
+    "frontendDist": "../build/ui"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "freezePrototype": true
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg", "nsis", "msi", "appimage", "deb"],
+    "createUpdaterArtifacts": true,
+    "publisher": "Tanbir Hossain Ramim",
+    "copyright": "Copyright 2026 Tanbir Hossain Ramim. MIT License.",
+    "homepage": "https://orchez.tanbirramim.com",
+    "license": "MIT",
+    "category": "DeveloperTool",
+    "shortDescription": "A small team of AI agents on a shared task board",
+    "longDescription": "Describe the job, meet your team: Orchez plans a small team of AI agents, gives them a shared task board, and lets them build, review and fix with the AI tools you already use.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/128x128@2x.png", "icons/icon.icns", "icons/icon.ico"],
+    "externalBin": ["binaries/orchez-host"],
+    "resources": { "../build/resources/web/": "web/" },
+    "macOS": {
+      "signingIdentity": "-",
+      "hardenedRuntime": true,
+      "entitlements": "Entitlements.plist",
+      "minimumSystemVersion": "11.0",
+      "dmg": { "windowSize": { "width": 600, "height": 380 }, "appPosition": { "x": 170, "y": 180 }, "applicationFolderPosition": { "x": 430, "y": 180 } }
+    },
+    "windows": {
+      "nsis": { "installMode": "currentUser", "displayLanguageSelector": false },
+      "wix": { "language": "en-US" }
+    },
+    "linux": {
+      "deb": { "depends": ["git"], "section": "devel" },
+      "appimage": { "bundleMediaFramework": false }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI1MDFBREQ5QkIyODIxQTUKUldTbElTaTcyYTBCSldURzg4UUVsRkVKd0dEUDFUc2JZOHRneGRYd0tqNzhzdCtkQVNhbTVCemsK",
+      "endpoints": ["https://github.com/TanbirRamim/orchez/releases/latest/download/latest.json"],
+      "windows": { "installMode": "passive" }
+    }
+  }
+}

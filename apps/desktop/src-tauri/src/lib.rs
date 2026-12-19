@@ -1,0 +1,820 @@
+//! Orchez for the desktop. A Tauri shell around the Orchez daemon: it starts the engine (a
+//! Node single-executable sidecar) or reuses one already running, shows the daemon's web UI
+//! in a native window, and adds what a browser tab can't: a menu-bar status, notifications,
+//! a first-run check, API keys in the OS keychain, open at login and updates.
+
+pub mod keys;
+pub mod settings;
+pub mod sidecar;
+pub mod status;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use settings::Settings;
+use sidecar::{Engine, Log, Phase, StartOptions};
+use status::{RunLite, Summary};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
+use tauri::webview::NewWindowResponse;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry};
+use tauri_plugin_autostart::ManagerExt as _;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
+use tauri_plugin_opener::OpenerExt;
+use tauri_plugin_updater::UpdaterExt;
+
+const DOCS_URL: &str = "https://github.com/TanbirRamim/orchez#readme";
+const ISSUES_URL: &str = "https://github.com/TanbirRamim/orchez/issues/new/choose";
+const SITE_URL: &str = "https://orchez.tanbirramim.com";
+
+/// Loaded into the daemon's page (not the app's own pages) on macOS: the window has no title
+/// bar, so the sidebar's top row makes room for the traffic lights and moves the window.
+const MAC_DAEMON_PAGE_SCRIPT: &str = r#"
+(function () {
+  if (location.hostname !== '127.0.0.1') return;
+  var css = [
+    'html.orchez-mac .side-head { padding-left: 86px !important; }',
+    'html.orchez-mac .sidebar > .brand { padding: 15px 14px 10px 92px !important; min-height: 52px; box-sizing: border-box; }',
+    'html.orchez-mac .side-head, html.orchez-mac .sidebar > .brand, html.orchez-mac .topbar { -webkit-user-select: none; user-select: none; cursor: default; }'
+  ].join('\n');
+  function apply() {
+    document.documentElement.classList.add('orchez-desktop', 'orchez-mac');
+    if (document.getElementById('orchez-desktop-style')) return;
+    var s = document.createElement('style');
+    s.id = 'orchez-desktop-style';
+    s.textContent = css;
+    document.head.appendChild(s);
+  }
+  if (document.head) apply(); else document.addEventListener('DOMContentLoaded', apply);
+  var DRAG = '.side-head, .sidebar > .brand, .topbar, [data-drag-window]';
+  var INTERACTIVE = 'button, a, input, textarea, select, label, summary, [role="button"], [role="tab"], [role="menuitem"], [contenteditable=""], [contenteditable="true"]';
+  document.addEventListener('mousedown', function (e) {
+    if (e.button !== 0 || !e.target || !e.target.closest) return;
+    if (e.target.closest(INTERACTIVE) || !e.target.closest(DRAG)) return;
+    var ipc = window.__TAURI_INTERNALS__;
+    if (!ipc) return;
+    e.preventDefault();
+    ipc.invoke(e.detail === 2 ? 'plugin:window|internal_toggle_maximize' : 'plugin:window|start_dragging');
+  });
+})();
+"#;
+
+struct AppState {
+    engine: Engine,
+    settings: Mutex<Settings>,
+    settings_path: PathBuf,
+    log: Arc<Log>,
+    summary: Mutex<Summary>,
+    tray: Mutex<Option<(TrayIcon<Wry>, MenuItem<Wry>)>>,
+    /// The page the main window shows: the app's own page until the engine is ready.
+    on_daemon_page: Mutex<bool>,
+    quitting: Mutex<bool>,
+}
+
+fn state(app: &AppHandle) -> tauri::State<'_, AppState> {
+    app.state::<AppState>()
+}
+
+fn log(app: &AppHandle, line: &str) {
+    state(app).log.write(line);
+}
+
+fn local_url(path: &str) -> Url {
+    // How Tauri serves the app's own files on each platform.
+    let base = if cfg!(windows) { "http://tauri.localhost/" } else { "tauri://localhost/" };
+    Url::parse(base).unwrap().join(path).unwrap()
+}
+
+fn daemon_url(port: u16) -> Url {
+    Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap()
+}
+
+fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
+    app.get_webview_window("main")
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(w) = main_window(app) {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+fn keychain_env(app: &AppHandle) -> Vec<(String, String)> {
+    match keys::env_vars(&keys::Keychain::default()) {
+        Ok(v) => v,
+        Err(e) => {
+            log(app, &format!("keychain: {e}"));
+            vec![]
+        }
+    }
+}
+
+fn emit_phase(app: &AppHandle) {
+    let phase = state(app).engine.phase();
+    let _ = app.emit("engine", &phase);
+}
+
+/// Show the daemon's page in the main window (after the first-run check, or right away).
+fn open_daemon_page(app: &AppHandle) {
+    if let Phase::Ready { port, .. } = state(app).engine.phase() {
+        if let Some(w) = main_window(app) {
+            let _ = w.navigate(daemon_url(port));
+            *state(app).on_daemon_page.lock().unwrap() = true;
+        }
+    }
+}
+
+/// Start (or find) the engine, then show it. Blocking: runs on its own thread.
+fn start_engine(app: &AppHandle) {
+    let res = app.path().resource_dir().unwrap_or_default();
+    let version = app.package_info().version.to_string();
+    let env = keychain_env(app);
+    let log_ref = state(app).log.clone();
+    let phase = state(app).engine.start(StartOptions { web_dir: res.join("web"), version, env, log: Box::new(move |l| log_ref.write(l)) });
+    log(app, &format!("engine phase: {}", serde_json::to_string(&phase).unwrap_or_default()));
+    emit_phase(app);
+    match phase {
+        Phase::Ready { .. } => {
+            let onboarded = state(app).settings.lock().unwrap().onboarded;
+            if onboarded {
+                open_daemon_page(app);
+            }
+        }
+        Phase::Failed { .. } => {
+            // Back to the app's own page, which explains what happened and offers a retry.
+            if *state(app).on_daemon_page.lock().unwrap() {
+                if let Some(w) = main_window(app) {
+                    let _ = w.navigate(local_url("index.html"));
+                }
+                *state(app).on_daemon_page.lock().unwrap() = false;
+            }
+        }
+        Phase::Starting => {}
+    }
+}
+
+fn restart_engine_blocking(app: &AppHandle) {
+    let st = state(app);
+    let l = st.log.clone();
+    st.engine.stop(&move |s| l.write(s));
+    *st.engine.phase.lock().unwrap() = Phase::Starting;
+    emit_phase(app);
+    start_engine(app);
+}
+
+// ---------------------------------------------------------------------------------- status
+
+fn fetch_runs(port: u16) -> Result<Vec<RunLite>, String> {
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(3)).build();
+    agent.get(&format!("http://127.0.0.1:{port}/api/runs")).call().map_err(|e| e.to_string())?.into_json::<Vec<RunLite>>().map_err(|e| e.to_string())
+}
+
+fn set_tray(app: &AppHandle, summary: Summary, label: Option<&str>) {
+    if let Some((tray, item)) = state(app).tray.lock().unwrap().as_ref() {
+        let text = label.map(String::from).unwrap_or_else(|| summary.label());
+        let _ = item.set_text(&text);
+        let _ = tray.set_tooltip(Some(format!("Orchez: {text}")));
+        let icon = if summary.needs_you > 0 { include_bytes!("../icons/tray-attention.png").as_slice() } else { include_bytes!("../icons/tray.png").as_slice() };
+        if let Ok(img) = tauri::image::Image::from_bytes(icon) {
+            let _ = tray.set_icon_templated(Some(img));
+        }
+        // macOS shows a number next to the icon while agents work.
+        #[cfg(target_os = "macos")]
+        let _ = tray.set_title(if summary.active > 0 { Some(summary.active.to_string()) } else { None });
+    }
+}
+
+fn notify(app: &AppHandle, title: &str, body: &str) {
+    if !state(app).settings.lock().unwrap().notifications {
+        return;
+    }
+    // Someone looking at the window already sees it.
+    if let Some(w) = main_window(app) {
+        if w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false) {
+            log(app, &format!("notification skipped (window focused): {title}"));
+            return;
+        }
+    }
+    log(app, &format!("notification: {title} | {body}"));
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        log(app, &format!("notification failed: {e}"));
+    }
+}
+
+/// Watch the daemon: the tray, notifications, and recovery if the engine goes away.
+fn poll_loop(app: AppHandle) {
+    let mut prev: HashMap<String, (String, bool)> = HashMap::new();
+    let mut seeded = false;
+    let mut failures = 0u32;
+    loop {
+        std::thread::sleep(Duration::from_secs(2));
+        if *state(&app).quitting.lock().unwrap() {
+            return;
+        }
+        let st = state(&app);
+        if let Some(status) = st.engine.exited() {
+            log(&app, &format!("engine exited on its own ({status})"));
+            let n = {
+                let mut r = st.engine.restarts.lock().unwrap();
+                *r += 1;
+                *r
+            };
+            if n <= 3 {
+                set_tray(&app, Summary::default(), Some("Restarting the engine…"));
+                start_engine(&app);
+            } else {
+                *st.engine.phase.lock().unwrap() = Phase::Failed { message: format!("The Orchez engine stopped unexpectedly ({status}) and kept stopping after restarts.") };
+                emit_phase(&app);
+                set_tray(&app, Summary::default(), Some("Engine stopped"));
+                if let Some(w) = main_window(&app) {
+                    let _ = w.navigate(local_url("index.html"));
+                }
+                *st.on_daemon_page.lock().unwrap() = false;
+            }
+            continue;
+        }
+        let Phase::Ready { port, owned, .. } = st.engine.phase() else {
+            continue;
+        };
+        match fetch_runs(port) {
+            Ok(runs) => {
+                failures = 0;
+                let summary = status::summarize(&runs);
+                *st.summary.lock().unwrap() = summary;
+                set_tray(&app, summary, None);
+                for n in status::notices(&prev, seeded, &runs) {
+                    notify(&app, &n.title, &n.body);
+                }
+                prev = status::snapshot(&runs);
+                seeded = true;
+            }
+            Err(e) => {
+                failures += 1;
+                if failures == 3 {
+                    log(&app, &format!("the daemon on port {port} stopped answering: {e}"));
+                    set_tray(&app, Summary::default(), Some("Reconnecting…"));
+                    if !owned {
+                        // The terminal's `orchez serve` went away: run our own engine instead.
+                        start_engine(&app);
+                        if state(&app).settings.lock().unwrap().onboarded {
+                            open_daemon_page(&app);
+                        }
+                        failures = 0;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------- quit
+
+fn quit(app: &AppHandle) {
+    let active = state(app).summary.lock().unwrap().active;
+    let owned = state(app).engine.owns_child();
+    if owned && active > 0 {
+        let app = app.clone();
+        std::thread::spawn(move || {
+            let jobs = if active == 1 { "1 job is".to_string() } else { format!("{active} jobs are") };
+            let ok = app
+                .dialog()
+                .message(format!("{jobs} running. They pause now and pick up where they left off the next time Orchez starts."))
+                .title("Quit Orchez?")
+                .kind(MessageDialogKind::Warning)
+                .buttons(MessageDialogButtons::OkCancelCustom("Quit".into(), "Cancel".into()))
+                .blocking_show();
+            if ok {
+                app.exit(0);
+            }
+        });
+    } else {
+        app.exit(0);
+    }
+}
+
+fn shutdown(app: &AppHandle) {
+    let st = state(app);
+    {
+        let mut q = st.quitting.lock().unwrap();
+        if *q {
+            return;
+        }
+        *q = true;
+    }
+    log(app, "quit: stopping the engine");
+    let l = st.log.clone();
+    st.engine.stop(&move |s| l.write(s));
+    log(app, "quit: done");
+}
+
+// ---------------------------------------------------------------------------------- updates
+
+async fn check_updates(app: AppHandle, interactive: bool) -> Result<String, String> {
+    let current = app.package_info().version.to_string();
+    let found = app.updater().map_err(|e| e.to_string())?.check().await;
+    match found {
+        Ok(Some(update)) => {
+            let version = update.version.clone();
+            log(&app, &format!("update available: {version}"));
+            let a = app.clone();
+            let v = version.clone();
+            let install = tauri::async_runtime::spawn_blocking(move || {
+                a.dialog()
+                    .message(format!("You have {current}. Orchez restarts to finish, and running jobs pick up where they left off."))
+                    .title(format!("Orchez {v} is available"))
+                    .buttons(MessageDialogButtons::OkCancelCustom("Install and Restart".into(), "Later".into()))
+                    .blocking_show()
+            })
+            .await
+            .unwrap_or(false);
+            if !install {
+                return Ok(format!("available:{version}"));
+            }
+            update.download_and_install(|_, _| {}, || {}).await.map_err(|e| format!("The update could not be installed: {e}"))?;
+            shutdown(&app);
+            app.restart();
+        }
+        Ok(None) => {
+            if interactive {
+                let a = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    a.dialog().message(format!("Orchez {current} is the newest version.")).title("You're up to date").blocking_show();
+                });
+            }
+            Ok("current".into())
+        }
+        Err(e) => {
+            log(&app, &format!("update check failed: {e}"));
+            if interactive {
+                let a = app.clone();
+                let msg = e.to_string();
+                tauri::async_runtime::spawn_blocking(move || {
+                    a.dialog().message(format!("Orchez could not reach the update server. Try again later.\n\n{msg}")).title("Couldn't check for updates").kind(MessageDialogKind::Warning).blocking_show();
+                });
+            }
+            Err(e.to_string())
+        }
+    }
+}
+
+fn update_loop(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        tokio_sleep(Duration::from_secs(20)).await;
+        loop {
+            if state(&app).settings.lock().unwrap().auto_update {
+                let _ = check_updates(app.clone(), false).await;
+            }
+            tokio_sleep(Duration::from_secs(24 * 60 * 60)).await;
+        }
+    });
+}
+
+async fn tokio_sleep(d: Duration) {
+    let _ = tauri::async_runtime::spawn_blocking(move || std::thread::sleep(d)).await;
+}
+
+// ---------------------------------------------------------------------------------- commands
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    engine: Phase,
+    onboarded: bool,
+    version: String,
+    platform: &'static str,
+    log_dir: String,
+}
+
+#[tauri::command]
+fn app_state(app: AppHandle) -> AppInfo {
+    let st = state(&app);
+    let onboarded = st.settings.lock().unwrap().onboarded;
+    AppInfo {
+        engine: st.engine.phase(),
+        onboarded,
+        version: app.package_info().version.to_string(),
+        platform: std::env::consts::OS,
+        log_dir: st.log.dir().to_string_lossy().into(),
+    }
+}
+
+#[tauri::command]
+async fn run_checks(app: AppHandle, fresh: bool) -> Result<Value, String> {
+    let env = keychain_env(&app);
+    tauri::async_runtime::spawn_blocking(move || sidecar::run_checks(fresh, &env)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn finish_onboarding(app: AppHandle) -> Result<(), String> {
+    let st = state(&app);
+    let mut s = st.settings.lock().unwrap();
+    s.onboarded = true;
+    s.save(&st.settings_path).map_err(|e| e.to_string())?;
+    drop(s);
+    open_daemon_page(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn open_app(app: AppHandle) {
+    show_main(&app);
+    open_daemon_page(&app);
+}
+
+#[tauri::command]
+fn retry_start(app: AppHandle) {
+    *state(&app).engine.restarts.lock().unwrap() = 0;
+    std::thread::spawn(move || restart_engine_blocking(&app));
+}
+
+#[tauri::command]
+fn restart_engine(app: AppHandle) {
+    std::thread::spawn(move || restart_engine_blocking(&app));
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeysView {
+    keys: Vec<keys::KeyInfo>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn list_keys() -> KeysView {
+    tauri::async_runtime::spawn_blocking(|| match keys::list(&keys::Keychain::default()) {
+        Ok(keys) => KeysView { keys, error: None },
+        // Still list the providers (none saved) so the page keeps its shape; Add is disabled.
+        Err(e) => KeysView { keys: keys::PROVIDERS.iter().map(|(env, label, url)| keys::KeyInfo { env: env.to_string(), label: label.to_string(), url: url.to_string(), set: false, hint: None }).collect(), error: Some(e.to_string()) },
+    })
+    .await
+    .unwrap_or(KeysView { keys: vec![], error: Some("The keychain did not answer.".into()) })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KeyChange {
+    /// The engine was restarted with the new keys.
+    restarted: bool,
+    /// Jobs running right now (the engine was left alone).
+    active: usize,
+    /// The engine is someone's `orchez serve`: keys saved here don't reach it.
+    external: bool,
+}
+
+/// Apply changed keys: restart our engine if no job is running; otherwise say so.
+fn after_key_change(app: &AppHandle) -> KeyChange {
+    let st = state(app);
+    let active = st.summary.lock().unwrap().active;
+    let owned = st.engine.owns_child();
+    let external = matches!(st.engine.phase(), Phase::Ready { owned: false, .. });
+    let restarted = owned && active == 0;
+    if restarted {
+        let a = app.clone();
+        std::thread::spawn(move || {
+            restart_engine_blocking(&a);
+            if *state(&a).on_daemon_page.lock().unwrap() {
+                open_daemon_page(&a);
+            }
+        });
+    }
+    KeyChange { restarted, active, external }
+}
+
+#[tauri::command]
+async fn set_key(app: AppHandle, env: String, value: String) -> Result<KeyChange, String> {
+    tauri::async_runtime::spawn_blocking(move || keys::set(&keys::Keychain::default(), &env, &value).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())??;
+    Ok(after_key_change(&app))
+}
+
+#[tauri::command]
+async fn delete_key(app: AppHandle, env: String) -> Result<KeyChange, String> {
+    tauri::async_runtime::spawn_blocking(move || keys::delete(&keys::Keychain::default(), &env).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())??;
+    Ok(after_key_change(&app))
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> Value {
+    let s = state(&app).settings.lock().unwrap().clone();
+    let autostart = app.autolaunch().is_enabled().unwrap_or(false);
+    json!({ "notifications": s.notifications, "autoUpdate": s.auto_update, "autostart": autostart })
+}
+
+#[tauri::command]
+fn set_setting(app: AppHandle, key: String, value: bool) -> Result<(), String> {
+    let st = state(&app);
+    let mut s = st.settings.lock().unwrap();
+    s.set(&key, value)?;
+    s.save(&st.settings_path).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_autostart(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let a = app.autolaunch();
+    if enabled { a.enable() } else { a.disable() }.map_err(|e| format!("Could not change the login item: {e}"))?;
+    a.is_enabled().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<String, String> {
+    check_updates(app, true).await
+}
+
+#[tauri::command]
+fn open_url(app: AppHandle, url: String) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("Only https links open from here.".into());
+    }
+    app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_logs(app: AppHandle) -> Result<(), String> {
+    let dir = state(&app).log.dir();
+    app.opener().open_path(dir.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------------- windows and menus
+
+
+#[tauri::command]
+fn open_settings(app: AppHandle, page: Option<String>) {
+    let page = match page.as_deref() {
+        Some(p @ ("general" | "keys" | "check")) => p.to_string(),
+        _ => "general".into(),
+    };
+    open_settings_page(&app, &page);
+}
+
+fn open_settings_page(app: &AppHandle, page: &str) {
+    if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+        let _ = w.emit("settings-page", page);
+        return;
+    }
+    let b = WebviewWindowBuilder::new(app, "settings", WebviewUrl::App(format!("index.html#/settings/{page}").into()))
+        .title("Settings")
+        .inner_size(780.0, 620.0)
+        .min_inner_size(680.0, 520.0)
+        .resizable(true)
+        .minimizable(false)
+        .maximizable(false);
+    #[cfg(target_os = "macos")]
+    let b = b.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true).traffic_light_position(tauri::LogicalPosition::new(18.0, 22.0));
+    if let Err(e) = b.build() {
+        log(app, &format!("settings window: {e}"));
+    }
+}
+
+fn new_job(app: &AppHandle) {
+    show_main(app);
+    if *state(app).on_daemon_page.lock().unwrap() {
+        if let Some(w) = main_window(app) {
+            let _ = w.eval("location.hash = '#/new'");
+        }
+    }
+}
+
+fn reload(app: &AppHandle) {
+    if let Some(w) = main_window(app) {
+        let _ = w.eval("location.reload()");
+    }
+}
+
+fn open_external(app: &AppHandle, url: &str) {
+    let _ = app.opener().open_url(url, None::<&str>);
+}
+
+fn on_menu(app: &AppHandle, id: &str) {
+    match id {
+        "open" => show_main(app),
+        "new-job" => new_job(app),
+        "settings" => open_settings_page(app, "general"),
+        "updates" => {
+            let a = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = check_updates(a, true).await;
+            });
+        }
+        "reload" => reload(app),
+        "docs" => open_external(app, DOCS_URL),
+        "issues" => open_external(app, ISSUES_URL),
+        "site" => open_external(app, SITE_URL),
+        "logs" => {
+            let _ = open_logs(app.clone());
+        }
+        "quit" => quit(app),
+        _ => {}
+    }
+}
+
+fn app_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let version = app.package_info().version.to_string();
+    let about = AboutMetadata {
+        name: Some("Orchez".into()),
+        version: Some(version.clone()),
+        short_version: Some(String::new()),
+        copyright: Some("Copyright 2026 Tanbir Hossain Ramim. MIT License.".into()),
+        website: Some(SITE_URL.into()),
+        website_label: Some("orchez.tanbirramim.com".into()),
+        credits: Some("A small team of AI agents on a shared task board.".into()),
+        ..Default::default()
+    };
+    let settings = MenuItemBuilder::with_id("settings", if cfg!(target_os = "macos") { "Settings…" } else { "Settings" }).accelerator("CmdOrCtrl+,").build(app)?;
+    let updates = MenuItemBuilder::with_id("updates", "Check for Updates…").build(app)?;
+    let quit = MenuItemBuilder::with_id("quit", if cfg!(target_os = "macos") { "Quit Orchez" } else { "Quit" }).accelerator("CmdOrCtrl+Q").build(app)?;
+    let new_job = MenuItemBuilder::with_id("new-job", "New Job").accelerator("CmdOrCtrl+N").build(app)?;
+    let about_item = PredefinedMenuItem::about(app, Some("About Orchez"), Some(about))?;
+
+    let mut menu = MenuBuilder::new(app);
+    #[cfg(target_os = "macos")]
+    {
+        let app_sub = SubmenuBuilder::new(app, "Orchez")
+            .item(&about_item)
+            .item(&updates)
+            .separator()
+            .item(&settings)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .item(&quit)
+            .build()?;
+        let file = SubmenuBuilder::new(app, "File").item(&new_job).separator().close_window().build()?;
+        menu = menu.item(&app_sub).item(&file);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let file = SubmenuBuilder::new(app, "File").item(&new_job).separator().item(&settings).separator().item(&quit).build()?;
+        menu = menu.item(&file);
+    }
+    let edit = SubmenuBuilder::new(app, "Edit").undo().redo().separator().cut().copy().paste().select_all().build()?;
+    let reload = MenuItemBuilder::with_id("reload", "Reload").accelerator("CmdOrCtrl+R").build(app)?;
+    let view = SubmenuBuilder::new(app, "View").item(&reload).separator().fullscreen().build()?;
+    let open = MenuItemBuilder::with_id("open", "Orchez").accelerator("CmdOrCtrl+0").build(app)?;
+    let window = SubmenuBuilder::new(app, "Window").minimize().maximize().separator().item(&open).build()?;
+    let docs = MenuItemBuilder::with_id("docs", "Orchez Documentation").build(app)?;
+    let issues = MenuItemBuilder::with_id("issues", "Report an Issue…").build(app)?;
+    let site = MenuItemBuilder::with_id("site", "Orchez Website").build(app)?;
+    let logs = MenuItemBuilder::with_id("logs", "Show Logs").build(app)?;
+    let help = SubmenuBuilder::new(app, "Help").item(&docs).item(&issues).separator().item(&site).item(&logs);
+    #[cfg(not(target_os = "macos"))]
+    let help = help.separator().item(&updates).item(&about_item);
+    menu.item(&edit).item(&view).item(&window).item(&help.build()?).build()
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let status = MenuItemBuilder::with_id("status", "Starting…").enabled(false).build(app)?;
+    let menu = MenuBuilder::new(app)
+        .item(&status)
+        .separator()
+        .item(&MenuItemBuilder::with_id("open", "Open Orchez").build(app)?)
+        .item(&MenuItemBuilder::with_id("new-job", "New Job").build(app)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("settings", if cfg!(target_os = "macos") { "Settings…" } else { "Settings" }).build(app)?)
+        .item(&MenuItemBuilder::with_id("updates", "Check for Updates…").build(app)?)
+        .separator()
+        .item(&MenuItemBuilder::with_id("quit", "Quit Orchez").build(app)?)
+        .build()?;
+    let tray = TrayIconBuilder::with_id("orchez")
+        .icon_templated(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .tooltip("Orchez")
+        .menu(&menu)
+        .show_menu_on_left_click(true)
+        .build(app)?;
+    *state(app).tray.lock().unwrap() = Some((tray, status));
+    Ok(())
+}
+
+fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
+    let opener = app.clone();
+    let nav = app.clone();
+    let loaded = app.clone();
+    let b = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Orchez")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(960.0, 600.0)
+        .visible(false)
+        .on_navigation(move |url| {
+            let ours = matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost") || url.host_str() == Some("127.0.0.1") || url.host_str() == Some("localhost");
+            if !ours && url.scheme() == "https" {
+                let _ = nav.opener().open_url(url.as_str(), None::<&str>);
+            }
+            ours
+        })
+        .on_new_window(move |url, _| {
+            if url.scheme() == "https" || url.scheme() == "http" {
+                let _ = opener.opener().open_url(url.as_str(), None::<&str>);
+            }
+            NewWindowResponse::Deny
+        })
+        .on_page_load(move |_w, p| {
+            if let tauri::webview::PageLoadEvent::Finished = p.event() {
+                log(&loaded, &format!("page loaded: {}", p.url()));
+            }
+        });
+    #[cfg(target_os = "macos")]
+    let b = b
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        .traffic_light_position(tauri::LogicalPosition::new(18.0, 20.0))
+        .initialization_script(MAC_DAEMON_PAGE_SCRIPT);
+    b.build()
+}
+
+pub fn run() {
+    let app = tauri::Builder::default()
+        // First: a second launch hands over to this one and exits.
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+            log(app, "second launch: focusing the window");
+            show_main(app);
+        }))
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(tauri_plugin_window_state::StateFlags::all() & !tauri_plugin_window_state::StateFlags::VISIBLE)
+                .with_denylist(&["settings"])
+                .build(),
+        )
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .invoke_handler(tauri::generate_handler![
+            app_state,
+            run_checks,
+            finish_onboarding,
+            retry_start,
+            open_app,
+            list_keys,
+            set_key,
+            delete_key,
+            restart_engine,
+            get_settings,
+            set_setting,
+            set_autostart,
+            check_for_updates,
+            open_url,
+            open_logs,
+            open_settings
+        ])
+        .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
+        .on_window_event(|w, e| {
+            // Closing the main window keeps Orchez in the menu bar; jobs keep running.
+            if let WindowEvent::CloseRequested { api, .. } = e {
+                if w.label() == "main" && !*state(w.app_handle()).quitting.lock().unwrap() {
+                    api.prevent_close();
+                    let _ = w.hide();
+                }
+            }
+        })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let log_dir = app.path().app_log_dir()?;
+            let settings_path = app.path().app_config_dir()?.join("settings.json");
+            app.manage(AppState {
+                engine: Engine::default(),
+                settings: Mutex::new(Settings::load(&settings_path)),
+                settings_path,
+                log: Arc::new(Log::new(log_dir)),
+                summary: Mutex::new(Summary::default()),
+                tray: Mutex::new(None),
+                on_daemon_page: Mutex::new(false),
+                quitting: Mutex::new(false),
+            });
+            log(&handle, &format!("start: Orchez {} ({} {})", handle.package_info().version, std::env::consts::OS, std::env::consts::ARCH));
+            handle.set_menu(app_menu(&handle)?)?;
+            build_tray(&handle)?;
+            let w = build_main_window(&handle)?;
+            let _ = w.show();
+            let _ = w.set_focus();
+            std::thread::spawn({
+                let h = handle.clone();
+                move || {
+                    start_engine(&h);
+                    poll_loop(h);
+                }
+            });
+            update_loop(handle.clone());
+            Ok(())
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building Orchez");
+
+    app.run(|app, event| match event {
+        RunEvent::Exit => shutdown(app),
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main(app),
+        _ => {}
+    });
+}
