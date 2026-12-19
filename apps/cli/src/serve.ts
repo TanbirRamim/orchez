@@ -10,6 +10,8 @@ import { CliError, formatDuration, StatusLine, tildify, warn, type Ui } from './
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const WEB = join(REPO, 'apps/web');
+/** In a clone the web app is built from source; the npm package ships it prebuilt. */
+const FROM_SOURCE = import.meta.url.endsWith('.ts');
 
 function newestMtime(path: string): number {
   if (!existsSync(path)) return 0;
@@ -65,7 +67,7 @@ async function buildWeb(ui: Ui): Promise<number> {
 
 export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; build: boolean; version: string }): Promise<number> {
   let builtIn: number | null = null;
-  if (opts.build && existsSync(join(WEB, 'package.json')) && webIsStale()) builtIn = await buildWeb(ui);
+  if (opts.build && FROM_SOURCE && existsSync(join(WEB, 'package.json')) && webIsStale()) builtIn = await buildWeb(ui);
 
   const { startDaemon } = await import('@orchez/daemon');
   const daemon = await startDaemon({ quiet: true, port: opts.port, allowShell: opts.allowShell }).catch((err: NodeJS.ErrnoException) => {
@@ -86,8 +88,9 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
   const p = ui.out;
   const url = `http://localhost:${daemon.port}`;
   const label = (s: string) => p.c.dim(s.padEnd(10));
-  // pnpm already printed a blank line after echoing the script.
-  if (!process.env.npm_lifecycle_event) p.line();
+  // pnpm and npm already printed a blank line after echoing the script; npx prints nothing.
+  const lifecycle = process.env.npm_lifecycle_event;
+  if (!lifecycle || lifecycle === 'npx') p.line();
   p.line(`  ${p.c.bold('Orchez')} ${p.c.dim(opts.version)}${builtIn !== null ? p.c.dim(`  web app built in ${formatDuration(builtIn)}`) : ''}`);
   p.line();
   p.line(`  ${label('Local')} ${p.c.cyan(url)}`);

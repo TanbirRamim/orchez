@@ -1,0 +1,54 @@
+name: Publish
+
+# Publishes the `orchez` package to npm when a version tag (v0.1.1, v0.2.0, ...) is pushed.
+# It signs in with npm trusted publishing (OIDC), so there is no npm token in this repo,
+# and npm adds a provenance statement that links the package to this workflow run.
+# One-time setup on npmjs.com: package orchez > Settings > Trusted publishing >
+# GitHub Actions, repository TanbirRamim/orchez, workflow publish.yml.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+      - name: Enable pnpm
+        run: corepack enable
+      # Trusted publishing needs npm 11.5.1 or newer; Node 22 ships npm 10.
+      - name: Update npm
+        run: npm install -g npm@^11.5.1
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Check the tag matches the package version
+        run: |
+          version=$(node -p "require('./packages/orchez/package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match packages/orchez/package.json ($version)"
+            exit 1
+          fi
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Test
+        run: pnpm test
+      # npm runs build.mjs (prepack) before it packs.
+      - name: Publish
+        working-directory: packages/orchez
+        run: npm publish --provenance --access public

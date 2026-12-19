@@ -46,6 +46,11 @@ test('Unicode symbols with ASCII fallbacks', () => {
 test('hints name the command the person typed', () => {
   assert.equal(createUi({ env: { npm_config_user_agent: 'pnpm/10.34.10 npm/? node/v22.14.0 darwin arm64' } }).bin, 'pnpm orchez');
   assert.equal(createUi({ env: {} }).bin, 'orchez');
+  const npm = 'npm/10.9.2 node/v22.14.0 darwin arm64 workspaces/false';
+  // npx orchez … (npm exec): `orchez` alone isn't on the PATH.
+  assert.equal(createUi({ env: { npm_config_user_agent: npm, npm_command: 'exec' } }).bin, 'npx orchez');
+  // An npm script in a project that depends on orchez: the bin is on the script's PATH.
+  assert.equal(createUi({ env: { npm_config_user_agent: npm, npm_command: 'run-script' } }).bin, 'orchez');
 });
 
 test('tables: aligned with a header on a terminal, cut to fit; TSV without header in a pipe', () => {

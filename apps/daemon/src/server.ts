@@ -10,6 +10,14 @@ import { Engine, SettingsError, Store, UnsafePathError, Workspace, dbPath, defau
 
 export const DEFAULT_PORT = 4317;
 
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** Running from the TypeScript sources (a clone), not from the bundled npm package. */
+const FROM_SOURCE = import.meta.url.endsWith('.ts');
+/** In a clone: apps/web/dist. In the npm package the bundle sits in dist/ and the app in web/. */
+const WEB_DIST = resolve(HERE, FROM_SOURCE ? '../../web/dist' : '../web');
+/** apps/daemon/package.json in a clone, the orchez package's own package.json when bundled. */
+const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 class HttpError extends Error {
@@ -110,7 +118,7 @@ export function createApp(engine: Engine, opts: AppOptions = {}) {
   };
 
   const allowShell = !!opts.allowShell;
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0', allowShell }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: VERSION, allowShell }));
   app.get('/api/providers', async (c) => c.json(await engine.providers.describe()));
   /** "Test connection": a free request that proves the key and endpoint work. Never throws. */
   app.post('/api/providers/:id/test', async (c) => {
@@ -330,7 +338,7 @@ export async function startDaemon(
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
   const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
-  const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
+  const webDist = WEB_DIST;
   const app = createApp(engine, { webDist, allowShell: opts.allowShell, opener: opts.opener });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {

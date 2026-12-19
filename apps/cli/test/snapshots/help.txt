@@ -24,7 +24,7 @@ Steer:
 
 Set up:
   providers     Show which AI providers are ready on this machine
-  serve         Start the web app (what pnpm start runs)
+  serve         Start the web app on localhost
   completion    Print a shell completion script
 
 Flags:

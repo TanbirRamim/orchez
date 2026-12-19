@@ -6,8 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
 ### Added
 
+- Orchez is on npm: `npx orchez serve` starts the web app, and `npx orchez <command>` runs any CLI command, with no clone and no build. The `orchez` package bundles the CLI, the daemon, the engine and the prebuilt web app into one file with no runtime dependencies. It needs Node.js 22.13 or newer; an older Node gets a short error instead of a stack trace. Tried on Node 22.13 and 24.
+- Releases are published to npm from a GitHub Actions workflow, with provenance.
 - A reworked terminal experience, written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md):
   - Grouped help with examples on every command (`orchez <command> --help` or `orchez help <command>`), and `orchez --version`.
   - Errors say what happened and how to fix it, with "did you mean" for commands, flags, providers, runs and agents. Exit codes: 0 done, 1 failed, 2 usage error, 130 Ctrl-C.
@@ -26,6 +30,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Codex now works with shell access off: it can only open files through its shell, so its briefing carries the files' text (up to 100,000 characters). `unified_exec` is turned off along with the shell tool. Tried on two small real runs; still marked experimental.
 - The API timeout counts silence, not the whole reply, so a long healthy stream isn't cut off. A 60-minute total limit stays.
 - Tested on Node 22 and 23, on macOS and Linux.
+- Hints and help name the command you typed: `npx orchez …` under npx, `pnpm orchez …` in a clone, `orchez …` otherwise. The daemon reports its real version.
 
 ### Fixed
 
@@ -65,5 +70,6 @@ First public version.
 - API keys are never stored, and are removed from the environment of subscription CLIs so a stray key can't bill an API account.
 - The daemon only answers on localhost and refuses cross-origin requests.
 
-[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/TanbirRamim/orchez/releases/tag/v0.1.0

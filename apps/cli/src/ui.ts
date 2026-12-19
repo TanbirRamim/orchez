@@ -126,7 +126,7 @@ export interface Ui {
   err: Printer;
   sym: Symbols;
   env: Env;
-  /** What the person typed to start Orchez, for hints they can copy: `pnpm orchez` or `orchez`. */
+  /** What the person typed to start Orchez, for hints they can copy: `pnpm orchez`, `npx orchez` or `orchez`. */
   bin: string;
 }
 
@@ -140,8 +140,17 @@ export function createUi(opts: { stdout?: OutStream; stderr?: OutStream; env?: E
     err: new Printer(stderr, colorEnabled(stderr, env, opts.noColor), sym, env),
     sym,
     env,
-    bin: /^pnpm\//.test(env.npm_config_user_agent ?? '') ? 'pnpm orchez' : 'orchez',
+    bin: binName(env),
   };
+}
+
+/** How the person started Orchez, so every hint can be copied as is. */
+export function binName(env: Env): string {
+  const agent = env.npm_config_user_agent ?? '';
+  if (/^pnpm\//.test(agent)) return 'pnpm orchez';
+  // npx (and `npm exec`) without a global install: plain `orchez` would not be found.
+  if (/^npm\//.test(agent) && env.npm_command === 'exec') return 'npx orchez';
+  return 'orchez';
 }
 
 /** `~/…` for paths under the home folder: shorter, and doesn't print the user name. */
