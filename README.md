@@ -23,6 +23,18 @@ pnpm install
 pnpm start          # builds the web UI and starts the daemon
 ```
 
+`pnpm start` prints where Orchez is running and which AI providers are ready:
+
+```text
+  Orchez 0.1.0
+
+  Local      http://localhost:4317
+  Runs       ~/.orchez
+  Providers  ✓ claude-cli, codex-cli · 8 more can be set up: pnpm orchez providers
+
+  Press Ctrl-C to stop.
+```
+
 There's no npm package yet, so `npx orchez` doesn't work; install from the repo as above.
 
 Open http://localhost:4317. Pick "Mock (offline demo, no AI)" to try it without spending anything, or Claude Code if you have it installed and signed in.
@@ -36,16 +48,64 @@ Everything in the UI also works from a terminal:
 ```sh
 pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
 pnpm orchez runs
-pnpm orchez status <run>
-pnpm orchez log <run> --follow
-pnpm orchez card <run> <agent> --full
-pnpm orchez edit <run> <agent>        # opens the job card in $EDITOR
-pnpm orchez say <run> "Use plain CSS, no frameworks" --to <agent>
-pnpm orchez pause <run>
-pnpm orchez start <run>               # resume
+pnpm orchez status last                  # <run> is an id, the start of one, or "last"
+pnpm orchez log last --follow
+pnpm orchez card last builder --full
+pnpm orchez edit last builder            # opens the job card in $EDITOR
+pnpm orchez say last "Use plain CSS, no frameworks" --to builder
+pnpm orchez pause last
+pnpm orchez start last                   # continue
 ```
 
-`pnpm orchez help` lists every command and option. In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops.
+`pnpm orchez --help` lists every command, and `pnpm orchez <command> --help` shows its flags and examples. Here is a real run with Claude Code, 2 agents and a 5-turn budget, shortened (the colours and the live status line at the bottom don't show here):
+
+```text
+$ pnpm orchez run "Write primes.py with a function first_primes(n) ..." --provider claude-cli --model sonnet --agents 2 --max-turns 5 -y
+Planned with Claude Code (your subscription) in 11s
+
+Small Prime Numbers Script
+rb0bfcd5ee3 · draft · claude-cli (sonnet) · 0 of 5 turns · created just now
+
+Team
+  Builder   builder · rev 1
+            Writes the primes.py file with the first_primes function and the script entry point.
+  Checker   checker · rev 1
+            Reviews primes.py by reading it and running it, then checks the final result against the job.
+
+Tasks
+  ○ todo  T1  Write the first_primes function     Builder → Checker
+  ○ todo  T2  Add the script entry point          Builder → Checker, after T1
+  ...
+
+03:15:28           ● Run started
+03:15:28  Builder  ● Working on T1: Write the first_primes function
+03:15:33  Builder  ✓ Finished T1: Wrote primes.py with first_primes(n), which returns a list of the first n
+                     primes using trial division by earlier primes (standard library only). ...
+03:15:33  Checker  ● Reviewing T1: Write the first_primes function
+03:15:41  Checker  ! Asked for changes on T1: Read primes.py and it looks correct for n=0, 1, 5 and 10, but I
+                     have no way to run code in this session, so I can't approve without running it.
+...
+03:16:00           ! Stopped: turn budget used up
+
+! Stopped · Used all 5 turns in the budget. Continue to give it more.
+
+   Tasks  0 of 4 done
+   Turns  5 of 5
+    Time  32s
+    Cost  $0.08 (API-equivalent; your plan covers it)
+  Result  ~/.orchez/runs/rb0bfcd5ee3/main
+
+› Continue: pnpm orchez start rb0bfcd5ee3
+```
+
+(The checker kept asking for changes because it had no shell to run the file. `--allow-shell` gives it one, after you agree to what that means.)
+
+- In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops. `-q` prints only the summary, and `-v` adds tool steps.
+- Exit codes: 0 when every task is done, 1 when a run ends any other way or a command fails, 2 for a mistyped command or flag, and 130 after Ctrl-C.
+- `runs`, `status`, `providers` and `log` take `--json`. Piped, `runs` and `providers` print tab-separated rows without colour, so `grep`, `cut` and `jq` work.
+- Colour follows `NO_COLOR`, `FORCE_COLOR` and `--no-color`. Spinners only appear on a terminal.
+- Shell completions: `pnpm orchez completion bash|zsh|fish`. For a plain `orchez` command anywhere, add `alias orchez="node /path/to/orchez/apps/cli/bin/orchez.mjs"` to your shell config.
+- How the CLI looks and behaves, and why, is written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md).
 
 The CLI and the daemon share one SQLite database in `~/.orchez` (set `ORCHEZ_HOME` to move it), so a run started in the terminal shows up live in the browser, and the other way round. Only one process drives a run at a time. If that process dies, the next one to look at the run takes it over.
 
@@ -151,7 +211,7 @@ If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), 
 ## Tests
 
 ```sh
-pnpm test         # 284 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm test         # 307 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
 pnpm typecheck
 ```
 

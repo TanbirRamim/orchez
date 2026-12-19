@@ -307,6 +307,12 @@ export interface DaemonHandle {
   port: number;
   /** The address actually bound: always 127.0.0.1. */
   host: string;
+  /** Where runs and the database live. */
+  home: string;
+  /** Runs that were running before and were picked back up at start. */
+  resumed: string[];
+  /** False when the web app isn't built, so the daemon only serves the API. */
+  hasWeb: boolean;
   engine: Engine;
   close(): Promise<void>;
 }
@@ -350,6 +356,9 @@ export async function startDaemon(
   return {
     port: bound.port,
     host: bound.address,
+    home,
+    resumed,
+    hasWeb: existsSync(join(webDist, 'index.html')),
     engine,
     close: async () => {
       clearInterval(sweep);

@@ -1,0 +1,42 @@
+Orchez <version>: a small team of AI agents on a shared task board, on your machine.
+
+Usage: orchez <command> [flags]
+
+Run a team:
+  run           Plan a team for a job, then run it here
+  plan          Plan a team without starting it
+  start         Start or continue a run in this terminal
+
+Watch:
+  runs          List runs, newest first
+  status        Show a run's team and task board
+  log           Show a run's activity feed
+  card          Show an agent's job card
+
+Steer:
+  say           Send the team a message
+  edit          Edit an agent's job card in $EDITOR
+  add-agent     Add an agent to a run
+  remove-agent  Remove an agent; their open tasks go to teammates
+  pause         Pause a run after the current step
+  stop          Stop a run now
+  delete        Delete a run and its folder
+
+Set up:
+  providers     Show which AI providers are ready on this machine
+  serve         Start the web app (what pnpm start runs)
+  completion    Print a shell completion script
+
+Flags:
+  -h, --help       Show help for a command
+  -V, --version    Show the version
+      --no-color   Turn off colour (NO_COLOR=1 works too)
+
+Examples:
+  orchez run "Make a tic-tac-toe game in one HTML file" --provider claude-cli
+  orchez status last
+  orchez log last --follow
+
+<run> is a run id, the start of one, or "last".
+Runs live in <home> (set ORCHEZ_HOME to move them).
+Learn more: `orchez <command> --help` · https://orchez.tanbirramim.com

@@ -1,0 +1,50 @@
+$ orchez rn make a thing   [exit 2]
+error: Unknown command "rn"
+hint: Did you mean `orchez run`?
+hint: See every command: `orchez --help`
+
+$ orchez run x --provder mock   [exit 2]
+error: Unknown flag --provder for run
+hint: Did you mean `--provider`?
+hint: See the flags: `orchez run --help`
+
+$ orchez runs --follow   [exit 2]
+error: Unknown flag --follow for runs
+hint: --follow works with: log
+hint: See the flags: `orchez runs --help`
+
+$ orchez run x --provider   [exit 2]
+error: --provider needs a value
+hint: See the flags: `orchez run --help`
+
+$ orchez status   [exit 2]
+error: Which run? Give a run id, the start of one, or "last"
+hint: List runs: `orchez runs`
+
+$ orchez status last   [exit 1]
+error: There are no runs yet
+hint: Start one: `orchez run "make a tic-tac-toe game"`
+
+$ orchez log r0000000000   [exit 1]
+error: No run "<run>"
+hint: List runs: `orchez runs`
+
+$ orchez run   [exit 2]
+error: Describe the job
+hint: For example: `orchez run "make a tic-tac-toe game in one HTML file"`
+
+$ orchez plan x --agents 12   [exit 2]
+error: --agents must be a whole number from 1 to 8, not "12"
+
+$ orchez plan x --provider claude   [exit 2]
+error: Unknown provider "claude"
+hint: Did you mean claude-cli?
+hint: See what's set up here: `orchez providers`
+
+$ orchez runs everything   [exit 2]
+error: Too many arguments for runs: "everything"
+hint: Usage: `orchez runs`
+
+$ orchez completion powershell   [exit 2]
+error: No completion for "powershell"
+hint: Pick one: `orchez completion bash`, `orchez completion zsh`, `orchez completion fish`
