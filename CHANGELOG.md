@@ -6,10 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-## [0.1.1] - 2026-12-19
-
-Fixes from the second review.
-
 ### Added
 
 - Contributor guide, code of conduct, security policy, support page and roadmap.
@@ -59,6 +55,5 @@ First public version.
 - API keys are never stored, and are removed from the environment of subscription CLIs so a stray key can't bill an API account.
 - The daemon only answers on localhost and refuses cross-origin requests.
 
-[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.1.1...HEAD
-[0.1.1]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...v0.1.1
+[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...HEAD
 [0.1.0]: https://github.com/TanbirRamim/orchez/releases/tag/v0.1.0
