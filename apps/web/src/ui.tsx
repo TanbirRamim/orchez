@@ -229,11 +229,12 @@ export function Skeleton({ w, h = 12, r, className }: { w?: number | string; h?:
   return <span className={`skeleton${className ? ' ' + className : ''}`} style={{ width: w, height: h, borderRadius: r }} aria-hidden />;
 }
 
-export function EmptyState({ icon, title, children, action }: { icon?: ReactNode; title: string; children?: ReactNode; action?: ReactNode }) {
+/** `heading` makes the title the page's h1, for screens where the empty state is all there is. */
+export function EmptyState({ icon, title, children, action, heading }: { icon?: ReactNode; title: string; children?: ReactNode; action?: ReactNode; heading?: boolean }) {
   return (
     <div className="empty-state">
       {icon && <div className="empty-icon">{icon}</div>}
-      <p className="empty-title">{title}</p>
+      {heading ? <h1 className="empty-title">{title}</h1> : <p className="empty-title">{title}</p>}
       {children && <div className="empty-body">{children}</div>}
       {action && <div className="empty-action">{action}</div>}
     </div>

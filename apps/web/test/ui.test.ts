@@ -559,6 +559,12 @@ test('a run whose planning failed shows the reason and a "Plan again" button tha
   assert.equal(daemon.engine.store.getAgents(run.id).length, 2);
 });
 
+test('a run that does not exist says so in a page heading and offers a new job', { skip }, async () => {
+  await page.goto(`${base()}/#/run/rdoesnotexist`);
+  await page.until(`document.querySelector('h1')?.textContent === 'This run doesn’t exist'`, 'the missing-run heading');
+  assert.ok(await page.eval<boolean>(`!![...document.querySelectorAll('a')].find((a) => a.textContent === 'Start a new job' && a.getAttribute('href') === '#/new')`));
+});
+
 /* ------------------------------------------------- keyboard, palette, dialogs, phones */
 
 const MOD = process.platform === 'darwin' ? 4 : 2;

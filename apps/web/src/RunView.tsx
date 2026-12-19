@@ -63,6 +63,7 @@ export function RunView(props: Props) {
             <EmptyState
               icon={<CircleX size={20} strokeWidth={1.75} />}
               title={missing ? 'This run doesn’t exist' : 'Couldn’t load this run'}
+              heading
               action={
                 <a className="btn" href="#/new">
                   Start a new job
