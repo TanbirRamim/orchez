@@ -193,3 +193,48 @@ export function cutAtWord(text: string, max: number): string {
   const space = cut.lastIndexOf(' ');
   return `${(space > max / 3 ? cut.slice(0, space) : cut).replace(/[,;:.\s-]+$/, '')}…`;
 }
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceWholeWord(text: string, oldName: string, newName: string): string {
+  if (!oldName || oldName === newName) return text;
+  const re = new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRegExp(oldName)}(?![\\p{L}\\p{N}_])`, 'gu');
+  return text.replace(re, () => newName);
+}
+
+function renameHandoffs(prompt: string, oldName: string, newName: string): string {
+  if (!oldName || oldName === newName) return prompt;
+  const body = getSection(prompt, 'handoffs');
+  if (body === null) return prompt;
+  const next = replaceWholeWord(body, oldName, newName);
+  return next === body ? prompt : setSection(prompt, 'handoffs', next);
+}
+
+/** Update the agent's own `You are **Name**` preamble line and whole-word handoff mentions after a rename. */
+export function renameSelfInPrompt(prompt: string, id: string, oldName: string, newName: string): string {
+  const parsed = parsePrompt(prompt);
+  const re = new RegExp(`^(You are \\*\\*)[^*]+(\\*\\* \\(\`${escapeRegExp(id)}\`\\))`, 'm');
+  const nextPreamble = parsed.preamble.replace(re, (_, pre, post) => `${pre}${newName}${post}`);
+  const withPreamble = nextPreamble === parsed.preamble ? prompt : serializePrompt({ ...parsed, preamble: nextPreamble });
+  return renameHandoffs(withPreamble, oldName, newName);
+}
+
+/** Update a teammate's `- **Name** (\`id\`): role` line and whole-word handoff mentions in another agent's card. */
+export function updateTeammateInPrompt(
+  prompt: string,
+  id: string,
+  oldName: string,
+  newName: string,
+  newRole?: string,
+): string {
+  const parsed = parsePrompt(prompt);
+  const re = new RegExp(`^(-[ \\t]+\\*\\*)[^*]+(\\*\\*[ \\t]+\\(\`${escapeRegExp(id)}\`\\):[ \\t]*)(.*)$`, 'gm');
+  const nextPreamble = parsed.preamble.replace(
+    re,
+    (_, pre, mid, existingRole) => `${pre}${newName}${mid}${newRole !== undefined ? newRole : existingRole}`,
+  );
+  const withPreamble = nextPreamble === parsed.preamble ? prompt : serializePrompt({ ...parsed, preamble: nextPreamble });
+  return renameHandoffs(withPreamble, oldName, newName);
+}
