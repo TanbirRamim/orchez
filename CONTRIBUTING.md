@@ -64,7 +64,7 @@ Orchez keeps its database and runs in `~/.orchez`. Point `ORCHEZ_HOME` somewhere
 packages/core     the engine: store (SQLite), scheduler, planner, turns, git worktrees, providers
   src/providers/  one file per provider; api/ holds the API-key providers
   test/           node:test suites; fixtures/ has recorded CLI and API replies
-apps/cli          the `orchez` command (src/main.ts)
+apps/cli          the `orchez` command: main.ts (commands), commands.ts (help, flags), ui.ts (output), live.ts (run view)
 apps/daemon       HTTP + live events API on 127.0.0.1:4317, serves the built web UI
 apps/web          React UI (Vite); test/ui.test.ts drives it in headless Chrome
 scripts/smoke     helpers for checking real runs by hand
@@ -104,6 +104,14 @@ pnpm --filter @orchez/web test
 ```
 
 If Chrome isn't found, these tests are skipped with a message, not failed. Set `ORCHEZ_CHROME=/path/to/chrome` if it lives somewhere unusual. For UI changes, please run them locally and add a screenshot to your pull request.
+
+### CLI output
+
+Everything the `orchez` command prints follows [docs/CLI-STYLE.md](docs/CLI-STYLE.md): help layout, error format, exit codes, colour, symbols and pipe output. `apps/cli/test/output.test.ts` pins it down with snapshots in `apps/cli/test/snapshots/`. If you change what the CLI prints on purpose, update the spec and the snapshots, and check the snapshot diff in your pull request:
+
+```sh
+UPDATE_SNAPSHOTS=1 pnpm --filter @orchez/cli test
+```
 
 ### Real runs (optional)
 

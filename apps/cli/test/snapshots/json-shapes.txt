@@ -1,0 +1,103 @@
+{
+  "runs": [
+    {
+      "id": "string",
+      "title": "string",
+      "task": "string",
+      "status": "string",
+      "statusNote": "string",
+      "provider": "string",
+      "model": "null",
+      "turnsUsed": "number",
+      "maxTurns": "number",
+      "settings": {
+        "maxTurns": "number",
+        "maxFixCycles": "number",
+        "parallel": "number",
+        "agentMaxSteps": "number",
+        "allowShell": "boolean"
+      },
+      "createdAt": "string",
+      "updatedAt": "string",
+      "folder": "string",
+      "result": "string"
+    }
+  ],
+  "status": {
+    "run": {
+      "id": "string",
+      "title": "string",
+      "task": "string",
+      "status": "string",
+      "statusNote": "string",
+      "provider": "string",
+      "model": "null",
+      "turnsUsed": "number",
+      "maxTurns": "number",
+      "settings": {
+        "maxTurns": "number",
+        "maxFixCycles": "number",
+        "parallel": "number",
+        "agentMaxSteps": "number",
+        "allowShell": "boolean"
+      },
+      "createdAt": "string",
+      "updatedAt": "string",
+      "folder": "string",
+      "result": "string"
+    },
+    "agents": [
+      {
+        "id": "string",
+        "name": "string",
+        "role": "string",
+        "status": "string",
+        "rev": "number",
+        "turns": "number",
+        "currentTask": "null",
+        "provider": "null",
+        "model": "null"
+      }
+    ],
+    "tasks": [
+      {
+        "id": "string",
+        "title": "string",
+        "status": "string",
+        "assignee": "string",
+        "reviewer": "string",
+        "dependsOn": [],
+        "attempts": "number",
+        "note": "string"
+      }
+    ]
+  },
+  "providers": {
+    "id": "string",
+    "label": "string",
+    "kind": "string",
+    "billing": "string",
+    "experimental": "boolean",
+    "ready": "boolean",
+    "state": "string",
+    "detail": "string",
+    "defaultModel": "string",
+    "setup": "null"
+  },
+  "log": {
+    "seq": "number",
+    "at": "string",
+    "type": "string",
+    "agent": "string",
+    "task": "string",
+    "text": "string",
+    "tone": "string",
+    "minor": "boolean",
+    "data": {
+      "kind": "string",
+      "rev": "number",
+      "provider": "string",
+      "title": "string"
+    }
+  }
+}

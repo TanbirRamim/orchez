@@ -1,0 +1,31 @@
+Plan a team for a job, then run it here.
+
+Plans a team, shows it, and asks before it starts (-y skips the question). The
+activity feed prints here while the team works. Press Ctrl-C once to pause
+after the current step, twice to stop.
+
+Usage: orchez run "<job>" [flags]
+
+Flags:
+      --provider <id>   Which AI runs the team: claude-cli, codex-cli, agy-cli,
+                        anthropic, openai, google, openrouter, nebius,
+                        openai-compatible, ollama, mock (default: mock, the
+                        offline demo)
+      --model <name>    Model for that provider (default: the provider's own)
+      --agents <n>      Rough team size, 1 to 8
+      --max-turns <n>   Turn budget for the whole run (default: 24)
+      --parallel <n>    Agents working at the same time (default: 2)
+      --steps <n>       Tool steps per agent turn, CLI providers only (default:
+                        12)
+      --allow-shell     Let CLI agents run shell commands. They can run any
+                        command on your computer, with your permissions; Orchez
+                        asks first
+  -y, --yes             Answer yes to the question this command asks
+  -q, --quiet           Print only the final summary
+  -v, --verbose         Also show minor steps: tool calls, merges, retries
+  -h, --help            Show help for a command
+
+Examples:
+  orchez run "Make a tic-tac-toe game in one HTML file" --provider claude-cli
+  orchez run "Add a README" --provider claude-cli --model sonnet --max-turns 8 -y
+  orchez run "Try the offline demo" -y

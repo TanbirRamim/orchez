@@ -1,0 +1,27 @@
+<time>           · Run created
+<time>  Planner  · Drafting a team
+<time>  Planner  ✓ Proposed a team of 2 with 3 tasks
+<time>           · Team ready for review
+<time>           ● Run started
+<time>  Builder  ● Working on T1: Build the first version
+<time>  Builder  · to everyone: T1 is ready.
+<time>  Builder  ✓ Finished T1: Finished T1.
+<time>  Tester   ● Reviewing T1: Build the first version
+<time>  Tester   ! Asked for changes on T1: T1 needs one more pass.
+<time>  Builder  ● Fixing T1: Build the first version
+<time>  Builder  ✓ Finished T1: Applied the review notes on T1.
+<time>  Tester   ● Reviewing T1: Build the first version
+<time>  Tester   ✓ Approved T1: T1 looks good.
+<time>  Tester   ● Working on T2: Add checks
+<time>  Tester   · to everyone: T2 is ready.
+<time>  Tester   ✓ Finished T2: Finished T2.
+<time>  Builder  ● Reviewing T2: Add checks
+<time>  Builder  ! Asked for changes on T2: T2 needs one more pass.
+<time>  Tester   ● Fixing T2: Add checks
+<time>  Tester   ✓ Finished T2: Applied the review notes on T2.
+<time>  Builder  ● Reviewing T2: Add checks
+<time>  Builder  ✓ Approved T2: T2 looks good.
+<time>  Tester   ● Working on T3: Final check
+<time>  Tester   · to everyone: T3 is ready.
+<time>  Tester   ✓ Finished T3: Finished T3.
+<time>           ✓ Every task is done

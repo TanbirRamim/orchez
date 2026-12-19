@@ -1,0 +1,364 @@
+// What a run looks like in the terminal: the team and board, the live feed with its status
+// line, and the summary at the end.
+
+import {
+  describeEvent,
+  toJobCard,
+  type Agent,
+  type DescribedEvent,
+  type Engine,
+  type Run,
+  type RunEvent,
+  type Task,
+  type Tone,
+} from '@orchez/core';
+import { clock, formatDuration, relativeTime, StatusLine, table, tildify, warn, wrap, type Cell, type Printer, type Ui } from './ui.ts';
+
+export interface Ctx {
+  ui: Ui;
+  engine: Engine;
+}
+
+// ---------------------------------------------------------------------------
+// Agent colours: stable per agent, in team order, like turbo's task prefixes.
+
+const PALETTE = ['cyan', 'magenta', 'blue', 'green', 'yellow'] as const;
+
+export function agentStyler(p: Printer, agents: Pick<Agent, 'name' | 'position'>[]) {
+  const order = [...agents].sort((a, b) => a.position - b.position).map((a) => a.name);
+  return (name: string | null) => {
+    if (!name) return (s: string) => s;
+    if (name === 'You') return (s: string) => p.c.bold(s);
+    const i = order.indexOf(name);
+    if (i < 0) return (s: string) => p.c.bold(s);
+    const col = p.c[PALETTE[i % PALETTE.length]];
+    return (s: string) => p.c.bold(col(s));
+  };
+}
+
+export function toneMark(p: Printer, tone: Tone) {
+  const { sym, c } = p;
+  switch (tone) {
+    case 'progress':
+      return c.cyan(sym.active);
+    case 'success':
+      return c.green(sym.ok);
+    case 'warning':
+      return c.yellow(sym.warn);
+    case 'danger':
+      return c.red(sym.fail);
+    case 'user':
+      return c.blue(sym.hint);
+    default:
+      return c.dim(sym.dot);
+  }
+}
+
+/** `14:02:07  Builder   ● Working on T1: Build the first version` */
+export function feedLine(p: Printer, d: DescribedEvent, style: (name: string | null) => (s: string) => string, nameWidth: number) {
+  const who = (d.who ?? '').slice(0, nameWidth).padEnd(nameWidth);
+  const head = `${p.c.dim(clock(d.at))}  ${style(d.who)(who)} ${toneMark(p, d.tone)} `;
+  const indent = 8 + 2 + nameWidth + 3;
+  const text = d.tone === 'danger' ? p.c.red(d.text) : d.text;
+  return head + (p.tty ? wrap(text, p.width - 1, indent) : text.replace(/\s*\n\s*/g, ' '));
+}
+
+export const nameWidthFor = (agents: Pick<Agent, 'name'>[]) => Math.min(14, Math.max(8, ...agents.map((a) => a.name.length)));
+
+// ---------------------------------------------------------------------------
+// Team and board
+
+const TASK_MARK: Record<Task['status'], { mark: (p: Printer) => string; word: string }> = {
+  todo: { mark: (p) => p.c.dim(p.sym.idle), word: 'todo' },
+  doing: { mark: (p) => p.c.cyan(p.sym.active), word: 'doing' },
+  review: { mark: (p) => p.c.blue(p.sym.active), word: 'review' },
+  changes: { mark: (p) => p.c.yellow(p.sym.warn), word: 'changes' },
+  done: { mark: (p) => p.c.green(p.sym.ok), word: 'done' },
+  blocked: { mark: (p) => p.c.red(p.sym.fail), word: 'blocked' },
+};
+
+export function runHeader(p: Printer, run: Run) {
+  p.line(p.c.bold(run.title));
+  const bits = [run.id, run.status, run.providerId + (run.model ? ` (${run.model})` : ''), `${run.turnsUsed} of ${run.settings.maxTurns} turns`, `created ${relativeTime(run.createdAt)}`];
+  p.line(p.c.dim(bits.join(` ${p.sym.dot} `)));
+  if (run.statusNote) p.line(wrap(run.statusNote, p.width - 1));
+}
+
+export function printTeam(ctx: Ctx, runId: string) {
+  const p = ctx.ui.out;
+  const store = ctx.engine.store;
+  const run = store.getRun(runId)!;
+  const agents = store.getAgents(runId);
+  const style = agentStyler(p, store.getAgents(runId, { includeRemoved: true }));
+  runHeader(p, run);
+  p.line();
+  p.line(p.c.bold('Team'));
+  const w = nameWidthFor(agents);
+  for (const a of agents) {
+    const card = toJobCard(a.prompt);
+    const working = a.status === 'working' ? `  ${p.c.cyan(`${p.sym.active} working on ${a.currentTaskId}`)}` : '';
+    p.line(`  ${style(a.name)(a.name.padEnd(w))}  ${p.c.dim(`${a.id} ${p.sym.dot} rev ${a.rev}`)}${working}`);
+    const body = card.summary || a.role;
+    if (body) p.line(' '.repeat(w + 4) + wrap(body, p.width - 1, w + 4));
+    if (card.why) p.line(' '.repeat(w + 4) + p.c.dim(wrap(`Why: ${card.why}`, p.width - 1, w + 4)));
+  }
+  p.line();
+  printBoard(ctx, runId);
+}
+
+export function printBoard(ctx: Ctx, runId: string) {
+  const p = ctx.ui.out;
+  const store = ctx.engine.store;
+  const agents = store.getAgents(runId, { includeRemoved: true });
+  const nm = (id: string | null) => (id ? (agents.find((a) => a.id === id)?.name ?? id) : 'nobody');
+  const tasks = store.getTasks(runId);
+  p.line(p.c.bold('Tasks'));
+  if (!tasks.length) return p.line(p.c.dim('  No tasks yet.'));
+  const rows = tasks.map((t) => {
+    const m = TASK_MARK[t.status];
+    const who = `${nm(t.assignee)}${t.reviewer ? ` ${p.sym.arrow} ${nm(t.reviewer)}` : ''}${t.dependsOn.length ? `, after ${t.dependsOn.join(', ')}` : ''}`;
+    // The text carries two spaces where the mark and its gap go, so the widths come out right.
+    const cells: Cell[] = [
+      { text: `  ${m.word}`, style: () => `${m.mark(p)} ${m.word}` },
+      { text: t.id, style: (s: string) => p.c.dim(s) },
+      t.title,
+      { text: who, style: (s: string) => p.c.dim(s) },
+    ];
+    return cells;
+  });
+  table(p, null, rows, { flex: 2, indent: 2, aligned: true });
+  for (const t of tasks) {
+    if (t.note && (t.status === 'blocked' || t.status === 'changes')) {
+      p.line(p.c.dim(`  ${t.id}: ${wrap(t.note.slice(0, 300), p.width - 1, t.id.length + 4)}`));
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Live view
+
+const ENDED = new Set(['done', 'stopped', 'failed']);
+
+function costOf(ctx: Ctx, runId: string): number | null {
+  let total = 0;
+  let known = false;
+  let after = 0;
+  for (;;) {
+    const batch = ctx.engine.store.eventsAfter(runId, after, 2000);
+    for (const e of batch) {
+      const u = e.data.usage as { costUsd?: unknown } | null | undefined;
+      if (e.type === 'turn.end' && u && typeof u.costUsd === 'number') {
+        total += u.costUsd;
+        known = true;
+      }
+      after = e.seq;
+    }
+    if (batch.length < 2000) break;
+  }
+  return known ? total : null;
+}
+
+function statusText(ctx: Ctx, runId: string, startedAt: number) {
+  const store = ctx.engine.store;
+  const run = store.getRun(runId);
+  if (!run) return '';
+  const tasks = store.getTasks(runId);
+  const done = tasks.filter((t) => t.status === 'done').length;
+  const working = store
+    .getAgents(runId)
+    .filter((a) => a.status === 'working')
+    .map((a) => `${a.name} on ${a.currentTaskId}`);
+  const state = run.status === 'running' ? 'Running' : run.status === 'paused' ? 'Pausing' : run.status[0].toUpperCase() + run.status.slice(1);
+  const secs = Math.floor((Date.now() - startedAt) / 1000);
+  const elapsed = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
+  const bits = [state, `turn ${run.turnsUsed}/${run.settings.maxTurns}`, `${done} of ${tasks.length} tasks done`, elapsed];
+  if (working.length) bits.push(working.join(', '));
+  return bits.join(' · ');
+}
+
+/** Follow a run's events and print them until `until` resolves. Returns the status line so callers can print around it. */
+function follow(ctx: Ctx, runId: string, opts: { verbose: boolean; quiet: boolean; startedAt: number; json?: boolean }) {
+  const { out } = ctx.ui;
+  const store = ctx.engine.store;
+  const status = new StatusLine(ctx.ui.err, () => statusText(ctx, runId, opts.startedAt));
+  let agents = store.getAgents(runId, { includeRemoved: true });
+  let style = agentStyler(out, agents);
+  let w = nameWidthFor(agents);
+  const print = (e: RunEvent) => {
+    if (e.type.startsWith('agent.')) {
+      agents = store.getAgents(runId, { includeRemoved: true });
+      style = agentStyler(out, agents);
+      w = nameWidthFor(agents);
+    }
+    if (opts.json) return status.around(() => out.line(JSON.stringify(eventJson(e, agents))));
+    if (opts.quiet) return;
+    const d = describeEvent(e, agents);
+    if (!d || (d.minor && !opts.verbose)) return;
+    status.around(() => out.line(feedLine(out, d, style, w)));
+  };
+  return { status, print };
+}
+
+export function eventJson(e: RunEvent, agents: Agent[]) {
+  const d = describeEvent(e, agents);
+  return {
+    seq: e.seq,
+    at: new Date(e.createdAt).toISOString(),
+    type: e.type,
+    agent: e.agentId,
+    task: e.taskId,
+    text: d?.text ?? null,
+    tone: d?.tone ?? null,
+    minor: d?.minor ?? true,
+    data: e.data,
+  };
+}
+
+/**
+ * Run the loop in this process and print activity until it pauses, stops or finishes.
+ * Returns the exit code: 0 when every task is done, 130 after Ctrl-C, 1 otherwise.
+ */
+export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean; quiet: boolean }): Promise<number> {
+  const { ui, engine } = ctx;
+  const startedAt = Date.now();
+  const { status, print } = follow(ctx, runId, { ...opts, startedAt });
+  const off = engine.store.subscribe((e) => {
+    if (e.runId === runId) print(e);
+  });
+  let interrupts = 0;
+  const onSigint = () => {
+    interrupts++;
+    if (interrupts === 1) {
+      status.around(() => warn(ui, 'Pausing after the current step. Press Ctrl-C again to stop now.'));
+      engine.pause(runId);
+    } else {
+      status.around(() => warn(ui, 'Stopping now.'));
+      engine.stop(runId);
+    }
+  };
+  // Closing the terminal or killing this process: stop the agents' processes with it. The run
+  // stays "running", so the next Orchez process to look at it picks it up.
+  const onTerm = () => {
+    status.stop();
+    warn(ui, 'Shutting down; the run continues the next time Orchez starts.');
+    void engine.shutdown().then(() => process.exit(1));
+  };
+  process.on('SIGINT', onSigint);
+  process.on('SIGTERM', onTerm);
+  process.on('SIGHUP', onTerm);
+  status.start();
+  try {
+    await engine.start(runId);
+  } finally {
+    status.stop();
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onTerm);
+    process.off('SIGHUP', onTerm);
+    off();
+  }
+  const run = engine.store.getRun(runId)!;
+  printSummary(ctx, run, { elapsedMs: Date.now() - startedAt });
+  if (interrupts) return 130;
+  return run.status === 'done' ? 0 : 1;
+}
+
+/** `orchez log --follow`: print new events as another process (the web app, another terminal) drives the run. */
+export async function followLog(ctx: Ctx, runId: string, opts: { verbose: boolean; json: boolean; follow: boolean }): Promise<number> {
+  const store = ctx.engine.store;
+  const startedAt = Date.now();
+  const { status, print } = follow(ctx, runId, { verbose: opts.verbose, quiet: false, startedAt, json: opts.json });
+  let after = 0;
+  const drain = () => {
+    for (;;) {
+      const batch = store.eventsAfter(runId, after, 500);
+      for (const e of batch) {
+        print(e);
+        after = e.seq;
+      }
+      if (batch.length < 500) break;
+    }
+  };
+  drain();
+  const run0 = store.getRun(runId)!;
+  if (!opts.follow || ENDED.has(run0.status)) return 0;
+  if (!opts.json) status.start();
+  const code = await new Promise<number>((resolve) => {
+    const tick = setInterval(() => {
+      drain();
+      const run = store.getRun(runId);
+      if (!run || ENDED.has(run.status)) {
+        clearInterval(tick);
+        process.off('SIGINT', onSigint);
+        resolve(0);
+      }
+    }, 500);
+    const onSigint = () => {
+      clearInterval(tick);
+      resolve(130);
+    };
+    process.once('SIGINT', onSigint);
+  });
+  status.stop();
+  const run = store.getRun(runId);
+  if (code === 0 && run && !opts.json) printSummary(ctx, run, { elapsedMs: null });
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// Summary
+
+const HEAD: Record<Run['status'], { word: string; mark: (p: Printer) => string }> = {
+  done: { word: 'Done', mark: (p) => p.c.green(p.sym.ok) },
+  paused: { word: 'Paused', mark: (p) => p.c.yellow(p.sym.warn) },
+  stopped: { word: 'Stopped', mark: (p) => p.c.yellow(p.sym.warn) },
+  failed: { word: 'Failed', mark: (p) => p.c.red(p.sym.fail) },
+  running: { word: 'Running', mark: (p) => p.c.cyan(p.sym.active) },
+  draft: { word: 'Draft', mark: (p) => p.c.dim(p.sym.idle) },
+  planning: { word: 'Planning', mark: (p) => p.c.cyan(p.sym.active) },
+};
+
+/**
+ * ```
+ * ✓ Done · Every task on the board is done.
+ *
+ *    Tasks  3 of 3 done
+ *    Turns  9 of 24
+ *     Time  1m 12s
+ *     Cost  $0.12 (API-equivalent)
+ *   Result  ~/.orchez/runs/r09a0735eb4/main
+ * ```
+ */
+export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null }) {
+  const { ui, engine } = ctx;
+  const p = ui.out;
+  const h = HEAD[run.status];
+  const tasks = engine.store.getTasks(run.id);
+  const done = tasks.filter((t) => t.status === 'done').length;
+  const blocked = tasks.filter((t) => t.status === 'blocked').length;
+  p.line();
+  p.line(`${h.mark(p)} ${p.c.bold(h.word)}${run.statusNote ? ` ${p.c.dim(p.sym.dot)} ${run.statusNote}` : ''}`);
+  p.line();
+  const rows: [string, string][] = [];
+  rows.push(['Tasks', `${done} of ${tasks.length} done${blocked ? `, ${blocked} blocked` : ''}`]);
+  rows.push(['Turns', `${run.turnsUsed} of ${run.settings.maxTurns}`]);
+  if (opts.elapsedMs !== null) rows.push(['Time', formatDuration(opts.elapsedMs)]);
+  const cost = costOf(ctx, run.id);
+  const billing = engine.providers.has(run.providerId) ? engine.providers.get(run.providerId).billing : 'none';
+  if (cost !== null && billing !== 'none') rows.push(['Cost', `$${cost.toFixed(2)}${billing === 'subscription-cli' ? ' (API-equivalent; your plan covers it)' : ''}`]);
+  rows.push(['Result', tildify(`${run.workspace}/main`)]);
+  for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
+  const next = nextStep(ctx, run, blocked > 0);
+  if (next) {
+    p.line();
+    p.line(`${p.c.dim(p.sym.hint)} ${p.cmd(next)}`);
+  }
+}
+
+function nextStep(ctx: Ctx, run: Run, blocked: boolean): string | null {
+  const bin = ctx.ui.bin;
+  if (run.status === 'done') return null;
+  if (run.status === 'failed') return `See what happened: \`${bin} log ${run.id}\``;
+  if (blocked) return `See why tasks are blocked: \`${bin} status ${run.id}\`, then continue: \`${bin} start ${run.id}\``;
+  if (run.status === 'running') return null;
+  return `Continue: \`${bin} start ${run.id}\``;
+}
