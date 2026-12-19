@@ -282,7 +282,7 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
                 run={run}
                 working={agents.filter((a) => a.status === 'working').length}
                 agents={agents.length}
-                quiet={current === 'board' && tasks.some((t) => t.status === 'blocked')}
+                quiet={(current === 'board' && tasks.some((t) => t.status === 'blocked')) || (current === 'result' && run.status === 'done')}
               />
               {run.status !== 'planning' && phone && <BudgetMeter run={run} tasks={tasks} disabled={props.offline} toast={toast} />}
               {current === 'team' && editable && agents.length > 0 && (

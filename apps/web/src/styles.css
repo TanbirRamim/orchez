@@ -920,7 +920,8 @@ kbd {
   width: 20px;
   height: 20px;
   border-radius: 50%;
-  background: color-mix(in srgb, var(--text) 12%, transparent);
+  /* opaque, so an overlapping avatar never shows the letter underneath */
+  background: color-mix(in srgb, var(--text) 12%, var(--stack-bg, var(--surface)));
   color: var(--text-2);
   font-size: 9.5px;
   font-weight: var(--fw-semibold);
@@ -2107,8 +2108,21 @@ details[open] > summary .chev {
   flex-shrink: 0;
 }
 .people .avatar + .avatar {
-  margin-left: -5px;
-  outline: 2px solid var(--surface);
+  margin-left: -4px;
+}
+/* the owner sits on top of the reviewer */
+.people .people-names + .avatar {
+  position: relative;
+  z-index: 1;
+  outline: 2px solid var(--stack-bg, var(--surface));
+}
+/* rows that sit on the page background rather than a card */
+.needs-you,
+.result-head {
+  --stack-bg: var(--bg);
+}
+.sidebar {
+  --stack-bg: var(--sidebar);
 }
 .people-names {
   margin-right: 6px;
