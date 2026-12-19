@@ -3,6 +3,7 @@
 
 import pc from 'picocolors';
 import { homedir } from 'node:os';
+import { ProviderError, SettingsError } from '@orchez/core';
 
 export type Colors = ReturnType<typeof pc.createColors>;
 
@@ -126,7 +127,7 @@ export interface Ui {
   err: Printer;
   sym: Symbols;
   env: Env;
-  /** What the person typed to start Orchez, for hints they can copy: `pnpm orchez` or `orchez`. */
+  /** What the person typed to start Orchez, for hints they can copy: `pnpm orchez`, `npx orchez` or `orchez`. */
   bin: string;
 }
 
@@ -140,8 +141,19 @@ export function createUi(opts: { stdout?: OutStream; stderr?: OutStream; env?: E
     err: new Printer(stderr, colorEnabled(stderr, env, opts.noColor), sym, env),
     sym,
     env,
-    bin: /^pnpm\//.test(env.npm_config_user_agent ?? '') ? 'pnpm orchez' : 'orchez',
+    bin: binName(env),
   };
+}
+
+/** How the person started Orchez, so every hint can be copied as is. */
+export function binName(env: Env): string {
+  const agent = env.npm_config_user_agent ?? '';
+  // In a project (a clone), pnpm sets npm_command; `pnpm dlx orchez`, a one-off download like
+  // npx, sets only the user agent, and there `pnpm orchez` would not be found.
+  if (/^pnpm\//.test(agent)) return env.npm_command ? 'pnpm orchez' : 'pnpm dlx orchez';
+  // npx (and `npm exec`) without a global install: plain `orchez` would not be found.
+  if (/^npm\//.test(agent) && env.npm_command === 'exec') return 'npx orchez';
+  return 'orchez';
 }
 
 /** `~/…` for paths under the home folder: shorter, and doesn't print the user name. */
@@ -180,9 +192,10 @@ export function printError(ui: Ui, err: unknown) {
   }
   const er = err instanceof Error ? err : new Error(String(err));
   e.line(`${label} ${e.cmd(er.message)}`);
-  // Errors the engine throws on purpose are plain Errors with a sentence for the person.
+  // Errors the engine throws on purpose are plain Errors with a sentence for the person, and
+  // so are an AI that can't be reached or used (a bad key, no network) and a bad setting.
   // Anything else (TypeError, RangeError...) is a bug in Orchez.
-  const bug = er.constructor !== Error;
+  const bug = er.constructor !== Error && !(er instanceof ProviderError) && !(er instanceof SettingsError);
   if (bug) e.line(`${e.c.dim('hint:')} this looks like a bug in Orchez; please report it at https://github.com/TanbirRamim/orchez/issues`);
   if (ui.env.ORCHEZ_DEBUG && er.stack) e.line(e.c.dim(er.stack));
   else if (bug) e.line(`${e.c.dim('hint:')} ${e.cmd('set `ORCHEZ_DEBUG=1` to see the stack trace')}`);

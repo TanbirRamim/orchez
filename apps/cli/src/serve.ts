@@ -10,6 +10,8 @@ import { CliError, formatDuration, StatusLine, tildify, warn, type Ui } from './
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const WEB = join(REPO, 'apps/web');
+/** In a clone the web app is built from source; the npm package ships it prebuilt. */
+const FROM_SOURCE = import.meta.url.endsWith('.ts');
 
 function newestMtime(path: string): number {
   if (!existsSync(path)) return 0;
@@ -65,7 +67,7 @@ async function buildWeb(ui: Ui): Promise<number> {
 
 export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; build: boolean; version: string }): Promise<number> {
   let builtIn: number | null = null;
-  if (opts.build && existsSync(join(WEB, 'package.json')) && webIsStale()) builtIn = await buildWeb(ui);
+  if (opts.build && FROM_SOURCE && existsSync(join(WEB, 'package.json')) && webIsStale()) builtIn = await buildWeb(ui);
 
   const { startDaemon } = await import('@orchez/daemon');
   const daemon = await startDaemon({ quiet: true, port: opts.port, allowShell: opts.allowShell }).catch((err: NodeJS.ErrnoException) => {
@@ -78,7 +80,7 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
     throw err;
   });
 
-  // What's ready, without the offline demo (it is always there).
+  // What's ready, without the demo (it is always there).
   const providers = (await daemon.engine.providers.describe()).filter((p) => p.billing !== 'none');
   const ready = providers.filter((p) => p.availability.ok).map((p) => p.id);
   const notReady = providers.length - ready.length;
@@ -86,15 +88,16 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
   const p = ui.out;
   const url = `http://localhost:${daemon.port}`;
   const label = (s: string) => p.c.dim(s.padEnd(10));
-  // pnpm already printed a blank line after echoing the script.
-  if (!process.env.npm_lifecycle_event) p.line();
+  // pnpm and npm already printed a blank line after echoing the script; npx prints nothing.
+  const lifecycle = process.env.npm_lifecycle_event;
+  if (!lifecycle || lifecycle === 'npx') p.line();
   p.line(`  ${p.c.bold('Orchez')} ${p.c.dim(opts.version)}${builtIn !== null ? p.c.dim(`  web app built in ${formatDuration(builtIn)}`) : ''}`);
   p.line();
   p.line(`  ${label('Local')} ${p.c.cyan(url)}`);
   p.line(`  ${label('Runs')} ${tildify(daemon.home)}`);
   const summary = ready.length
     ? `${p.c.green(p.sym.ok)} ${ready.join(', ')}${notReady ? p.c.dim(` ${p.sym.dot} ${notReady} more can be set up: ${ui.bin} providers`) : ''}`
-    : `${p.c.yellow(p.sym.warn)} none set up yet; the offline demo works. See ${p.cmd(`\`${ui.bin} providers\``)}`;
+    : `${p.c.yellow(p.sym.warn)} no AI set up yet. See ${p.cmd(`\`${ui.bin} providers\``)}`;
   p.line(`  ${label('Providers')} ${summary}`);
   p.line();
   if (!daemon.hasWeb) warn(ui, `The web app isn't built, so only the API is served. Run \`${ui.bin} serve\` without --no-build.`);

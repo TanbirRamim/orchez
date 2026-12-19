@@ -4,11 +4,18 @@ These are known problems that are not fixed yet. Everything here has been looked
 
 ## App
 
-- **No layout for phones or narrow windows.** The app is built for a laptop or desktop window. Below about 900 px the sidebar stays open, the board scrolls sideways and the New job page gets cramped. At about 640 px (a 13" laptop at 125 % zoom) the composer's selects are cut off.
+- **Phones are cramped.** On narrow windows the sidebar folds into a menu, but at phone width (about 390 px) the board and the activity feed are still hard to use. Use a laptop or desktop window for now.
 - **The Team header names the run's provider, not each agent's.** If you switch every agent to another provider, the header still says "Working with" the one the run started with, and the agent cards don't show their own provider yet. Each agent does use the provider you picked for it.
-- **A run whose planning failed has an empty Team tab.** The run header shows the reason and a Plan again button, but the Team tab itself has no sentence, and the turn counter still shows "0/24 turns".
+- **A run whose planning failed has an empty Team tab.** The run header shows the reason and a Plan again button, but the Team tab itself has no sentence. Plan again can't switch to another AI.
 - **The agent drawer has no focus trap.** Focus moves into the drawer when it opens and Escape closes it, but Tab can still move to the page behind it.
 - **Usage and cost are not shown.** Each turn records its token usage and the cost the CLI reports, but the app doesn't add them up or show them yet. With Claude Code on a subscription the cost figure is the API-equivalent price, not what you pay.
+
+## Checks and plans
+
+- **Checks don't click through a page.** Orchez opens the result's web page for reviewers and hands them errors, text, controls, layout and screenshots, but nothing clicks buttons or fills forms yet. A check can still run the page's logic with Node in its sandbox.
+- **Agents can't use the internet.** Research and travel jobs rely on what the model already knows. Planners and agents are told so, and plans ask them to say when a fact or price may be out of date.
+- **Orchez only starts from an empty folder.** It can't work on an existing project or repo yet.
+- **On Linux, checks need `bubblewrap` and `socat`** for Claude Code's sandbox. Without them, checks can't run code; they still get Orchez's look at a web page, and the finish says what was only read.
 
 ## Team and job cards
 
@@ -23,5 +30,7 @@ These are known problems that are not fixed yet. Everything here has been looked
 ## The result folder
 
 - **The preview's path check and the read are not one step for parent folders.** The preview refuses links and paths outside the result, and it opens the file itself without following a link. A folder above it that is swapped for a link at that exact moment could still redirect the read. Only something already able to write into `main/` could do that.
+
+- **"Open the page" keeps serving until you delete the run or stop Orchez.** Each run you open gets its own small read-only server on 127.0.0.1. They are closed when the run is deleted or the daemon stops, not when you close the tab.
 
 - **Changes you make in `main/` pause the run.** `main/` is where the team merges its work. If you edit a file the team has merged there, or add a file the team is about to write, the run pauses and asks you to commit or undo the change. Your files are never overwritten. A separate integration checkout, so that `main/` is only ever a copy for you, is planned.

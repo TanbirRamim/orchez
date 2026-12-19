@@ -27,6 +27,14 @@ import {
 
 export const DEFAULT_PORT = 4317;
 
+const HERE = dirname(fileURLToPath(import.meta.url));
+/** Running from the TypeScript sources (a clone), not from the bundled npm package. */
+const FROM_SOURCE = import.meta.url.endsWith('.ts');
+/** In a clone: apps/web/dist. In the npm package the bundle sits in dist/ and the app in web/. */
+const WEB_DIST = resolve(HERE, FROM_SOURCE ? '../../web/dist' : '../web');
+/** The version /api/health reports: apps/daemon/package.json in a clone, the orchez package's own when bundled. */
+const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 class HttpError extends Error {
@@ -151,7 +159,7 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
     if (err instanceof UnsafePathError) return c.json({ error: 'That file is not part of the result.' }, 400);
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return c.json({ error: 'No such file.' }, 404);
     const msg = err.message || 'Something went wrong.';
-    const status = /^No (run|agent|task)/.test(msg) ? 404 : /Another (Orchez )?process|Cannot start|already done|^Stop the run|changed elsewhere|^Planning failed for this run|^Only a run whose planning failed/.test(msg) ? 409 : 400;
+    const status = /^No (run|agent|task)/.test(msg) ? 404 : /Another (Orchez )?process|Cannot start|already done|already running|largest budget|^Stop the run|changed elsewhere|^Planning failed for this run|^Only a run whose planning failed/.test(msg) ? 409 : 400;
     return c.json({ error: msg }, status);
   });
 
@@ -162,7 +170,7 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
   };
 
   const allowShell = !!opts.allowShell;
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0', allowShell }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: VERSION, allowShell }));
   app.get('/api/providers', async (c) => c.json(await engine.providers.describe()));
   /** "Test connection": a free request that proves the key and endpoint work. Never throws. */
   app.post('/api/providers/:id/test', async (c) => {
@@ -245,7 +253,23 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
 
   app.post('/api/runs/:id/start', async (c) => {
     const r = run(c);
-    engine.start(r.id).catch(() => undefined);
+    // No body (or an empty one) just starts; a body must be a JSON object.
+    const text = await c.req.text();
+    let b: Record<string, unknown> = {};
+    if (text.trim()) {
+      try {
+        b = JSON.parse(text);
+      } catch {
+        throw new HttpError(400, 'Expected a JSON body.');
+      }
+      if (!b || typeof b !== 'object' || Array.isArray(b)) throw new HttpError(400, 'Expected a JSON object.');
+    }
+    const addTurns = b.addTurns ?? undefined;
+    if (addTurns !== undefined && (typeof addTurns !== 'number' || !Number.isInteger(addTurns) || addTurns < 1 || addTurns > 1000)) {
+      throw new HttpError(400, '"addTurns" must be a whole number from 1 to 1000.');
+    }
+    if (addTurns !== undefined && r.status === 'running') throw new HttpError(409, 'The run is already running. Change its budget instead.');
+    engine.start(r.id, { addTurns }).catch(() => undefined);
     // start() sets the status synchronously; report the fresh state
     await new Promise((res) => setTimeout(res, 10));
     return c.json(store.getRun(r.id));
@@ -409,7 +433,7 @@ export async function startDaemon(
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
   const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
-  const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
+  const webDist = WEB_DIST;
   const sites = new SiteServers();
   const app = createApp(engine, { webDist, allowShell: opts.allowShell, opener: opts.opener, sites });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);

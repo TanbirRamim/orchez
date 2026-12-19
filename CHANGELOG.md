@@ -6,8 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
+Checks that run the work, an honest finish, and plans sized to the job.
+
 ### Added
 
+- Checks that run the work. Reviews and check tasks (a tester's tests, the final check) run code inside Claude Code's own sandbox: writes only in the agent's folder, no network, no reading your home folder, credentials, keychains, the Orchez database or other runs, and no secret environment variables. If the sandbox can't start, nothing runs. Other providers' checks read the work (Codex and Antigravity run code only with shell access). Turn it off per run with `--no-verify` or under "More options". Runs made before 0.2 get these checks too when you continue them.
+- Orchez opens the result's web page for reviewers in its own headless Chrome, at a desktop and a phone size, and hands them console errors, blocked requests, text, controls, layout problems and screenshots. The page can load only its own files: the internet, name lookups, WebRTC and other ports on your computer are blocked.
+- An honest finish. Every check says how it was done: ran it, looked at the page, or read only. A claim that didn't happen on that turn counts as reading only. A run where nothing was run or opened ends as "Done, not tested" in amber. The Result tab and the CLI summary list what was checked, what wasn't, and what the team asked you to do.
+- "Open the page" in the Result tab and `orchez open <run>`: the result is served read-only on 127.0.0.1, on a port of its own.
+- The turn budget on the New job screen, and "More options" for agents working at once, fix rounds and checks. In a run, click the turn meter to change the budget; it shows how many turns the open tasks are likely to need.
+- Orchez is on npm: `npx orchez serve` starts the web app, and `npx orchez <command>` runs any CLI command, with no clone and no build. The `orchez` package bundles the CLI, the daemon, the engine and the prebuilt web app into one file with no runtime dependencies, and needs Node.js 22.13 or newer.
+- Releases are published to npm from a GitHub Actions workflow with trusted publishing and provenance, so there is no npm token anywhere.
+- `orchez start --more-turns <n>` adds that many turns before it continues. A budget can't go above 1000 turns.
+- CI runs on Node 22 and 24, on Ubuntu and macOS.
 - A reworked terminal experience, written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md):
   - Grouped help with examples on every command (`orchez <command> --help` or `orchez help <command>`), and `orchez --version`.
   - Errors say what happened and how to fix it, with "did you mean" for commands, flags, providers, runs and agents. Exit codes: 0 done, 1 failed, 2 usage error, 130 Ctrl-C.
@@ -22,13 +35,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Plans are sized to the job: a single page or document gets a maker and a checker, bigger jobs one maker per part working at the same time, reviews only where a second look adds something, and a final check by the agent who reviewed the work. The planner knows what agents can and can't do (no browser clicks, no internet) and the turn budget, and the plan says before you start when it needs more turns than the budget.
+- "Continue" on a run that used its budget asks how many more turns to add, and suggests what the open tasks are likely to need, instead of adding a whole second budget without saying so.
+- `orchez run` and `orchez plan` without `--provider` use Claude Code or another AI Orchez has tested, not the demo. An experimental AI (some charge per token) is used only when you name it. The mock is now "Demo (no AI)", runs only when you ask for it by name, and its summary says it used no AI. In the app it sits at the end of the AI list, and providers that aren't set up are under "More AI options".
+- Tested on Node 22 and 24, on macOS and Linux.
+- On narrow windows the sidebar folds into a menu ([#13](https://github.com/TanbirRamim/orchez/pull/13), by adarshcode007).
 - `pnpm orchez …` no longer echoes its own command line or prints `ELIFECYCLE` on errors: the CLI is now a root dev dependency, so pnpm runs its bin directly. `log --follow` stops when the run ends.
 - Codex now works with shell access off: it can only open files through its shell, so its briefing carries the files' text (up to 100,000 characters). `unified_exec` is turned off along with the shell tool. Tried on two small real runs; still marked experimental.
 - The API timeout counts silence, not the whole reply, so a long healthy stream isn't cut off. A 60-minute total limit stays.
-- Tested on Node 22 and 23, on macOS and Linux.
+- Hints and help name the command you typed: `npx orchez …` under npx, `pnpm orchez …` in a clone, `orchez …` otherwise. The daemon reports its real version.
 
 ### Fixed
 
+- On a Node older than 22.13, `orchez` and the daemon say which version is needed instead of crashing with a stack trace.
+- An AI that can't be reached or used (a bad key, no network) no longer says "this looks like a bug in Orchez".
+- A Claude Code path in `ORCHEZ_CLAUDE_BIN` that doesn't exist shows as not installed instead of ready.
 - Stopping Orchez now waits for planning that runs in the background, so it no longer returns while a planner is still writing to git.
 - Job-card and planner folders left in the temp folder by a killed daemon are cleaned up when the daemon or `orchez run/start` starts.
 - Without `ps` (slim Linux images), process start times are read from `/proc`.
@@ -41,6 +62,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - API errors are redacted before they are shortened, so half a key can't slip through. Key fragments, passwords in URLs and keys from the environment are removed before any note is saved, and base URLs are shown without credentials.
 - Claude Code no longer inherits `ANTHROPIC_BASE_URL`, and Antigravity no longer inherits `GOOGLE_API_KEY`.
 - The result preview opens files without following symlinks.
+- Orchez's temp files (job cards, sandbox settings, Chrome profiles) live in one private folder that sandboxed checks can't read, and Orchez's own git runs with no hooks, file-system monitor or transports.
+- The result server for "Open the page" answers only GET and HEAD, only for `127.0.0.1` or `localhost` on its own port, never serves hidden files (`.git`, `.env`) or follows links, and each run gets its own port, so a page can't reach the app or another run.
+
+## [0.1.1] - 2026-12-19
+
+The first npm package (`npx orchez serve`), built by hand from work in progress between 0.1.0 and 0.2.0, with no git tag. Everything in it is listed under 0.2.0.
 
 ## [0.1.0] - 2026-12-19
 
@@ -65,5 +92,7 @@ First public version.
 - API keys are never stored, and are removed from the environment of subscription CLIs so a stray key can't bill an API account.
 - The daemon only answers on localhost and refuses cross-origin requests.
 
-[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...v0.2.0
+[0.1.1]: https://www.npmjs.com/package/orchez/v/0.1.1
 [0.1.0]: https://github.com/TanbirRamim/orchez/releases/tag/v0.1.0

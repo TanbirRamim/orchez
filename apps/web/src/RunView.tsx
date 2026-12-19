@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Run } from '@orchez/core/types';
+import type { Run, Task } from '@orchez/core/types';
+import { BudgetMeter, ContinueButton } from './Budget.tsx';
 import { api, ApiError, type ProviderInfo } from './api.ts';
 import { useRun } from './hooks.ts';
 import { MenuButton, RunStatusPill, Spinner } from './ui.tsx';
@@ -106,14 +107,7 @@ export function RunView(props: {
           </span>
         )}
         <span className="spacer" />
-        {run.status !== 'planning' && (
-          <span className="meter" title="Agent turns used out of the run's budget">
-            <span className="meter-bar">
-              <i style={{ width: `${Math.min(100, (run.turnsUsed / run.settings.maxTurns) * 100)}%` }} />
-            </span>
-            {run.turnsUsed}/{run.settings.maxTurns} turns
-          </span>
-        )}
+        {run.status !== 'planning' && <BudgetMeter run={run} tasks={tasks} disabled={props.offline} toast={props.toast} />}
         <Controls
           run={run}
           busy={busy || props.offline}
@@ -121,6 +115,8 @@ export function RunView(props: {
           hasOpenTasks={tasks.some((t) => t.status !== 'done')}
           canReplan={run.status === 'failed' && agents.length === 0}
           showResult={() => setTab('result')}
+          tasks={tasks}
+          refresh={refresh}
         />
         <MoreMenu
           run={run}
@@ -181,8 +177,12 @@ function Controls({
   hasOpenTasks,
   canReplan,
   showResult,
+  tasks,
+  refresh,
 }: {
   run: Run;
+  tasks: Task[];
+  refresh: () => void;
   busy: boolean;
   act: (fn: (id: string) => Promise<unknown>) => void;
   hasOpenTasks: boolean;
@@ -209,10 +209,13 @@ function Controls({
     }
   })();
   const canStop = run.status === 'running' || run.status === 'paused';
+  const spent = (run.status === 'stopped' || run.status === 'paused') && run.turnsUsed >= run.settings.maxTurns;
   return (
     <>
       {canStop && <StopButton disabled={busy} onStop={() => act(api.stop)} />}
-      {primary ? (
+      {spent ? (
+        <ContinueButton run={run} tasks={tasks} disabled={busy} onStarted={refresh} />
+      ) : primary ? (
         <button className={`btn slot ${primary.tone}`} disabled={busy} onClick={() => act(primary.run)} data-slot="primary">
           {primary.label}
         </button>

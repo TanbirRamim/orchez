@@ -12,7 +12,7 @@ Tools in this space (Paperclip and others) sell outcomes. Orchez sells the proce
 
 ## TypeScript monorepo, no build step
 
-pnpm workspaces with `packages/core` and the `apps/*` packages. The core is plain TypeScript run through `tsx` with `allowImportingTsExtensions`, so there's no compile step between editing and running. Only the web app is built, with Vite. If we publish to npm, the core will need a real build; that can wait.
+pnpm workspaces with `packages/core` and the `apps/*` packages. The core is plain TypeScript run through `tsx` with `allowImportingTsExtensions`, so there's no compile step between editing and running. Only the web app is built, with Vite. The npm package (`packages/orchez`) is built separately: esbuild bundles the CLI, daemon and core into one ES module with no runtime dependencies, next to the prebuilt web app, and the build fails if a local path from the build machine ends up in it. Tags stage it on npm from GitHub Actions with trusted publishing and provenance; a staged version goes live only when the maintainer approves it with 2FA.
 
 ## Node 22 and `node:sqlite`
 

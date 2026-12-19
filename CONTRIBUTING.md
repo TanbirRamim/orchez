@@ -36,7 +36,7 @@ Things we will probably not merge:
 
 You need:
 
-- Node.js 22.13 or newer (Orchez uses the built-in `node:sqlite`). Node 24 isn't supported yet.
+- Node.js 22.13 or newer (Orchez uses the built-in `node:sqlite`). CI tests Node 22 and 24.
 - git
 - pnpm. No pnpm? Run `corepack enable` once. Corepack ships with Node and fetches the pnpm version pinned in `package.json`.
 - Optional: Google Chrome or Chromium, for the UI tests.
@@ -48,7 +48,7 @@ pnpm install
 pnpm start          # builds the web UI and starts the daemon on http://localhost:4317
 ```
 
-Pick "Mock (offline demo, no AI)" in the app to try a full run without spending anything. You don't need any AI account to work on Orchez.
+Pick "Demo (no AI)" in the app, or pass `--provider mock` in the terminal, to try a full run without spending anything. You don't need any AI account to work on Orchez.
 
 While you work on the UI, `pnpm dev` is faster:
 
@@ -79,7 +79,7 @@ pnpm test           # every package; no AI calls, no network
 pnpm typecheck      # tsc in every package
 ```
 
-Both have to pass before a pull request is merged. CI runs them on Ubuntu with Node 22.
+Both have to pass before a pull request is merged. CI runs them with Node 22 and 24 on Ubuntu and macOS; the required check, `test`, is green only when all four pass.
 
 Run one package, or one file, while you work:
 

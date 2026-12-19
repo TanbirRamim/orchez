@@ -82,7 +82,10 @@ export function App() {
         <h2>Orchez is not running</h2>
         <p>This page is a window onto the Orchez daemon on your computer, and it isn't answering. Start it, then reload:</p>
         <p>
-          <code>pnpm start</code>
+          <code>npx orchez serve</code>
+        </p>
+        <p>
+          In a clone of the repo: <code>pnpm start</code>
         </p>
       </div>
     );

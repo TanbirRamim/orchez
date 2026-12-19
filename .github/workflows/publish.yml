@@ -1,0 +1,88 @@
+name: Publish
+
+# Stages the `orchez` package on npm when a version tag (v0.2.0, ...) is pushed. A staged
+# version goes live only when the maintainer approves it on npmjs.com (with 2FA), so a
+# leaked workflow can't publish on its own.
+# It signs in with npm trusted publishing (OIDC), so there is no npm token in this repo,
+# and npm adds a provenance statement that links the package to this workflow run.
+# One-time setup on npmjs.com: package orchez > Settings > Trusted publishing >
+# GitHub Actions, repository TanbirRamim/orchez, workflow publish.yml, "npm stage publish".
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  # Everything that runs third-party code (install, builds, tests) runs here, without the
+  # OIDC token. Tags on a commit that isn't on main, or that don't match the version, stop here.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Enable pnpm
+        run: corepack enable
+      - name: Check the tag
+        run: |
+          version=$(node -p "require('./packages/orchez/package.json').version")
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match packages/orchez/package.json ($version)"
+            exit 1
+          fi
+          case "$version" in *-*) echo "::error::Prerelease versions need an npm dist-tag; this workflow only stages releases"; exit 1;; esac
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm typecheck
+      - name: Test
+        run: pnpm test
+      - name: Build and smoke-test the package
+        working-directory: packages/orchez
+        run: node build.mjs && node smoke.mjs
+
+  # Only this job can get the OIDC token npm trusts. A staged version still needs the
+  # maintainer's approval (with 2FA) on npmjs.com before anyone can install it.
+  stage:
+    needs: check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          # npm 12 (for `npm stage`) needs Node 22.22.2+ or 24.15+.
+          node-version: 24
+      - name: Enable pnpm
+        run: corepack enable
+      - name: Install npm 12
+        run: npm install -g npm@12.2.3
+      # Dev dependencies are needed for the build (vite, esbuild); --ignore-scripts keeps
+      # their install scripts from running in the job that holds the token.
+      - name: Install
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      # npm runs build.mjs (prepack) before it packs.
+      - name: Stage on npm
+        working-directory: packages/orchez
+        run: npm stage publish --provenance --access public

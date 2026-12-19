@@ -33,7 +33,7 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
       const st = s(d.status);
       const by = d.by === 'user' ? ' by you' : '';
       const map: Record<string, [string, Tone]> = {
-        running: ['Run started', 'progress'],
+        running: [d.note ? s(d.note) : 'Run started', 'progress'],
         paused: [d.note ? `Paused: ${s(d.note)}` : `Paused${by}`, 'warning'],
         stopped: [d.reason === 'budget' ? 'Stopped: turn budget used up' : `Stopped${by}`, 'warning'],
         done: d.tested === false ? ['Every task is done, but nobody ran the work or opened the page', 'warning'] : ['Every task is done', 'success'],

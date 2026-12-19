@@ -25,7 +25,7 @@ test('the repo is MIT licensed in the LICENSE file and in every package.json, wi
   assert.match(license, /^MIT License/);
   assert.match(license, /Copyright \(c\) 2026 Tanbir Hossain Ramim/);
   assert.match(license, /THE SOFTWARE IS PROVIDED "AS IS"/);
-  for (const f of ['package.json', 'packages/core/package.json', 'apps/cli/package.json', 'apps/daemon/package.json', 'apps/web/package.json']) {
+  for (const f of ['package.json', 'packages/core/package.json', 'apps/cli/package.json', 'apps/daemon/package.json', 'apps/web/package.json', 'packages/orchez/package.json']) {
     const pkg = JSON.parse(read(f));
     assert.equal(pkg.license, 'MIT', f);
     assert.equal(pkg.homepage, 'https://orchez.tanbirramim.com', f);
@@ -45,8 +45,21 @@ test('the Quick start begins with the clone, says how to get pnpm, and names the
   assert.match(JSON.parse(read('package.json')).packageManager ?? '', /^pnpm@10\.\d+\.\d+$/);
 });
 
-test('the README is honest about Node versions: tested on 22 and 23, 24 not tried', () => {
+test('the README and CONTRIBUTING agree on Node versions: 22.13 or newer, tested on 22 and 24', () => {
   const readme = read('README.md');
-  assert.doesNotMatch(readme, /Node 22, not 24/);
-  assert.match(readme, /Tested on Node 22 and 23\. Node 24 hasn't been tried\./);
+  const contributing = read('CONTRIBUTING.md');
+  assert.match(readme, /Tested on Node 22 and 24, on macOS and Linux/);
+  assert.match(readme, /Node 22\.13 or newer/);
+  assert.match(contributing, /Node\.js 22\.13 or newer/);
+  for (const text of [readme, contributing]) assert.doesNotMatch(text, /Node 24 (isn't supported|hasn't been tried)|Node 22 and 23/);
+  assert.match(read('.github/workflows/ci.yml'), /node: \[22, 24\]/);
+});
+
+test('one version everywhere: every package.json (the npm package too: publish.yml refuses a tag that does not match it), and the daemon reads its own', () => {
+  const versions = ['package.json', 'apps/cli/package.json', 'apps/daemon/package.json', 'apps/web/package.json', 'packages/core/package.json', 'packages/orchez/package.json'].map(
+    (f) => JSON.parse(read(f)).version,
+  );
+  assert.equal(new Set(versions).size, 1, versions.join(', '));
+  assert.doesNotMatch(read('apps/daemon/src/server.ts'), /version: '\d+\.\d+\.\d+'/);
+  assert.match(read('CHANGELOG.md'), new RegExp(`^## \\[?${versions[0].replace(/\./g, '\\.')}\\]?`, 'm'));
 });

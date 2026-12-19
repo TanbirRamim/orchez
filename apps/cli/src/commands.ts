@@ -43,10 +43,15 @@ export const PROVIDER_IDS = [
 ];
 
 export const FLAGS: Record<string, FlagSpec> = {
-  provider: { name: 'provider', value: 'id', desc: `Which AI runs the team: ${PROVIDER_IDS.join(', ')} (default: mock, the offline demo)` },
+  provider: { name: 'provider', value: 'id', desc: `Which AI runs the team: ${PROVIDER_IDS.join(', ')} (default: the first tested one that is set up; experimental ones only by name; "mock" is a demo that uses no AI)` },
   model: { name: 'model', value: 'name', desc: "Model for that provider (default: the provider's own)" },
   agents: { name: 'agents', value: 'n', desc: 'Rough team size, 1 to 8' },
   'max-turns': { name: 'max-turns', value: 'n', desc: 'Turn budget for the whole run (default: 24)' },
+  'more-turns': {
+    name: 'more-turns',
+    value: 'n',
+    desc: 'Turns to add to the budget before it continues, 1 to 1000 (default, when the budget is used up: what the open tasks likely need, at least 4)',
+  },
   parallel: { name: 'parallel', value: 'n', desc: 'Agents working at the same time (default: 2)' },
   steps: { name: 'steps', value: 'n', desc: 'Tool steps per agent turn, CLI providers only (default: 12)' },
   'no-verify': {
@@ -67,7 +72,7 @@ export const FLAGS: Record<string, FlagSpec> = {
   role: { name: 'role', value: 'text', desc: 'One sentence about what the new agent does' },
   test: { name: 'test', desc: 'Check API keys with a free request that generates no tokens' },
   port: { name: 'port', value: 'n', desc: 'Port to listen on (default: $ORCHEZ_PORT or 4317)' },
-  'no-build': { name: 'no-build', desc: "Don't rebuild the web app first" },
+  'no-build': { name: 'no-build', desc: "In a clone of the repo, don't rebuild the web app first" },
   help: { name: 'help', short: 'h', desc: 'Show help for a command' },
   version: { name: 'version', short: 'V', desc: 'Show the version' },
   'no-color': { name: 'no-color', desc: 'Turn off colour (NO_COLOR=1 works too)' },
@@ -85,9 +90,9 @@ export const COMMANDS: CommandSpec[] = [
       'Plans a team, shows it, and asks before it starts (-y skips the question). The activity feed prints here while the team works. Press Ctrl-C once to pause after the current step, twice to stop.',
     flags: [...PLAN_FLAGS, 'quiet', 'verbose'],
     examples: [
-      'orchez run "Make a tic-tac-toe game in one HTML file" --provider claude-cli',
-      'orchez run "Add a README" --provider claude-cli --model sonnet --max-turns 8 -y',
-      'orchez run "Try the offline demo" -y',
+      'orchez run "Make a tic-tac-toe game in one HTML file"',
+      'orchez run "Write a one-page git cheat sheet" --provider claude-cli --model sonnet --max-turns 8 -y',
+      'orchez run "Show me how a run works" --provider mock -y',
     ],
   },
   {
@@ -104,9 +109,10 @@ export const COMMANDS: CommandSpec[] = [
     group: 'Run a team',
     summary: 'Start or continue a run in this terminal',
     args: '<run>',
-    about: 'Starts a draft, or continues a paused or stopped run. If its planning failed, it plans the same job again and stops at the draft.',
-    flags: ['quiet', 'verbose'],
-    examples: ['orchez start last', 'orchez start r09a0735eb4'],
+    about:
+      'Starts a draft, or continues a paused or stopped run. A run that used up its turn budget gets more turns, and the summary says how many. If its planning failed, it plans the same job again and stops at the draft.',
+    flags: ['more-turns', 'quiet', 'verbose'],
+    examples: ['orchez start last', 'orchez start last --more-turns 10'],
     aliases: ['resume'],
   },
   {
@@ -224,9 +230,9 @@ export const COMMANDS: CommandSpec[] = [
   {
     name: 'serve',
     group: 'Set up',
-    summary: 'Start the web app (what pnpm start runs)',
+    summary: 'Start the web app on localhost',
     args: '',
-    about: 'Builds the web app if its files changed, then serves it on localhost. Press Ctrl-C to stop; running teams resume next time.',
+    about: 'Serves the web app on localhost. Press Ctrl-C to stop; running teams resume next time. In a clone of the repo, it first rebuilds the web app if its files changed.',
     flags: ['port', 'allow-shell', 'no-build'],
     examples: ['orchez serve', 'orchez serve --port 4318'],
   },

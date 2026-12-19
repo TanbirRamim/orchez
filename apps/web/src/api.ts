@@ -52,7 +52,8 @@ export const api = {
   createRun: (b: { task: string; providerId: string; model?: string; teamSize?: number; settings?: Partial<RunSettings> }) =>
     call<Run>('POST', '/api/runs', b),
   updateRun: (id: string, b: { title?: string; settings?: Partial<RunSettings> }) => call<Run>('PATCH', `/api/runs/${id}`, b),
-  start: (id: string) => call<Run>('POST', `/api/runs/${id}/start`),
+  /** Start or continue; `addTurns` raises a used-up budget by that many. */
+  start: (id: string, addTurns?: number) => call<Run>('POST', `/api/runs/${id}/start`, addTurns ? { addTurns } : undefined),
   pause: (id: string) => call<Run>('POST', `/api/runs/${id}/pause`),
   /** Plan a run again after its planning failed (no team was written yet). */
   replan: (id: string) => call<Run>('POST', `/api/runs/${id}/plan`),

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { Run } from '@orchez/core/types';
+import { DEFAULT_SETTINGS, type Run, type RunSettings } from '@orchez/core/types';
+import { isDemo, preferredProvider } from '@orchez/core/choose';
 import { api, type ProviderInfo } from './api.ts';
 import { BrandMark, MenuButton, Spinner } from './ui.tsx';
 
@@ -120,6 +121,15 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
   );
 }
 
+/** Whole numbers in the ranges the daemon accepts, said the way a person would want to hear it. */
+function limitProblem(l: { maxTurns: string; parallel: string; maxFixCycles: string }): string | null {
+  const whole = (v: string, min: number, max: number) => /^\d+$/.test(v.trim()) && Number(v) >= min && Number(v) <= max;
+  if (!whole(l.maxTurns, 1, 1000)) return 'The turn budget is a whole number from 1 to 1000.';
+  if (!whole(l.parallel, 1, 8)) return 'Agents working at once is a whole number from 1 to 8.';
+  if (!whole(l.maxFixCycles, 0, 10)) return 'Fix rounds per task is a whole number from 0 to 10.';
+  return null;
+}
+
 export function NewJob({
   providers,
   allowShell,
@@ -143,25 +153,38 @@ export function NewJob({
   const [providerId, setProviderId] = useState('');
   const [model, setModel] = useState('');
   const [size, setSize] = useState('');
+  const [limits, setLimits] = useState({ maxTurns: String(DEFAULT_SETTINGS.maxTurns), parallel: String(DEFAULT_SETTINGS.parallel), maxFixCycles: String(DEFAULT_SETTINGS.maxFixCycles) });
+  const [verify, setVerify] = useState(DEFAULT_SETTINGS.verify);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const ready = providers.filter((p) => p.availability.ok);
-  const chosen = ready.find((p) => p.id === providerId);
+  const loading = providers.length === 0;
+  // Real AIs that are ready come first; the demo is last and never picked for you.
+  const ready = providers.filter((p) => p.availability.ok && !isDemo(p)).sort((a, b) => Number(!!a.experimental) - Number(!!b.experimental));
+  const demo = providers.find((p) => isDemo(p));
+  const chosen = providers.find((p) => p.id === providerId && p.availability.ok);
   // The model box shows for every real AI; an API endpoint with no default needs one typed in.
-  const showModel = !!chosen && chosen.billing !== 'none';
+  const showModel = !!chosen && !isDemo(chosen);
   const needsModel = !!chosen && chosen.billing === 'api-key' && !chosen.defaultModel && !model.trim();
+  const more = providers.filter((p) => !p.availability.ok || isDemo(p));
+  const limitError = limitProblem(limits);
 
   useEffect(() => {
-    if (providerId || !ready.length) return;
-    // Prefer a real AI the person already has; the mock is only a fallback.
-    const real = ready.filter((p) => p.billing !== 'none');
-    setProviderId((real.find((p) => !p.experimental) ?? real[0] ?? ready[0]).id);
-  }, [ready, providerId]);
+    if (providerId) return;
+    const best = preferredProvider(providers);
+    if (best) setProviderId(best.id);
+  }, [providers, providerId]);
 
   const submit = async () => {
-    if (!task.trim() || !providerId || needsModel) return;
+    if (!task.trim() || !chosen || needsModel || limitError) return;
     setBusy(true);
     setError(null);
+    const settings: Partial<RunSettings> = {
+      maxTurns: Number(limits.maxTurns),
+      parallel: Number(limits.parallel),
+      maxFixCycles: Number(limits.maxFixCycles),
+      ...(verify ? {} : { verify: false }),
+      ...(shell ? { allowShell: true } : {}),
+    };
     try {
       onCreated(
         await api.createRun({
@@ -169,7 +192,7 @@ export function NewJob({
           providerId,
           model: showModel && model.trim() ? model.trim() : undefined,
           teamSize: size ? Number(size) : undefined,
-          ...(shell ? { settings: { allowShell: true } } : {}),
+          settings,
         }),
       );
     } catch (e) {
@@ -207,19 +230,30 @@ export function NewJob({
               <div className="foot-group grow">
                 <select
                   className="select"
-                  value={providerId}
+                  value={chosen ? providerId : ''}
+                  disabled={loading}
                   onChange={(e) => {
                     setProviderId(e.target.value);
                     setModel('');
                   }}
                   aria-label="AI to use"
                 >
+                  {loading ? (
+                    <option value="">Checking which AI is set up…</option>
+                  ) : (
+                    !chosen && <option value="">{ready.length ? 'Pick an AI' : 'No AI set up yet (see below)'}</option>
+                  )}
                   {ready.map((p) => (
                     <option key={p.id} value={p.id}>
                       {p.label}
                       {p.experimental ? ' (experimental)' : ''}
                     </option>
                   ))}
+                  {demo && (
+                    <optgroup label="Without AI">
+                      <option value={demo.id}>{demo.label}</option>
+                    </optgroup>
+                  )}
                 </select>
                 {showModel && (
                   <input
@@ -237,17 +271,17 @@ export function NewJob({
               <div className="foot-group end">
                 <select className="select" value={size} onChange={(e) => setSize(e.target.value)} aria-label="Team size">
                   <option value="">Team size: let it decide</option>
-                  {[2, 3, 4, 5, 6].map((n) => (
+                  {[1, 2, 3, 4, 5, 6].map((n) => (
                     <option key={n} value={n}>
-                      About {n} agents
+                      {n === 1 ? 'One agent' : `About ${n} agents`}
                     </option>
                   ))}
                 </select>
                 <button
                   className="btn primary"
-                  disabled={!task.trim() || !providerId || needsModel || busy}
+                  disabled={!task.trim() || !chosen || needsModel || !!limitError || busy}
                   onClick={submit}
-                  title={needsModel ? 'Type a model id first' : undefined}
+                  title={needsModel ? 'Type a model id first' : (limitError ?? undefined)}
                 >
                   {busy ? <Spinner /> : null}
                   Propose a team <kbd>⌘↵</kbd>
@@ -255,14 +289,49 @@ export function NewJob({
               </div>
             </div>
           </div>
-          {allowShell && (
-            <label className="shell-opt">
-              <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
-              <span>
-                Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
-              </span>
+          <div className="job-limits">
+            <label className="limit">
+              <span>Turn budget</span>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={1000}
+                value={limits.maxTurns}
+                onChange={(e) => setLimits({ ...limits, maxTurns: e.target.value })}
+                aria-describedby="turns-help"
+              />
             </label>
-          )}
+            <span id="turns-help" className="limit-help">
+              Each agent turn counts one. The run stops when the budget is used up, and you can give it more.
+            </span>
+          </div>
+          <details className="more-options">
+            <summary>More options</summary>
+            <div className="more-options-body">
+              <label className="limit">
+                <span>Agents working at once</span>
+                <input className="input" type="number" min={1} max={8} value={limits.parallel} onChange={(e) => setLimits({ ...limits, parallel: e.target.value })} />
+              </label>
+              <label className="limit">
+                <span>Fix rounds per task</span>
+                <input className="input" type="number" min={0} max={10} value={limits.maxFixCycles} onChange={(e) => setLimits({ ...limits, maxFixCycles: e.target.value })} />
+              </label>
+              <label className="shell-opt">
+                <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} />
+                <span>Checks run the work in a sandbox and open the page. Turn off to have reviews only read the files.</span>
+              </label>
+              {allowShell && (
+                <label className="shell-opt">
+                  <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
+                  <span>
+                    Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
+                  </span>
+                </label>
+              )}
+            </div>
+          </details>
+          {limitError && <div className="notice limit-error">{limitError}</div>}
           {error && (
             <div className="notice" style={{ marginTop: 12, color: 'var(--red)' }}>
               {error}
@@ -285,9 +354,19 @@ export function NewJob({
           {providers.length > 0 && (
             <div className="provider-list">
               <div className="section-title">AI on this computer</div>
-              {providers.map((p) => (
-                <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
-              ))}
+              {providers
+                .filter((p) => !more.includes(p))
+                .map((p) => (
+                  <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+                ))}
+              {more.length > 0 && (
+                <details className="more-ai" open={ready.length === 0}>
+                  <summary>More AI options ({more.length})</summary>
+                  {more.map((p) => (
+                    <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+                  ))}
+                </details>
+              )}
             </div>
           )}
         </div>

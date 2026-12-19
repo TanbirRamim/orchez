@@ -4,6 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { BIN, cleanEnv, ESC, orchez, withHome } from './helpers.ts';
 
 test('orchez run with the mock provider plans, runs and reports the result', () => {
@@ -19,7 +20,7 @@ test('orchez run with the mock provider plans, runs and reports the result', () 
     assert.match(r.stdout, /Tasks {2}3 of 3 done/);
     assert.match(r.stdout, /Turns {2}\d+ of 24/);
     assert.match(r.stdout, /Result {2}.*\/main/);
-    assert.match(r.stderr, /Planning a team with Mock/);
+    assert.match(r.stderr, /Planning a team with Demo \(no AI\)/);
     assert.doesNotMatch(r.stdout + r.stderr, ESC, 'no escape codes when nothing is a terminal');
     const runs = orchez(home, ['runs']);
     assert.match(runs.stdout, /\tdone\t/);
@@ -32,7 +33,7 @@ test('orchez run with the mock provider plans, runs and reports the result', () 
 
 test('quiet run prints only the summary', () => {
   withHome((home) => {
-    const r = orchez(home, ['run', 'make a thing', '--agents', '2', '-y', '-q']);
+    const r = orchez(home, ['run', 'make a thing', '--provider', 'mock', '--agents', '2', '-y', '-q']);
     assert.equal(r.status, 0, r.stderr);
     assert.doesNotMatch(r.stdout, /Working on T1/);
     assert.doesNotMatch(r.stdout, /^Team$/m);
@@ -98,12 +99,13 @@ test('orchez providers lists the API-key providers and --test explains a missing
 test('run and start exit codes say how the run ended', () => {
   withHome((home) => {
     // A turn budget of 1 can't finish three tasks: the run stops itself and the exit code is 1.
-    const r = orchez(home, ['run', 'make a thing', '--agents', '2', '--max-turns', '1', '-y']);
+    const r = orchez(home, ['run', 'make a thing', '--provider', 'mock', '--agents', '2', '--max-turns', '1', '-y']);
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.match(r.stdout, /! Stopped/);
-    assert.match(r.stdout, /› Continue: `orchez start r[0-9a-f]{10}`/);
+    assert.match(r.stdout, /› Continue with \d+ more turns: `orchez start r[0-9a-f]{10}` \(or `--more-turns <n>`\)/);
+    assert.match(r.stdout, /This plan needs at least 5 turns, but the budget is 1/);
     // A draft started later runs to the end: exit 0.
-    const plan = orchez(home, ['plan', 'make another thing', '--agents', '2']);
+    const plan = orchez(home, ['plan', 'make another thing', '--provider', 'mock', '--agents', '2']);
     assert.equal(plan.status, 0, plan.stderr);
     assert.match(plan.stdout, /› Edit a job card: `orchez edit r[0-9a-f]{10} <agent>`/);
     const start = orchez(home, ['start', 'last']);
@@ -114,9 +116,9 @@ test('run and start exit codes say how the run ended', () => {
 
 test('bad flag values are usage errors with the rule spelled out', () => {
   withHome((home) => {
-    const r = orchez(home, ['run', 'x', '--max-turns', 'lots', '-y']);
+    const r = orchez(home, ['run', 'x', '--provider', 'mock', '--max-turns', 'lots', '-y']);
     assert.equal(r.status, 2);
-    assert.match(r.stderr, /--max-turns must be a whole number from 1 to 10000, not "lots"/);
+    assert.match(r.stderr, /--max-turns must be a whole number from 1 to 1000, not "lots"/);
     const p = orchez(home, ['run', 'x', '--provider', 'claude', '-y']);
     assert.equal(p.status, 2);
     assert.match(p.stderr, /Unknown provider "claude"/);
@@ -128,7 +130,7 @@ test('bad flag values are usage errors with the rule spelled out', () => {
 test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-cli-'));
   try {
-    assert.equal(orchez(home, ['run', 'make a page', '--agents', '2', '-y', '-q']).status, 0);
+    assert.equal(orchez(home, ['run', 'make a page', '--provider', 'mock', '--agents', '2', '-y', '-q']).status, 0);
     const none = orchez(home, ['open', 'last']);
     assert.equal(none.status, 1);
     assert.match(none.stderr, /has no web page in its result/);
@@ -159,5 +161,95 @@ test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', a
     await assert.rejects(fetch(url));
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('without --provider, a run uses the AI that is set up, never the demo', () => {
+  withHome((home) => {
+    // nothing set up: a clear error, and the demo is offered by name only
+    const none = orchez(home, ['run', 'make a page', '-y', '-q']);
+    assert.equal(none.status, 1, none.stdout + none.stderr);
+    assert.match(none.stderr, /No AI is set up on this computer/);
+    assert.match(none.stderr, /--provider mock/);
+    // a signed-in Claude Code (a fake one here) is picked, like the web app picks it
+    const fake = fileURLToPath(new URL('../../../packages/core/test/fixtures/fake-claude.mjs', import.meta.url));
+    const plan = orchez(home, ['plan', 'make a page'], { ORCHEZ_CLAUDE_BIN: fake });
+    assert.match(plan.stderr, /Planning a team with Claude Code \(your subscription\)/);
+    // only an experimental, pay-per-token AI set up: never picked silently, named in the hint
+    const exp = orchez(home, ['run', 'make a page', '-y', '-q'], { ANTHROPIC_API_KEY: 'sk-ant-test-not-real' });
+    assert.equal(exp.status, 1, exp.stdout + exp.stderr);
+    assert.match(exp.stderr, /No AI that Orchez has tested is set up/);
+    assert.match(exp.stderr, /--provider anthropic/);
+    assert.equal(exp.stdout, '');
+    // the demo says it is one
+    const demo = orchez(home, ['run', 'make a page', '--provider', 'mock', '--agents', '2', '-y', '-q']);
+    assert.equal(demo.status, 0, demo.stderr);
+    assert.match(demo.stdout, /! Demo run: no AI was used, and the files are stand-ins\./);
+  });
+});
+
+test('--more-turns: checked first, adds exactly that many, and is refused on a run with no team', () => {
+  withHome((home) => {
+    const first = orchez(home, ['run', 'write a readme', '--provider', 'mock', '--agents', '2', '--max-turns', '2', '-y', '-q']);
+    assert.equal(first.status, 1, first.stderr); // stopped by its budget
+    const id = /orchez start (r[0-9a-f]+)/.exec(first.stdout)![1];
+    for (const bad of ['abc', '0', '1001', '2.5']) {
+      const r = orchez(home, ['start', id, '--more-turns', bad, '-q']);
+      assert.equal(r.status, 2, `${bad}: ${r.stderr}`);
+      assert.match(r.stderr, /--more-turns/);
+    }
+    const more = orchez(home, ['start', id, '--more-turns', '3', '-q']);
+    assert.doesNotMatch(more.stderr, /^error/m, more.stderr);
+    assert.match(more.stdout, /Turns  \d of 5/);
+    assert.equal(JSON.parse(orchez(home, ['status', id, '--json']).stdout).run.settings.maxTurns, 5);
+    // a run whose planning failed has no team: say so before planning again (an AI call)
+    const api = { ANTHROPIC_API_KEY: 'sk-ant-test-not-real', ANTHROPIC_BASE_URL: 'http://127.0.0.1:9' };
+    const failed = orchez(home, ['plan', 'x', '--provider', 'anthropic'], api);
+    assert.match(failed.stderr, /Could not reach Anthropic API/);
+    assert.doesNotMatch(failed.stderr, /looks like a bug/, 'an unreachable AI is not a bug in Orchez');
+    const fid = /^(r[0-9a-f]{10})\tfailed/m.exec(orchez(home, ['runs']).stdout)?.[1];
+    assert.ok(fid, 'a run whose planning failed');
+    const r = orchez(home, ['start', fid, '--more-turns', '3'], api);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /--more-turns needs a team/);
+    assert.doesNotMatch(r.stderr, /Planning again/);
+  });
+});
+
+test('--allow-shell without -y off a terminal fails before looking for an AI', () => {
+  withHome((home) => {
+    const r = orchez(home, ['run', 'x', '--allow-shell']);
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /--allow-shell/);
+    assert.doesNotMatch(r.stderr, /No AI is set up/);
+  });
+});
+
+test('on a Node older than 22.13, the reason comes before anything loads node:sqlite', () => withHome((home) => {
+  // a Node without node:sqlite: loading it fails, as it does on Node 20
+  const hook = `data:text/javascript,export async function resolve(s,c,n){if(s==="node:sqlite")throw new Error("ERR_UNKNOWN_BUILTIN_MODULE node:sqlite");return n(s,c)}`;
+  const setup = `data:text/javascript,import{register}from"node:module";register(${JSON.stringify(hook)});Object.defineProperty(process.versions,"node",{value:"20.11.1"})`;
+  const r = spawnSync(process.execPath, ['--import', setup, BIN, 'runs'], { cwd: home, env: cleanEnv(home), encoding: 'utf8', timeout: 30_000 });
+  assert.equal(r.status, 1, r.stderr);
+  assert.equal(r.stderr.split('\n')[0], 'error: Orchez needs Node 22.13 or newer (you have 20.11.1)');
+  assert.doesNotMatch(r.stderr, /ERR_UNKNOWN_BUILTIN_MODULE/);
+  // and the hook does break node:sqlite, so the test would catch a check that came too late
+  const broken = spawnSync(process.execPath, ['--import', `data:text/javascript,import{register}from"node:module";register(${JSON.stringify(hook)})`, '-e', 'await import("node:sqlite")', '--input-type=module'], { encoding: 'utf8', timeout: 30_000 });
+  assert.notEqual(broken.status, 0);
+  assert.match(broken.stderr, /ERR_UNKNOWN_BUILTIN_MODULE node:sqlite/);
+}));
+
+test('on a Node older than 22.13, a reason instead of a stack trace', () => {
+  for (const [version, ok] of [['20.11.1', false], ['22.12.0', false], ['22.13.0', true], ['24.1.0', true]] as const) {
+    const fake = `data:text/javascript,Object.defineProperty(process.versions,"node",{value:"${version}"})`;
+    const r = spawnSync(process.execPath, ['--import', fake, BIN, '--version'], { encoding: 'utf8', timeout: 30_000 });
+    if (ok) {
+      assert.equal(r.status, 0, `${version}: ${r.stderr}`);
+    } else {
+      assert.equal(r.status, 1, version);
+      assert.equal(r.stderr.split('\n')[0], `error: Orchez needs Node 22.13 or newer (you have ${version})`);
+      assert.match(r.stderr, /^hint: install the current LTS/m);
+      assert.doesNotMatch(r.stderr, /ERR_UNKNOWN_BUILTIN_MODULE|at /);
+    }
   }
 });

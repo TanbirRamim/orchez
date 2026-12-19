@@ -53,7 +53,7 @@ test('errors: what happened, how to fix it, and the right exit code', () => {
       ['no-runs-yet', ['status', 'last'], 1],
       ['no-such-run', ['log', 'r0000000000'], 1],
       ['missing-job', ['run'], 2],
-      ['bad-number', ['plan', 'x', '--agents', '12'], 2],
+      ['bad-number', ['plan', 'x', '--provider', 'mock', '--agents', '12'], 2],
       ['unknown-provider', ['plan', 'x', '--provider', 'claude'], 2],
       ['too-many-args', ['runs', 'everything'], 2],
       ['completion-shell', ['completion', 'powershell'], 2],
@@ -72,7 +72,7 @@ test('errors: what happened, how to fix it, and the right exit code', () => {
 
 test('"did you mean" for agents and runs, never auto-run', () => {
   withHome((home) => {
-    assert.equal(orchez(home, ['run', 'make a thing', '--agents', '2', '-y', '-q']).status, 0);
+    assert.equal(orchez(home, ['run', 'make a thing', '--provider', 'mock', '--agents', '2', '-y', '-q']).status, 0);
     const id = /\b(r[0-9a-f]{10})\b/.exec(orchez(home, ['runs']).stdout)![1];
     const typo = id.slice(0, -1) + (id.endsWith('0') ? '1' : '0');
     const r = orchez(home, ['status', typo]);
@@ -87,7 +87,7 @@ test('"did you mean" for agents and runs, never auto-run', () => {
 
 test('--json: runs, status, providers and log have stable shapes', () => {
   withHome((home) => {
-    assert.equal(orchez(home, ['run', 'make a thing', '--agents', '2', '-y', '-q']).status, 0);
+    assert.equal(orchez(home, ['run', 'make a thing', '--provider', 'mock', '--agents', '2', '-y', '-q']).status, 0);
     const runs = JSON.parse(orchez(home, ['runs', '--json']).stdout);
     assert.equal(runs.length, 1);
     assert.equal(runs[0].status, 'done');
@@ -132,7 +132,7 @@ test('NO_COLOR, --no-color and pipes give plain text; FORCE_COLOR turns colour o
 test('pipes get tab-separated rows with no header, exact times and nothing cut', () => {
   withHome((home) => {
     const long = 'make a thing with a title too long for a narrow window';
-    assert.equal(orchez(home, ['run', long, '--agents', '2', '-y', '-q']).status, 0);
+    assert.equal(orchez(home, ['run', long, '--provider', 'mock', '--agents', '2', '-y', '-q']).status, 0);
     const out = orchez(home, ['runs'], { COLUMNS: '40' }).stdout;
     const cols = out.trim().split('\t');
     assert.equal(cols.length, 6);
@@ -150,7 +150,7 @@ test('pipes get tab-separated rows with no header, exact times and nothing cut',
 
 test('ASCII symbols where the terminal cannot draw Unicode', () => {
   withHome((home) => {
-    const r = orchez(home, ['run', 'make a thing', '--agents', '2', '-y', '-q'], { TERM: 'linux' });
+    const r = orchez(home, ['run', 'make a thing', '--provider', 'mock', '--agents', '2', '-y', '-q'], { TERM: 'linux' });
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stdout, /^! Done, not tested - Every task/m);
     assert.doesNotMatch(r.stdout, /[✓✗●○›·→…]/);

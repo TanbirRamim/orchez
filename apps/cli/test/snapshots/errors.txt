@@ -33,7 +33,7 @@ $ orchez run   [exit 2]
 error: Describe the job
 hint: For example: `orchez run "make a tic-tac-toe game in one HTML file"`
 
-$ orchez plan x --agents 12   [exit 2]
+$ orchez plan x --provider mock --agents 12   [exit 2]
 error: --agents must be a whole number from 1 to 8, not "12"
 
 $ orchez plan x --provider claude   [exit 2]
