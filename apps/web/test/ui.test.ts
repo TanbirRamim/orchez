@@ -146,6 +146,7 @@ before(async () => {
       opened.push(p);
     },
   });
+  const launched = Date.now();
   chrome = spawn(
     CHROME,
     ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1440,900', '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'],
@@ -158,11 +159,15 @@ before(async () => {
   chrome.once('exit', (code, signal) => (chromeExit = `exited (${signal ?? code})`));
   chrome.once('error', (e) => (chromeExit = `could not be started (${e.message})`));
   const portFile = join(profile, 'DevToolsActivePort');
-  const end = Date.now() + 15_000;
+  // A cold Chrome on a busy CI runner (the daemon and CLI suites run at the same time) has taken
+  // more than 15 seconds to open its DevTools port, so allow a minute.
+  const end = launched + 60_000;
   while (!existsSync(portFile) || !readFileSync(portFile, 'utf8').includes('\n')) {
-    if (chromeExit || Date.now() > end) throw new Error(`Chrome did not start: ${chromeExit ?? 'no DevTools port after 15s'}\n${chromeLog.trim()}`);
+    if (chromeExit || Date.now() > end) throw new Error(`Chrome did not start: ${chromeExit ?? 'no DevTools port after 60s'}\n${chromeLog.trim()}`);
     await sleep(50);
   }
+  const took = Date.now() - launched;
+  if (process.env.CI || took > 5000) console.log(`Chrome started in ${took} ms${took > 5000 ? `\n${chromeLog.trim()}` : ''}`);
   const port = readFileSync(portFile, 'utf8').split('\n')[0];
   const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as { type: string; webSocketDebuggerUrl: string }[];
   page = await Page.open(targets.find((t) => t.type === 'page')!.webSocketDebuggerUrl);
