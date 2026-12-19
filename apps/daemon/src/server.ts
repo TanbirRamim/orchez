@@ -27,14 +27,21 @@ import {
 } from '@orchez/core';
 
 export const DEFAULT_PORT = 4317;
+/**
+ * The built web app. In a clone: apps/web/dist. In the npm package the bundle sits in dist/
+ * and the app in web/. Only used when the caller doesn't pass `webDist`: the desktop app's
+ * single executable has no meaningful import.meta.url, so it always passes its own folder.
+ * A function, not a constant, so that loading this module never needs import.meta.url.
+ */
+export function defaultWebDist(): string {
+  const fromSource = import.meta.url.endsWith('.ts');
+  return resolve(dirname(fileURLToPath(import.meta.url)), fromSource ? '../../web/dist' : '../web');
+}
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-/** Running from the TypeScript sources (a clone), not from the bundled npm package. */
-const FROM_SOURCE = import.meta.url.endsWith('.ts');
-/** In a clone: apps/web/dist. In the npm package the bundle sits in dist/ and the app in web/. */
-const WEB_DIST = resolve(HERE, FROM_SOURCE ? '../../web/dist' : '../web');
-/** The version /api/health reports: apps/daemon/package.json in a clone, the orchez package's own when bundled. */
-const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+/** /api/health's version when the caller doesn't pass one: apps/daemon/package.json in a clone, the orchez package's own when bundled. */
+function packageVersion(): string {
+  return (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
+}
 
 const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
@@ -79,6 +86,8 @@ const taskKind = (v: unknown): 'work' | 'check' | undefined => {
  */
 export interface AppOptions {
   webDist?: string | null;
+  /** Reported by /api/health, so a desktop app can tell which Orchez it found on a port. */
+  version?: string;
   /**
    * The user started the daemon with --allow-shell. Only then may a run be given shell
    * access over the API: a request alone is never consent.
@@ -179,7 +188,8 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
   };
 
   const allowShell = !!opts.allowShell;
-  app.get('/api/health', (c) => c.json({ ok: true, version: VERSION, allowShell }));
+  const version = opts.version ?? packageVersion();
+  app.get('/api/health', (c) => c.json({ ok: true, version, allowShell }));
   app.get('/api/providers', async (c) => c.json(await engine.providers.describe()));
   /** "Test connection": a free request that proves the key and endpoint work. Never throws. */
   app.post('/api/providers/:id/test', async (c) => {
@@ -445,14 +455,18 @@ export async function startDaemon(
     quiet?: boolean;
     allowShell?: boolean;
     opener?: (path: string) => Promise<void>;
+    /** The built web app to serve; null serves the API only. Defaults to apps/web/dist. */
+    webDist?: string | null;
+    /** The version /api/health reports. */
+    version?: string;
   } = {},
 ): Promise<DaemonHandle> {
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
   const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
-  const webDist = WEB_DIST;
+  const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
   const sites = new SiteServers();
-  const app = createApp(engine, { webDist, allowShell: opts.allowShell, opener: opts.opener, sites });
+  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
@@ -479,7 +493,7 @@ export async function startDaemon(
     host: bound.address,
     home,
     resumed,
-    hasWeb: existsSync(join(webDist, 'index.html')),
+    hasWeb: !!webDist && existsSync(join(webDist, 'index.html')),
     engine,
     close: async () => {
       clearInterval(sweep);
