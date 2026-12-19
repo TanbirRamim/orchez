@@ -248,16 +248,19 @@ function AddTaskDialog({ runId, agents, onClose, refresh, toast }: { runId: stri
   const [assignee, setAssignee] = useState(agents[0]?.id ?? '');
   const [reviewer, setReviewer] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const save = async () => {
     if (!title.trim() || busy) return;
     setBusy(true);
+    setError(null);
     try {
       await api.addTask(runId, { title: title.trim(), description: description.trim(), assignee: assignee || null, reviewer: reviewer && reviewer !== assignee ? reviewer : null });
       refresh();
       toast('Task added', 'success');
       onClose();
     } catch (e) {
-      toast((e as Error).message, 'error');
+      // A toast would sit behind this modal, so the error stays in it.
+      setError((e as Error).message);
       setBusy(false);
     }
   };
@@ -282,11 +285,11 @@ function AddTaskDialog({ runId, agents, onClose, refresh, toast }: { runId: stri
         <div className="dialog-body">
           <div className="field">
             <label htmlFor="t-title">Task</label>
-            <input id="t-title" className="input" autoFocus value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Add a dark mode toggle" />
+            <input id="t-title" className="input" autoFocus value={title} onChange={(e) => (setTitle(e.target.value), setError(null))} placeholder="Add a dark mode toggle" />
           </div>
           <div className="field">
             <label htmlFor="t-desc">Details</label>
-            <textarea id="t-desc" className="textarea" rows={4} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What done looks like, in a sentence or two." />
+            <textarea id="t-desc" className="textarea" rows={4} value={description} onChange={(e) => (setDescription(e.target.value), setError(null))} placeholder="What done looks like, in a sentence or two." />
           </div>
           <div className="field-row">
             <div className="field">
@@ -314,6 +317,11 @@ function AddTaskDialog({ runId, agents, onClose, refresh, toast }: { runId: stri
             </div>
           </div>
         </div>
+        {error && (
+          <div className="notice red dialog-error" role="alert">
+            {error}
+          </div>
+        )}
         <div className="dialog-actions">
           <button type="button" className="btn ghost" onClick={onClose}>
             Cancel

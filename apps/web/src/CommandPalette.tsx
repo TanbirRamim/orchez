@@ -57,6 +57,8 @@ export function CommandPalette({ onClose }: { onClose: () => void }) {
           spellCheck={false}
           autoComplete="off"
           onKeyDown={(e) => {
+            // keys that confirm or cancel an input method's composition belong to it
+            if (e.nativeEvent.isComposing) return;
             if (e.key === 'ArrowDown') setActive((a) => Math.min(items.length - 1, a + 1));
             else if (e.key === 'ArrowUp') setActive((a) => Math.max(0, a - 1));
             else if (e.key === 'Home' && e.metaKey) setActive(0);

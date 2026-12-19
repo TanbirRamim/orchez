@@ -48,8 +48,10 @@ export function matches(hotkey: string, e: KeyboardEvent) {
   const key = parts[parts.length - 1];
   const mod = parts.includes('mod');
   if (mod !== (e.metaKey || e.ctrlKey)) return false;
-  if (e.altKey) return false;
   const k = e.key.toLowerCase();
+  // Alt is refused, except where a layout needs it to type the key at all
+  // (] is Option+6 or Option+9 on German and Nordic Macs).
+  if (e.altKey && /^[a-z0-9]$/.test(key)) return false;
   return k === key || (key === 'enter' && k === 'enter');
 }
 
@@ -76,10 +78,12 @@ export function CommandsProvider({ children }: { children: ReactNode }) {
         if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) e.preventDefault();
         return;
       }
+      // An open dropdown menu or popover owns plain keys too (arrows, letters, Escape).
+      const popup = !!document.querySelector('[role=menu], .budget-pop');
       for (const c of list()) {
         if (!c.hotkey || c.disabled) continue;
         const chord = c.hotkey.includes('mod+');
-        if (typing && !chord) continue;
+        if ((typing || popup) && !chord) continue;
         if (!matches(c.hotkey, e)) continue;
         // single keys never fire with Ctrl/Meta held, so browser shortcuts keep working
         if (!chord && (e.metaKey || e.ctrlKey)) continue;

@@ -157,16 +157,19 @@ function AddAgentDialog({ runId, onClose, refresh, toast }: { runId: string; onC
   const [name, setName] = useState('');
   const [role, setRole] = useState('');
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const save = async () => {
     if (!name.trim() || busy) return;
     setBusy(true);
+    setError(null);
     try {
       await api.addAgent(runId, { name: name.trim(), role: role.trim() || undefined });
       refresh();
       toast(`${name.trim()} joined the team. Give them a task on the board.`, 'success');
       onClose();
     } catch (e) {
-      toast((e as Error).message, 'error');
+      // A toast would sit behind this modal, so the error stays in it.
+      setError((e as Error).message);
       setBusy(false);
     }
   };
@@ -185,15 +188,20 @@ function AddAgentDialog({ runId, onClose, refresh, toast }: { runId: string; onC
         <div className="dialog-body">
           <div className="field">
             <label htmlFor="ag-name">Name</label>
-            <input id="ag-name" className="input" autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Sound Designer" />
+            <input id="ag-name" className="input" autoFocus value={name} onChange={(e) => (setName(e.target.value), setError(null))} placeholder="Sound Designer" />
           </div>
           <div className="field">
             <label htmlFor="ag-role">In one sentence, what do they do?</label>
-            <input id="ag-role" className="input" value={role} onChange={(e) => setRole(e.target.value)} placeholder="Adds sound effects for moves and wins." aria-describedby="ag-role-hint" />
+            <input id="ag-role" className="input" value={role} onChange={(e) => (setRole(e.target.value), setError(null))} placeholder="Adds sound effects for moves and wins." aria-describedby="ag-role-hint" />
             <span className="hint" id="ag-role-hint">
               You can edit the full job card afterwards.
             </span>
           </div>
+          {error && (
+            <div className="notice red dialog-error" role="alert">
+              {error}
+            </div>
+          )}
         </div>
         <div className="dialog-actions">
           <button type="button" className="btn ghost" onClick={onClose}>

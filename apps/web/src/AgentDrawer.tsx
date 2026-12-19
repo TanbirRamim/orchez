@@ -48,6 +48,7 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   const [busy, setBusy] = useState(false);
   const [confirmRemove, setConfirmRemove] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const dirty = draft !== agent.prompt || name.trim() !== agent.name;
   // A discard confirmation is for the edits it was shown for: new edits ask again.
   useEffect(() => setConfirmDiscard(false), [draft, name]);
@@ -61,6 +62,7 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   const save = async () => {
     if (!dirty || busy || !canEdit) return;
     setBusy(true);
+    setError(null);
     try {
       const updated = await api.updateAgent(run.id, agent.id, {
         rev: openedRev,
@@ -71,7 +73,8 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
       toast(agent.status === 'working' ? `Saved as rev ${updated.rev}. ${agent.name} uses it from the next turn.` : `Saved as rev ${updated.rev}.`, 'success');
       onClose();
     } catch (e) {
-      toast((e as Error).message, 'error');
+      // A toast would sit behind this modal sheet, so the error stays in it.
+      setError((e as Error).message);
       setBusy(false);
     }
   };
@@ -79,13 +82,15 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   const remove = async () => {
     if (!confirmRemove) return setConfirmRemove(true);
     setBusy(true);
+    setError(null);
     try {
       await api.removeAgent(run.id, agent.id);
       refresh();
       toast(`${agent.name} left the team. Their open tasks moved to teammates.`);
       onClose();
     } catch (e) {
-      toast((e as Error).message, 'error');
+      setError((e as Error).message);
+      setConfirmRemove(false);
       setBusy(false);
     }
   };
@@ -161,6 +166,11 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
             </>
           )}
         </div>
+        {error && (
+          <div className="notice red dialog-error" role="alert">
+            {error}
+          </div>
+        )}
         <div className="drawer-foot">
           {canEdit && (
             <button type="button" className={`btn ${confirmRemove ? 'danger-solid' : 'ghost danger'}`} onClick={remove} disabled={busy}>
@@ -215,7 +225,7 @@ function PlainField({ k, initial, onChange, disabled }: { k: CardSectionKey; ini
           rows={1}
           value={text}
           disabled={disabled}
-          onKeyDown={(e) => e.key === 'Enter' && e.preventDefault()}
+          onKeyDown={(e) => e.key === 'Enter' && !e.nativeEvent.isComposing && e.preventDefault()}
           onChange={(e) => {
             const v = e.target.value.replace(/\s*\n\s*/g, ' ');
             setText(v);

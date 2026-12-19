@@ -387,7 +387,7 @@ export function Modal({
       onKeyDown={(e) => {
         // Handle Escape here rather than through the cancel event, which the browser may
         // refuse to cancel (and close anyway) when there was no click since the last one.
-        if (e.key === 'Escape' && !e.defaultPrevented) {
+        if (e.key === 'Escape' && !e.defaultPrevented && !e.nativeEvent.isComposing) {
           e.preventDefault();
           onCloseRef.current();
         }

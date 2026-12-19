@@ -51,6 +51,10 @@ interface Props {
 
 export function RunView(props: Props) {
   const { snap, events, live, error, refresh } = useRun(props.runId);
+  // When the daemon comes back, a run that couldn't load gets another go by itself.
+  useEffect(() => {
+    if (!snap && error && !props.offline) refresh();
+  }, [props.offline]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!snap) {
     if (error) {
       const missing = error instanceof ApiError && error.status === 404;
@@ -65,9 +69,16 @@ export function RunView(props: Props) {
               title={missing ? 'This run doesn’t exist' : 'Couldn’t load this run'}
               heading
               action={
-                <a className="btn" href="#/new">
-                  Start a new job
-                </a>
+                <>
+                  {!missing && (
+                    <button type="button" className="btn primary" onClick={refresh}>
+                      Try again
+                    </button>
+                  )}
+                  <a className="btn" href="#/new">
+                    Start a new job
+                  </a>
+                </>
               }
             >
               {missing ? 'It may have been deleted.' : error.message}

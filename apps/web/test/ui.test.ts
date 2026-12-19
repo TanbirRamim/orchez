@@ -565,6 +565,18 @@ test('a run that does not exist says so in a page heading and offers a new job',
   assert.ok(await page.eval<boolean>(`!![...document.querySelectorAll('a')].find((a) => a.textContent === 'Start a new job' && a.getAttribute('href') === '#/new')`));
 });
 
+test('a run that fails to load (not a 404) can be loaded again without reloading the page', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/new`);
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'the new-job screen');
+  await page.eval(`window.__f = window.fetch; window.fetch = (u, o) => String(u).endsWith('/api/runs/${run.id}') && (o?.method ?? 'GET') === 'GET' ? Promise.resolve(new Response(JSON.stringify({ error: 'Database is busy.' }), { status: 500, headers: { 'content-type': 'application/json' } })) : window.__f(u, o)`);
+  await page.eval(`location.hash = '#/run/${run.id}'`);
+  await page.until(`document.querySelector('h1')?.textContent === 'Couldn’t load this run'`, 'the load error');
+  await page.eval(`window.fetch = window.__f`);
+  await page.click('Try again');
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the run, loaded on retry');
+});
+
 /* ------------------------------------------------- keyboard, palette, dialogs, phones */
 
 const MOD = process.platform === 'darwin' ? 4 : 2;
@@ -620,6 +632,15 @@ test('single-key shortcuts switch tabs and screens, open the shortcut sheet, and
   await page.press('c');
   assert.equal(await page.eval(`document.querySelector('.composer-input').value`), '2c');
   assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true');
+  // nor while a dropdown menu is open: the keys belong to the menu then
+  await page.eval(`document.activeElement.blur(); document.querySelector('[aria-label="More actions"]').click()`);
+  await page.until(`document.activeElement?.getAttribute('role')?.startsWith('menuitem')`, 'the More actions menu, focus on its first item');
+  await page.press('2');
+  await page.press('c');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true', 'a tab key leaked through the open menu');
+  assert.ok(await page.eval<boolean>(`location.hash.startsWith('#/run/')`), 'C leaked through the open menu');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('[role=menu]')`, 'the menu to close');
   // C opens a new job
   await page.eval(`document.activeElement.blur()`);
   await page.press('c');
@@ -654,6 +675,44 @@ test('dialogs are modal: focus moves in, Tab stays inside, Escape closes and foc
   await page.press('Escape');
   await page.until(`!document.querySelector('dialog.drawer')`, 'the second Escape to close');
   await page.until(`document.activeElement?.classList.contains('stretch')`, 'focus back on the agent card');
+});
+
+/** True when the dialog's error is on screen and on top: a toast behind a modal would fail this. */
+const errorVisibleIn = (dialog: string, text: string) =>
+  `(() => { const e = document.querySelector('${dialog} [role=alert]'); if (!e || !e.textContent.includes(${JSON.stringify(text)})) return false;
+    const r = e.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!hit && e.contains(hit); })()`;
+
+test('a save that fails inside a dialog shows the error in the dialog and keeps what was typed', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  // job card: someone else saves first, so this save is a conflict
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  const agent = daemon.engine.store.getAgents(run.id)[0];
+  await daemon.engine.updateAgent(run.id, agent.id, { role: 'Changed elsewhere' });
+  await page.eval(setField('#card-name', 'Renamed Agent'));
+  await page.eval(`[...document.querySelectorAll('dialog.drawer button')].find((b) => b.textContent.startsWith('Save changes')).click()`);
+  await page.until(errorVisibleIn('dialog.drawer', 'changed elsewhere'), 'the conflict message inside the job card');
+  assert.equal(await page.eval(`document.querySelector('#card-name').value`), 'Renamed Agent', 'the edit is kept');
+  assert.ok(await page.eval(`!![...document.querySelectorAll('dialog.drawer button')].find((b) => b.textContent.startsWith('Save changes') && !b.disabled)`), 'Save works again');
+  await page.press('Escape');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close');
+  // add task: the daemon refuses
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.click('Add task');
+  await page.until(`document.querySelector('dialog.form-dialog')?.open`, 'the add-task dialog');
+  await page.eval(`window.__f = window.fetch; window.fetch = (u, o) => /\\/tasks$/.test(String(u)) && o?.method === 'POST' ? Promise.resolve(new Response(JSON.stringify({ error: 'The board is locked.' }), { status: 500, headers: { 'content-type': 'application/json' } })) : window.__f(u, o)`);
+  await page.eval(setField('#t-title', 'Add sound'));
+  await page.click('Add task', `document.querySelector('dialog.form-dialog')`);
+  await page.until(errorVisibleIn('dialog.form-dialog', 'The board is locked.'), 'the error inside the add-task dialog');
+  assert.equal(await page.eval(`document.querySelector('#t-title').value`), 'Add sound');
+  // typing again clears the old error
+  await page.eval(setField('#t-title', 'Add sounds'));
+  await page.until(`!document.querySelector('dialog.form-dialog [role=alert]')`, 'the error to clear on edit');
+  await page.eval(`window.fetch = window.__f`);
+  await page.press('Escape');
 });
 
 test('the theme can be set to light or dark and is remembered', { skip }, async () => {
