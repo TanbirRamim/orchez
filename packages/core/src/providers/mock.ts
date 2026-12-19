@@ -1,6 +1,7 @@
 import type { Provider, ProviderAvailability, ProviderRequest, ProviderResult } from './types.ts';
 import { ProviderError } from './types.ts';
 import type { TeamPlan } from '../types.ts';
+import { cutAtWord } from '../prompt.ts';
 
 export const PLANNER_MARKER = 'You design small teams of AI agents';
 
@@ -33,10 +34,7 @@ const sleep = (ms: number, signal?: AbortSignal) =>
 
 /** The goal's first sentence; if that is long, cut at a word and say so with an ellipsis. */
 function shortTitle(goal: string): string {
-  const first = goal.split(/(?<=[.!?])\s|\n/)[0].replace(/[.!?]+$/, '').trim();
-  if (first.length <= 60) return first;
-  const cut = first.slice(0, 60);
-  return `${cut.slice(0, cut.lastIndexOf(' ') > 20 ? cut.lastIndexOf(' ') : 60).replace(/[,;:\s]+$/, '')}…`;
+  return cutAtWord(goal.split(/(?<=[.!?])\s|\n/)[0].replace(/[.!?]+$/, ''), 60);
 }
 
 /**
@@ -81,6 +79,9 @@ export class MockProvider implements Provider {
     ].slice(0, Math.max(2, Math.min(5, size)));
     const ids = agents.map((a) => a.id);
     const reviewer = ids.includes('reviewer') ? 'reviewer' : ids[ids.length - 1];
+    // Nobody reviews their own work: the reviewer's own tasks go to the builder.
+    const reviewerOf = (assignee: string) => (assignee === reviewer ? ids.find((id) => id !== assignee)! : reviewer);
+    const nameOf = (id: string) => agents.find((a) => a.id === id)!.name;
     const goal = /"""\n([\s\S]*?)\n"""/.exec(prompt)?.[1]?.trim() ?? 'Demo job';
     const plan: TeamPlan = {
       title: shortTitle(goal),
@@ -88,16 +89,16 @@ export class MockProvider implements Provider {
         ...a,
         responsibilities: [`Do the ${a.name.toLowerCase()} part of the job.`],
         rules: ['Keep changes small.', 'Say what you changed in your report.'],
-        handoffs: [`Tell ${reviewer} when a task is ready for review.`],
+        handoffs: [`Tell ${nameOf(reviewerOf(a.id))} when a task is ready for review.`],
         reviewCriteria: ['The task description is fully covered.'],
       })),
       tasks: [
-        { title: 'Build the first version', description: 'Create the main file.', assignee: 'builder', reviewer },
+        { title: 'Build the first version', description: 'Create the main file.', assignee: 'builder', reviewer: reviewerOf('builder') },
         ...(ids.includes('tester')
-          ? [{ title: 'Add checks', description: 'Write a checklist of things to verify.', assignee: 'tester', reviewer, dependsOn: [1] }]
+          ? [{ title: 'Add checks', description: 'Write a checklist of things to verify.', assignee: 'tester', reviewer: reviewerOf('tester'), dependsOn: [1] }]
           : []),
-        ...(ids.includes('designer') ? [{ title: 'Polish the look', description: 'Improve layout.', assignee: 'designer', reviewer, dependsOn: [1] }] : []),
-        ...(ids.includes('writer') ? [{ title: 'Write the README', description: 'Explain usage.', assignee: 'writer', reviewer, dependsOn: [1] }] : []),
+        ...(ids.includes('designer') ? [{ title: 'Polish the look', description: 'Improve layout.', assignee: 'designer', reviewer: reviewerOf('designer'), dependsOn: [1] }] : []),
+        ...(ids.includes('writer') ? [{ title: 'Write the README', description: 'Explain usage.', assignee: 'writer', reviewer: reviewerOf('writer'), dependsOn: [1] }] : []),
       ],
     };
     plan.tasks.push({

@@ -110,12 +110,42 @@ export class FileLock implements Lock {
 // that takes over a run can stop an orphan before starting a new turn in the same
 // worktree.
 
-/** When a process started, from `ps` (null if it isn't running). */
+/**
+ * When a process started: from `ps`, or from /proc on a Linux system without `ps` (slim
+ * container images have no procps). Null if it isn't running, or if neither can tell; a
+ * process whose start time can't be checked is never treated as ours, so never killed.
+ */
 export function processStartedAt(pid: number): number | null {
   if (!pidAlive(pid) || process.platform === 'win32') return null;
   const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } });
-  const t = Date.parse(r.stdout.trim());
-  return Number.isFinite(t) ? t : null;
+  if (!r.error && typeof r.stdout === 'string') {
+    const t = Date.parse(r.stdout.trim());
+    if (Number.isFinite(t)) return t;
+  }
+  return procStartedAt(pid);
+}
+
+function procStartedAt(pid: number): number | null {
+  try {
+    const btime = /^btime (\d+)$/m.exec(readFileSync('/proc/stat', 'utf8'))?.[1];
+    if (!btime) return null;
+    return parseProcStat(readFileSync(`/proc/${pid}/stat`, 'utf8'), Number(btime));
+  } catch {
+    return null; // no /proc (macOS), or the process just exited
+  }
+}
+
+/**
+ * Start time in ms from a /proc/<pid>/stat line (field 22, in clock ticks since boot) and
+ * the boot time in seconds from /proc/stat. Linux reports ticks to user space at 100 Hz.
+ * Exported for tests.
+ */
+export function parseProcStat(stat: string, bootSeconds: number, ticksPerSecond = 100): number | null {
+  // The process name (field 2) is in parentheses and may contain spaces or ')'.
+  const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+  const ticks = Number(rest[22 - 3]);
+  if (!Number.isFinite(ticks) || !Number.isFinite(bootSeconds)) return null;
+  return bootSeconds * 1000 + Math.round((ticks / ticksPerSecond) * 1000);
 }
 
 /** True if `pid` is running and is the process we recorded (not a later process that reused the pid). */

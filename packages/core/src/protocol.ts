@@ -36,11 +36,16 @@ export interface FileWrite {
   content: string;
 }
 
-export function protocolInstructions(kind: ProviderKind): string {
+export function protocolInstructions(kind: ProviderKind, opts: { filesInBriefing?: boolean } = {}): string {
   const files =
     kind === 'agentic'
       ? [
           '- Your current working directory is your own git worktree. Make changes there with your file tools.',
+          ...(opts.filesInBriefing
+            ? [
+                '- The current text of the project files is in your briefing, under "Project files", inside <current path="..."> blocks. Read the files there; it is up to date at the start of your turn. Files too large to include are listed by name only.',
+              ]
+            : []),
           '- Do not run git commands; the coordinator commits and merges your work after each turn.',
           '- Stay inside the working directory.',
         ]
@@ -51,6 +56,7 @@ export function protocolInstructions(kind: ProviderKind): string {
           '  </file>',
           '- Always write whole files, never diffs or fragments. Paths are relative to the project root.',
         ];
+  files.push('- Teammates see only the project files and the messages sent to them. Work that should last (code, text, results) goes in files, not only in your reply.');
   return [
     '# How this team works',
     'A coordinator runs the team. Each turn you get a briefing with one task, the shared board and your messages.',

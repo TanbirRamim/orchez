@@ -49,7 +49,16 @@ function finish(entry, cwd) {
   if (entry.ignoreSigterm) process.on('SIGTERM', () => {});
   if (entry.spawnChild) {
     // Like a shell command the agent started: it shares our stdout, so it holds the pipe open.
-    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: ['ignore', 'inherit', 'inherit'] });
+    // With ignoreSigterm it ignores SIGTERM too, like a stubborn test runner.
+    const code = `${entry.ignoreSigterm ? "process.on('SIGTERM', () => {});" : ''} setInterval(() => {}, 1000)`;
+    const child = spawn(process.execPath, ['-e', code], { stdio: ['ignore', 'inherit', 'inherit'] });
+    if (process.env.FAKE_CLI_PIDFILE) writeFileSync(process.env.FAKE_CLI_PIDFILE, String(child.pid));
+  }
+  if (process.env.FAKE_CLI_LEAVE_CHILD) {
+    // A helper the agent started and forgot (a dev server): it doesn't hold our output open,
+    // so the CLI exits normally and leaves it running in its process group.
+    const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+    child.unref();
     if (process.env.FAKE_CLI_PIDFILE) writeFileSync(process.env.FAKE_CLI_PIDFILE, String(child.pid));
   }
   for (const line of entry.stdout ?? []) process.stdout.write(fill(line) + '\n');
@@ -61,7 +70,7 @@ function finish(entry, cwd) {
 function log(cli, record) {
   if (!process.env.FAKE_CLI_LOG) return;
   const env = {};
-  for (const k of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'GEMINI_API_KEY']) env[k] = process.env[k] ?? null;
+  for (const k of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) env[k] = process.env[k] ?? null;
   appendFileSync(process.env.FAKE_CLI_LOG, JSON.stringify({ cli, cwd: process.cwd(), env, ...record }) + '\n');
 }
 

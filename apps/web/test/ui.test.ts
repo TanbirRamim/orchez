@@ -146,17 +146,28 @@ before(async () => {
       opened.push(p);
     },
   });
+  const launched = Date.now();
   chrome = spawn(
     CHROME,
     ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${profile}`, '--window-size=1440,900', '--no-first-run', '--no-default-browser-check', '--disable-gpu', 'about:blank'],
-    { stdio: 'ignore', detached: true },
+    { stdio: ['ignore', 'ignore', 'pipe'], detached: true },
   );
+  // Keep the end of Chrome's own output, so a failed start says why.
+  let chromeLog = '';
+  let chromeExit: string | null = null;
+  chrome.stderr!.on('data', (d: Buffer) => (chromeLog = (chromeLog + d.toString()).slice(-4000)));
+  chrome.once('exit', (code, signal) => (chromeExit = `exited (${signal ?? code})`));
+  chrome.once('error', (e) => (chromeExit = `could not be started (${e.message})`));
   const portFile = join(profile, 'DevToolsActivePort');
-  const end = Date.now() + 15_000;
+  // A cold Chrome on a busy CI runner (the daemon and CLI suites run at the same time) has taken
+  // more than 15 seconds to open its DevTools port, so allow a minute.
+  const end = launched + 60_000;
   while (!existsSync(portFile) || !readFileSync(portFile, 'utf8').includes('\n')) {
-    if (Date.now() > end) throw new Error('Chrome did not start');
+    if (chromeExit || Date.now() > end) throw new Error(`Chrome did not start: ${chromeExit ?? 'no DevTools port after 60s'}\n${chromeLog.trim()}`);
     await sleep(50);
   }
+  const took = Date.now() - launched;
+  if (process.env.CI || took > 5000) console.log(`Chrome started in ${took} ms${took > 5000 ? `\n${chromeLog.trim()}` : ''}`);
   const port = readFileSync(portFile, 'utf8').split('\n')[0];
   const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as { type: string; webSocketDebuggerUrl: string }[];
   page = await Page.open(targets.find((t) => t.type === 'page')!.webSocketDebuggerUrl);
@@ -261,7 +272,9 @@ test('a run can be deleted from the app, after a confirmation', { skip }, async 
   const run = await draftRun();
   await page.goto(`${base()}/#/run/${run.id}`);
   await page.until(`!!document.querySelector('[aria-label="More actions"]')`, 'the actions menu');
-  const listed = await page.until<number>(`document.querySelectorAll('.run-item').length`, 'the run list');
+  // goto only changes the hash, so the sidebar may still show the list from before this run was made.
+  // Count only once the new run is in it (it is the active item).
+  const listed = await page.until<number>(`!!document.querySelector('.run-item.active') && document.querySelectorAll('.run-item').length`, 'the new run in the sidebar');
   await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
   await page.click('Delete run');
   await sleep(200);

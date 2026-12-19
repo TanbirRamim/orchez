@@ -14,6 +14,7 @@ import {
   describeEvent,
   orchezHome,
   SHELL_WARNING,
+  sweepTempDirs,
   toJobCard,
   type Agent,
   type RunEvent,
@@ -231,6 +232,7 @@ async function main() {
   const home = orchezHome();
   const store = new Store(dbPath(home));
   const engine = new Engine({ store, providers: defaultRegistry(), home });
+  if (cmd === 'run' || cmd === 'start') sweepTempDirs();
   const verbose = !!values.verbose;
 
   switch (cmd) {

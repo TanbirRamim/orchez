@@ -91,3 +91,21 @@ test('describe lists files and inlines small text files', async () => {
     done();
   }
 });
+
+test('the result preview reads the file it checked: a symbolic link put there after the check is refused at open', async () => {
+  const { readFileNoFollow } = await import('../src/index.ts');
+  const { mkdtempSync, rmSync, symlinkSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-nofollow-'));
+  try {
+    writeFileSync(join(dir, 'secret.txt'), 'outside');
+    symlinkSync(join(dir, 'secret.txt'), join(dir, 'link.txt'));
+    writeFileSync(join(dir, 'ok.txt'), 'inside');
+    assert.equal(readFileNoFollow(join(dir, 'link.txt'), 1000), null);
+    assert.deepEqual(readFileNoFollow(join(dir, 'ok.txt'), 1000), { size: 6, text: 'inside' });
+    assert.deepEqual(readFileNoFollow(join(dir, 'ok.txt'), 3), { size: 6, text: '' });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

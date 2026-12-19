@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
 import { UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
 
@@ -369,8 +369,11 @@ export class Workspace {
     const { abs, rel } = resolveInside(this.repo, path);
     const st = lstatSync(abs); // throws ENOENT for a missing file
     if (!st.isFile()) throw new UnsafePathError(path, 'not a file');
-    if (st.size > maxBytes) return { path: rel, size: st.size, text: null, reason: 'too large to preview' };
-    const text = readFileSync(abs, 'utf8');
+    // Read what was checked: a link swapped in after the check is refused by the open itself.
+    const read = readFileNoFollow(abs, maxBytes);
+    if (!read) throw new UnsafePathError(path, 'not a file');
+    if (read.size > maxBytes) return { path: rel, size: read.size, text: null, reason: 'too large to preview' };
+    const text = read.text;
     if (text.includes('\u0000')) return { path: rel, size: st.size, text: null, reason: 'not a text file' };
     return { path: rel, size: st.size, text };
   }
@@ -400,7 +403,10 @@ export class Workspace {
     for (const f of visible) {
       const p = join(dir, f);
       const size = lstatSync(p).size;
-      if (size > 40_000) continue;
+      if (size > 40_000) {
+        blocks.push(`\n(${f} is too large to include: ${Math.round(size / 1000)} KB)`);
+        continue;
+      }
       const text = readFileSync(p, 'utf8');
       if (text.includes('\u0000')) continue;
       if (text.length > budget) {
@@ -411,5 +417,36 @@ export class Workspace {
       blocks.push(`\n<current path="${f}">\n${text}\n</current>`);
     }
     return blocks.join('\n');
+  }
+}
+
+/**
+ * Read a file without following a symbolic link at its last step (O_NOFOLLOW), checking
+ * what was opened rather than what the path pointed to a moment earlier. Null if it is not
+ * a regular file; the text is left out when the file is larger than `maxBytes`.
+ * Exported for tests.
+ */
+export function readFileNoFollow(abs: string, maxBytes: number): { size: number; text: string } | null {
+  let fd: number;
+  try {
+    fd = openSync(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') return null;
+    throw err;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) return null;
+    if (st.size > maxBytes) return { size: st.size, text: '' };
+    const buf = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < st.size) {
+      const n = readSync(fd, buf, off, st.size - off, off);
+      if (n === 0) break;
+      off += n;
+    }
+    return { size: st.size, text: buf.subarray(0, off).toString('utf8') };
+  } finally {
+    closeSync(fd);
   }
 }

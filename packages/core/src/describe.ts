@@ -38,6 +38,7 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
         stopped: [d.reason === 'budget' ? 'Stopped: turn budget used up' : `Stopped${by}`, 'warning'],
         done: ['Every task is done', 'success'],
         draft: ['Team ready for review', 'neutral'],
+        planning: ['Planning the team again', 'progress'],
         failed: [`Failed: ${s(d.note)}`, 'danger'],
       };
       const [text, tone] = map[st] ?? [`Status: ${st}`, 'neutral'];

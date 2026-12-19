@@ -11,6 +11,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Contributor guide, code of conduct, security policy, support page and roadmap.
 - Issue forms for bugs, features, provider requests and docs, a pull request template, and `/claim` to take an issue.
 
+### Changed
+
+- Codex now works with shell access off: it can only open files through its shell, so its briefing carries the files' text (up to 100,000 characters). `unified_exec` is turned off along with the shell tool. Tried on two small real runs; still marked experimental.
+- The API timeout counts silence, not the whole reply, so a long healthy stream isn't cut off. A 60-minute total limit stays.
+- Tested on Node 22 and 23, on macOS and Linux.
+
+### Fixed
+
+- Stopping Orchez now waits for planning that runs in the background, so it no longer returns while a planner is still writing to git.
+- Job-card and planner folders left in the temp folder by a killed daemon are cleaned up when the daemon or `orchez run/start` starts.
+- Without `ps` (slim Linux images), process start times are read from `/proc`.
+- Agent names can't be empty, messages must go to someone on the team, and model names can't look like command-line options.
+- A Gemini error that says ABORTED is no longer treated as a Stop.
+- The mock demo no longer has an agent review its own task, and titles are cut at a word.
+
+### Security
+
+- API errors are redacted before they are shortened, so half a key can't slip through. Key fragments, passwords in URLs and keys from the environment are removed before any note is saved, and base URLs are shown without credentials.
+- Claude Code no longer inherits `ANTHROPIC_BASE_URL`, and Antigravity no longer inherits `GOOGLE_API_KEY`.
+- The result preview opens files without following symlinks.
+
 ## [0.1.0] - 2026-12-19
 
 First public version.

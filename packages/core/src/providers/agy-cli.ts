@@ -37,7 +37,7 @@ import type { CliProviderOptions } from './codex-cli.ts';
  * errors (often an exhausted quota) looked.
  *
  * What we never do: read or copy the CLI's keyring login, or call Google ourselves.
- * GEMINI_API_KEY is removed from the child's environment so a key set for the Gemini API
+ * GEMINI_API_KEY and GOOGLE_API_KEY are removed from the child's environment so a key set for the Gemini API
  * provider can't move these runs to metered billing.
  */
 export const AGY_DOCS = {
@@ -57,7 +57,8 @@ const SETUP_LOGIN: ProviderSetup = {
   docsUrl: AGY_DOCS.install,
 };
 
-const STRIPPED_ENV = ['GEMINI_API_KEY'];
+/** Both names Google's SDKs read a Gemini API key from; Orchez's own Gemini provider accepts both too. */
+const STRIPPED_ENV = ['GEMINI_API_KEY', 'GOOGLE_API_KEY'];
 
 export class AgyCliProvider implements Provider {
   id = 'agy-cli';
@@ -76,6 +77,15 @@ export class AgyCliProvider implements Provider {
   ) {
     this.timeoutMs = opts.timeoutMs ?? 20 * 60_000;
     this.killGraceMs = opts.killGraceMs ?? 3000;
+  }
+
+  /**
+   * The docs only name `run_command`, not the file tools Antigravity has in `accept-edits`
+   * mode, and it has never run here. Until a real run shows it can open files, its briefing
+   * carries the files' text, like a chat model's. That costs tokens, never correctness.
+   */
+  readsFiles(): boolean {
+    return false;
   }
 
   async available(): Promise<ProviderAvailability> {

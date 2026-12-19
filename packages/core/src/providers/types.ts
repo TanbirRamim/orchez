@@ -83,7 +83,23 @@ export interface Provider {
    * Must never throw and never spend tokens; reports problems as `ok: false`.
    */
   testConnection?(): Promise<ProviderAvailability>;
+  /**
+   * Agentic providers only: can the agent open files in its folder with its own tools on
+   * a turn with these settings? When it can't, the briefing carries the files' text, as it
+   * does for chat providers. Leave it out when the answer is always yes.
+   */
+  readsFiles?(opts: { allowShell: boolean }): boolean;
   run(req: ProviderRequest): Promise<ProviderResult>;
+}
+
+/**
+ * True if an agent on this provider can read its worktree by itself. Chat providers never
+ * can; an agentic CLI can unless it says otherwise (Codex reads files through its shell tool,
+ * so with shell access off it has no way to open them).
+ */
+export function canReadFiles(provider: Pick<Provider, 'kind' | 'readsFiles'>, allowShell: boolean): boolean {
+  if (provider.kind !== 'agentic') return false;
+  return provider.readsFiles ? provider.readsFiles({ allowShell }) : true;
 }
 
 export class ProviderError extends Error {

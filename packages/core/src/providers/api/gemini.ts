@@ -34,7 +34,7 @@ export class GeminiProvider extends ApiKeyProvider {
     });
   }
 
-  protected async call({ model, key, req, signal, onText }: CallContext): Promise<CallResult> {
+  protected async call({ model, key, req, signal, onText, alive }: CallContext): Promise<CallResult> {
     const stream = await this.client(key).models.generateContentStream({
       model,
       contents: [{ role: 'user', parts: [{ text: req.prompt }] }],
@@ -48,6 +48,7 @@ export class GeminiProvider extends ApiKeyProvider {
     let finish: string | undefined;
     let usage: CallResult['usage'];
     for await (const chunk of stream) {
+      alive();
       const block = chunk.promptFeedback?.blockReason;
       if (block) throw new ReplyProblem({ kind: 'refused', message: `prompt blocked: ${block}` });
       const cand = chunk.candidates?.[0];
@@ -78,7 +79,9 @@ export class GeminiProvider extends ApiKeyProvider {
 
   protected classify(err: unknown): Failure {
     const e = err as Error;
-    if (e?.name === 'AbortError' || /aborted/i.test(e?.message ?? '')) return { kind: 'aborted' };
+    // Only a real abort is a stop. An API error that merely says "aborted" (status ABORTED,
+    // a 409 for a conflict) is the service's answer and is reported as one. Our own stop
+    // and timeout are told apart from this before classify() is called.
     if (err instanceof ApiError) {
       // Message is the JSON body: {"error":{"code":429,"message":"...","status":"RESOURCE_EXHAUSTED"}}
       let message = err.message;
@@ -98,6 +101,7 @@ export class GeminiProvider extends ApiKeyProvider {
       const delay = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(err.message)?.[1];
       return { ...classifyStatus(status, message), ...(delay ? { retryAfterMs: Number(delay) * 1000 } : {}) };
     }
+    if (e?.name === 'AbortError') return { kind: 'aborted' };
     if (e instanceof TypeError && /fetch failed|ECONNREFUSED|ENOTFOUND|network/i.test(`${e.message} ${String((e as { cause?: unknown }).cause ?? '')}`)) {
       return { kind: 'network', message: e.message };
     }

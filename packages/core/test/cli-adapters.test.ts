@@ -60,6 +60,16 @@ function alive(pid: number): boolean {
   }
 }
 
+/** Is any process left in the process group led by `pgid`? */
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
 /** The grandchild must be gone shortly after the CLI was stopped: the whole process group is killed. */
 async function assertChildGone(pidFile: string) {
   assert.ok(existsSync(pidFile), 'the fake CLI should have started a grandchild');
@@ -99,7 +109,7 @@ test('codex: a turn runs `codex exec --json` in the worktree with the sandbox on
     assert.equal(call.args.at(-1), '-', 'the prompt goes over stdin');
     for (const bad of ['--yolo', '--dangerously-bypass-approvals-and-sandbox', '--full-auto', 'danger-full-access', '--with-api-key']) assert.ok(!call.args.includes(bad), bad);
     assert.match(call.stdin!, /^JOB CARD\n\n---\n\nBRIEFING\n$/);
-    assert.deepEqual(call.env, { CODEX_API_KEY: null, OPENAI_API_KEY: null, OPENAI_BASE_URL: null, GEMINI_API_KEY: null });
+    for (const k of ['CODEX_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'] as const) assert.equal(call.env[k], null, k);
 
     assert.ok(acts.some((a) => a.kind === 'status' && a.summary === 'Codex started'));
     assert.ok(acts.some((a) => a.kind === 'tool' && a.summary === 'Wrote hello.txt'));
@@ -192,12 +202,20 @@ test('codex: stop kills the whole process group, even a CLI that ignores SIGTERM
     await assert.rejects(new CodexCliProvider().run(req({ cwd: dir, signal: ac.signal })), isProviderError(/^Stopped$/));
     await assertChildGone(pidFile);
   });
-  await withFake({ FAKE_CODEX_SCENARIO: 'hang-ignoring-sigterm' }, async ({ dir }) => {
+  await withFake({ FAKE_CODEX_SCENARIO: 'hang-ignoring-sigterm' }, async ({ dir, pidFile }) => {
+    // The CLI and the command it started both ignore SIGTERM: SIGKILL must take both.
     const ac = new AbortController();
     setTimeout(() => ac.abort(), 300);
     const started = Date.now();
-    await assert.rejects(new CodexCliProvider(undefined, { killGraceMs: 200 }).run(req({ cwd: dir, signal: ac.signal })), isProviderError(/^Stopped$/));
+    let cli = 0;
+    await assert.rejects(
+      new CodexCliProvider(undefined, { killGraceMs: 200 }).run(req({ cwd: dir, signal: ac.signal, onSpawn: (p) => (cli = p) })),
+      isProviderError(/^Stopped$/),
+    );
     assert.ok(Date.now() - started < 3000, 'SIGKILL follows after the grace period');
+    assert.equal(alive(cli), false, 'the CLI itself is gone');
+    await assertChildGone(pidFile);
+    assert.equal(groupAlive(cli), false, 'nothing is left in its process group');
   });
 });
 
@@ -240,7 +258,7 @@ test('codex: error wording for limits, capacity, context and models', () => {
 // ---------------------------------------------------------------- Antigravity
 
 test('agy: a turn runs `agy` with stream-json in and out, edits allowed, commands not, and no API key', async () => {
-  await withFake({ GEMINI_API_KEY: 'AIza-should-not-leak' }, async ({ dir, calls }) => {
+  await withFake({ GEMINI_API_KEY: 'AIza-should-not-leak', GOOGLE_API_KEY: 'AIza-should-not-leak-either' }, async ({ dir, calls }) => {
     const acts: ProviderActivity[] = [];
     const res = await new AgyCliProvider().run(req({ cwd: dir, onActivity: (a) => acts.push(a) }));
     assert.match(res.text, /^Wrote hello.txt.\n<report>/);
@@ -258,6 +276,7 @@ test('agy: a turn runs `agy` with stream-json in and out, edits allowed, command
     assert.ok(!call.args.some((a) => a.includes('JOB CARD')), 'the job card never goes on the command line, where ps shows it');
     for (const bad of ['--dangerously-skip-permissions', '--sandbox', '-p']) assert.ok(!call.args.includes(bad), bad);
     assert.equal(call.env.GEMINI_API_KEY, null);
+    assert.equal(call.env.GOOGLE_API_KEY, null, 'the Gemini SDKs read GOOGLE_API_KEY too');
 
     assert.ok(acts.some((a) => a.kind === 'status' && a.summary === 'Antigravity started'));
     assert.ok(acts.some((a) => a.kind === 'tool' && a.summary === 'Wrote hello.txt'));
@@ -419,13 +438,88 @@ for (const [id, envKey] of [
 }
 
 test('codex and agy report the pid of the CLI they start, so a daemon that takes over a run can stop an orphan', async () => {
-  await withFake({}, async ({ dir }) => {
-    for (const p of [new CodexCliProvider(), new AgyCliProvider()]) {
+  for (const p of [new CodexCliProvider(), new AgyCliProvider()]) {
+    // The CLI leaves a helper running (like a forgotten dev server) and exits normally.
+    await withFake({ FAKE_CLI_LEAVE_CHILD: '1' }, async ({ dir, pidFile }) => {
       const pids: number[] = [];
       await p.run(req({ cwd: dir, onSpawn: (pid) => pids.push(pid) }));
       assert.equal(pids.length, 1, p.id);
       assert.ok(Number.isInteger(pids[0]) && pids[0] > 0, p.id);
-      assert.equal(alive(pids[0]), false, `${p.id}: the CLI has exited and nothing was left in its group`);
-    }
+      assert.equal(alive(pids[0]), false, `${p.id}: the CLI has exited`);
+      await assertChildGone(pidFile);
+      assert.equal(groupAlive(pids[0]), false, `${p.id}: nothing was left in its process group`);
+    });
+  }
+});
+
+test('codex with shell off, and agy, get the files\' text in the briefing; codex with shell on reads them itself', async () => {
+  // Codex reads files only through its shell tool, which is switched off by default. Without
+  // the text in the briefing, a reviewer can't see the work and T2 can't build on T1 (REVIEW-2).
+  const exec = (cs: Call[]) => cs.filter((c) => c.cli === 'codex' ? c.args[0] === 'exec' && !c.args.includes('read-only') : !!c.prompt);
+  const textOf = (c: Call) => (c.cli === 'codex' ? c.stdin! : c.prompt!);
+  for (const [id, allowShell, expectText] of [
+    ['codex-cli', false, true],
+    ['codex-cli', true, false],
+    ['agy-cli', false, true],
+  ] as const) {
+    const provider = id === 'codex-cli' ? new CodexCliProvider() : new AgyCliProvider();
+    await withFake({}, async ({ calls }) => {
+      const t = setup({ extra: [provider] });
+      try {
+        const run = await t.engine.createRun({ task: 'Say hello in a file', providerId: 'mock', teamSize: 2 });
+        t.store.updateRun(run.id, { providerId: id, settings: { ...run.settings, allowShell } });
+        for (const task of t.store.getTasks(run.id)) t.store.updateTask(run.id, task.id, { reviewer: null });
+        await t.engine.start(run.id);
+        assert.equal(t.store.getRun(run.id)!.status, 'done', t.store.getRun(run.id)!.statusNote ?? '');
+        const turns = exec(calls());
+        assert.ok(turns.length >= 2, `${id}: at least two turns ran`);
+        const first = textOf(turns[0]);
+        const later = textOf(turns[1]);
+        const label = `${id} shell ${allowShell ? 'on' : 'off'}`;
+        if (expectText) {
+          assert.match(first, /<current path="GOAL\.md">\n# Goal\n\nSay hello in a file/, `${label}: the goal file's text is in the first briefing`);
+          // The first turn wrote hello.txt and it was merged; the next agent sees what it says.
+          assert.match(later, /<current path="hello\.txt">\nhi\n\n<\/current>/, `${label}: a later turn sees the earlier turn's file`);
+          assert.match(first, /The current text of the project files is in your briefing/, `${label}: the agent is told where the files are`);
+        } else {
+          assert.doesNotMatch(first + later, /<current path=/, `${label}: it opens files itself`);
+          assert.doesNotMatch(first, /The current text of the project files is in your briefing/, label);
+          assert.match(later, /^- hello\.txt$/m, `${label}: the file is still listed`);
+        }
+      } finally {
+        await t.cleanup();
+      }
+    });
+  }
+});
+
+test('codex: with shell off, both shell features are switched off', async () => {
+  await withFake({}, async ({ dir, calls }) => {
+    await new CodexCliProvider().run(req({ cwd: dir }));
+    const [call] = calls();
+    const configs = call.args.filter((_, i) => call.args[i - 1] === '-c');
+    assert.ok(configs.includes('features.shell_tool=false'));
+    assert.ok(configs.includes('features.unified_exec=false'), 'unified_exec is a second, separate shell tool');
   });
+});
+
+test('job-card and planner folders left in the temp folder by a killed process are swept; fresh ones and other files stay', async () => {
+  const { sweepTempDirs } = await import('../src/index.ts');
+  const { mkdirSync, utimesSync, writeFileSync } = await import('node:fs');
+  const tmp = mkdtempSync(join(tmpdir(), 'orchez-sweep-test-'));
+  try {
+    const old = (Date.now() - 2 * 60 * 60_000) / 1000;
+    for (const name of ['orchez-card-old1', 'orchez-codex-old2', 'orchez-agy-old3', 'orchez-card-new', 'someone-else-old']) {
+      mkdirSync(join(tmp, name));
+      writeFileSync(join(tmp, name, 'system.md'), 'job card');
+      if (name.includes('old')) utimesSync(join(tmp, name), old, old);
+    }
+    writeFileSync(join(tmp, 'orchez-card-file'), 'not a folder');
+    utimesSync(join(tmp, 'orchez-card-file'), old, old);
+    const removed = sweepTempDirs({ dir: tmp }).sort();
+    assert.deepEqual(removed, ['orchez-agy-old3', 'orchez-card-old1', 'orchez-codex-old2']);
+    for (const kept of ['orchez-card-new', 'someone-else-old', 'orchez-card-file']) assert.ok(existsSync(join(tmp, kept)), kept);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

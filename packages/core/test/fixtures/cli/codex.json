@@ -105,7 +105,8 @@
       "source": ["events"],
       "stdout": ["{\"type\":\"thread.started\",\"thread_id\":\"0199a213-81c0-7800-8aa1-bbab2a035a5a\"}"],
       "hang": true,
-      "ignoreSigterm": true
+      "ignoreSigterm": true,
+      "spawnChild": true
     }
   }
 }

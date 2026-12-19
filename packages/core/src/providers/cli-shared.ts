@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -48,4 +48,42 @@ export function tail(text: string, lines = 3): string {
     .filter(Boolean)
     .slice(-lines)
     .join(' ');
+}
+
+/**
+ * Prefixes of the folders the CLI adapters make in the temp folder: the Claude Code job
+ * card (0700, holding the full card) and the planners' throwaway working folders.
+ */
+export const TEMP_PREFIXES = ['orchez-card-', 'orchez-codex-', 'orchez-agy-'];
+
+/**
+ * Remove folders a turn left behind in the temp folder because its process was killed
+ * (`kill -9`, a crash, a power cut) before its `finally` ran. Only folders older than
+ * `olderThanMs` go: a turn lasts at most 20 minutes by default, so a folder another
+ * running Orchez still uses is never touched. Links and files are left alone.
+ * Returns the names removed.
+ */
+export function sweepTempDirs(opts: { olderThanMs?: number; dir?: string; now?: number } = {}): string[] {
+  const dir = opts.dir ?? tmpdir();
+  const cutoff = (opts.now ?? Date.now()) - (opts.olderThanMs ?? 60 * 60_000);
+  const removed: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    if (!TEMP_PREFIXES.some((p) => name.startsWith(p))) continue;
+    const p = join(dir, name);
+    try {
+      const st = lstatSync(p);
+      if (!st.isDirectory() || st.mtimeMs > cutoff) continue;
+      rmSync(p, { recursive: true, force: true });
+      removed.push(name);
+    } catch {
+      // gone already, or not ours to remove
+    }
+  }
+  return removed;
 }
