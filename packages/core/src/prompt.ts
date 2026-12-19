@@ -215,7 +215,7 @@ function renameHandoffs(prompt: string, oldName: string, newName: string): strin
 /** Update the agent's own `You are **Name**` preamble line and whole-word handoff mentions after a rename. */
 export function renameSelfInPrompt(prompt: string, id: string, oldName: string, newName: string): string {
   const parsed = parsePrompt(prompt);
-  const re = new RegExp(`^(You are \\*\\*)[^*]+(\\*\\* \\(\`${escapeRegExp(id)}\`\\))`, 'm');
+  const re = new RegExp(`^(You are \\*\\*)[^\\n]+?(\\*\\* \\(\`${escapeRegExp(id)}\`\\))`, 'm');
   const nextPreamble = parsed.preamble.replace(re, (_, pre, post) => `${pre}${newName}${post}`);
   const withPreamble = nextPreamble === parsed.preamble ? prompt : serializePrompt({ ...parsed, preamble: nextPreamble });
   return renameHandoffs(withPreamble, oldName, newName);
@@ -230,7 +230,7 @@ export function updateTeammateInPrompt(
   newRole?: string,
 ): string {
   const parsed = parsePrompt(prompt);
-  const re = new RegExp(`^(-[ \\t]+\\*\\*)[^*]+(\\*\\*[ \\t]+\\(\`${escapeRegExp(id)}\`\\):[ \\t]*)(.*)$`, 'gm');
+  const re = new RegExp(`^(-[ \\t]+\\*\\*)[^\\n]+?(\\*\\*[ \\t]+\\(\`${escapeRegExp(id)}\`\\):[ \\t]*)(.*)$`, 'gm');
   const nextPreamble = parsed.preamble.replace(
     re,
     (_, pre, mid, existingRole) => `${pre}${newName}${mid}${newRole !== undefined ? newRole : existingRole}`,

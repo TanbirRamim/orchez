@@ -381,3 +381,19 @@ test('renaming respects whole-word boundaries in Hand-offs and skips removed age
     await t.cleanup();
   }
 });
+
+test('an agent can be renamed again after a name with an asterisk', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a game', providerId: 'mock', teamSize: 3 });
+    await t.engine.updateAgent(run.id, 'builder', { name: 'C* Dev' });
+    await t.engine.updateAgent(run.id, 'builder', { name: 'Game Dev' });
+
+    assert.match(t.store.getAgent(run.id, 'builder')!.prompt, /^You are \*\*Game Dev\*\* \(`builder`\)/);
+    const tester = t.store.getAgent(run.id, 'tester')!.prompt;
+    assert.match(tester, /- \*\*Game Dev\*\* \(`builder`\):/);
+    assert.doesNotMatch(tester, /C\* Dev/);
+  } finally {
+    await t.cleanup();
+  }
+});
