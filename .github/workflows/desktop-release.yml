@@ -1,0 +1,112 @@
+name: Desktop release
+
+# Push a tag like desktop-v0.1.0 (the version in apps/desktop/package.json) to build the
+# desktop app on all three systems and attach it to a draft GitHub release. Publish the draft
+# by hand once the installers are checked; the app's updater reads latest.json from the
+# latest published release.
+#
+# Secrets: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the updater's
+# own minisign key; free, not an Apple or Windows certificate). Builds are unsigned on
+# Windows and ad-hoc signed on macOS for now.
+on:
+  push:
+    tags: ['desktop-v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple silicon)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - name: macOS (Intel)
+            os: macos-latest
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            # The sidecar embeds the target's own Node; it runs under Rosetta to make the blob.
+            node-dist: darwin-x64
+          - name: Windows
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - name: Linux
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      CI: 'true'
+      NODE_VERSION: '22.14.0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Enable pnpm
+        run: corepack enable
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libdbus-1-dev
+      - name: Install
+        run: pnpm install --frozen-lockfile
+      - name: Test the host
+        run: pnpm --filter @orchez/desktop test
+      - name: Node for the target
+        if: matrix.node-dist
+        shell: bash
+        run: |
+          curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-${{ matrix.node-dist }}.tar.gz" | tar -xz -C "$RUNNER_TEMP"
+          echo "SEA_NODE=$RUNNER_TEMP/node-v${NODE_VERSION}-${{ matrix.node-dist }}/bin/node" >> "$GITHUB_ENV"
+      - name: Build the web UI, the app's pages and the sidecar
+        working-directory: apps/desktop
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          pnpm build:ui
+          node scripts/build-host.mjs --web
+          pnpm build:sidecar
+      - name: Smoke test the sidecar
+        if: ${{ !matrix.node-dist }}
+        working-directory: apps/desktop
+        run: node scripts/smoke-sidecar.mjs
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: apps/desktop
+          tauriScript: pnpm tauri
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          tagName: ${{ github.ref_name }}
+          releaseName: Orchez desktop __VERSION__
+          releaseBody: |
+            Orchez for macOS, Windows and Linux. These builds are not signed with a paid certificate yet:
+            - macOS: open the .dmg, drag Orchez to Applications, open it once, then System Settings > Privacy & Security > Open Anyway.
+            - Windows: SmartScreen shows "Windows protected your PC": choose More info > Run anyway.
+            - Linux: chmod +x the AppImage, or install the .deb.
+          releaseDraft: true
+          prerelease: false
+          includeUpdaterJson: true
+          updaterJsonPreferNsis: true
