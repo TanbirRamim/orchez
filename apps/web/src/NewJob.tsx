@@ -189,108 +189,108 @@ export function NewJob({
       </header>
       <div className="pane">
         <div className="compose-job">
-        <h2>Describe the job</h2>
-        <p className="lead">Orchez proposes a small team of AI agents with a job card each. You can change anything before it starts, and while it runs.</p>
-        <div className="card job-box">
-          <textarea
-            ref={box}
-            autoFocus
-            placeholder="What should the team work on?"
-            value={task}
-            onChange={(e) => setTask(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit();
-            }}
-            aria-label="Job description"
-          />
-          <div className="job-box-foot">
-            <div className="foot-group grow">
-              <select
-                className="select"
-                value={providerId}
-                onChange={(e) => {
-                  setProviderId(e.target.value);
-                  setModel('');
-                }}
-                aria-label="AI to use"
-              >
-                {ready.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label}
-                    {p.experimental ? ' (experimental)' : ''}
-                  </option>
-                ))}
-              </select>
-              {showModel && (
-                <input
-                  className="input model-input"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder={chosen.defaultModel ?? (chosen.billing === 'api-key' ? 'Model id (required)' : 'Model: default')}
-                  aria-label="Model"
-                  title={chosen.defaultModel ? `Leave empty to use ${chosen.defaultModel}` : 'The model id this provider should use'}
-                  spellCheck={false}
-                  autoComplete="off"
-                />
-              )}
-            </div>
-            <div className="foot-group end">
-              <select className="select" value={size} onChange={(e) => setSize(e.target.value)} aria-label="Team size">
-                <option value="">Team size: let it decide</option>
-                {[2, 3, 4, 5, 6].map((n) => (
-                  <option key={n} value={n}>
-                    About {n} agents
-                  </option>
-                ))}
-              </select>
-              <button
-                className="btn primary"
-                disabled={!task.trim() || !providerId || needsModel || busy}
-                onClick={submit}
-                title={needsModel ? 'Type a model id first' : undefined}
-              >
-                {busy ? <Spinner /> : null}
-                Propose a team <kbd>⌘↵</kbd>
-              </button>
-            </div>
-          </div>
-        </div>
-        {allowShell && (
-          <label className="shell-opt">
-            <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
-            <span>
-              Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
-            </span>
-          </label>
-        )}
-        {error && (
-          <div className="notice" style={{ marginTop: 12, color: 'var(--red)' }}>
-            {error}
-          </div>
-        )}
-        <div className="examples">
-          {EXAMPLES.map((ex) => (
-            <button
-              key={ex}
-              onClick={() => {
-                setTask(ex);
-                // keep the keyboard in the box, so the ⌘↵ hint works right away
-                box.current?.focus();
+          <h2>Describe the job</h2>
+          <p className="lead">Orchez proposes a small team of AI agents with a job card each. You can change anything before it starts, and while it runs.</p>
+          <div className="card job-box">
+            <textarea
+              ref={box}
+              autoFocus
+              placeholder="What should the team work on?"
+              value={task}
+              onChange={(e) => setTask(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit();
               }}
-            >
-              {ex}
-            </button>
-          ))}
-        </div>
-        {providers.length > 0 && (
-          <div className="provider-list">
-            <div className="section-title">AI on this computer</div>
-            {providers.map((p) => (
-              <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+              aria-label="Job description"
+            />
+            <div className="job-box-foot">
+              <div className="foot-group grow">
+                <select
+                  className="select"
+                  value={providerId}
+                  onChange={(e) => {
+                    setProviderId(e.target.value);
+                    setModel('');
+                  }}
+                  aria-label="AI to use"
+                >
+                  {ready.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label}
+                      {p.experimental ? ' (experimental)' : ''}
+                    </option>
+                  ))}
+                </select>
+                {showModel && (
+                  <input
+                    className="input model-input"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    placeholder={chosen.defaultModel ?? (chosen.billing === 'api-key' ? 'Model id (required)' : 'Model: default')}
+                    aria-label="Model"
+                    title={chosen.defaultModel ? `Leave empty to use ${chosen.defaultModel}` : 'The model id this provider should use'}
+                    spellCheck={false}
+                    autoComplete="off"
+                  />
+                )}
+              </div>
+              <div className="foot-group end">
+                <select className="select" value={size} onChange={(e) => setSize(e.target.value)} aria-label="Team size">
+                  <option value="">Team size: let it decide</option>
+                  {[2, 3, 4, 5, 6].map((n) => (
+                    <option key={n} value={n}>
+                      About {n} agents
+                    </option>
+                  ))}
+                </select>
+                <button
+                  className="btn primary"
+                  disabled={!task.trim() || !providerId || needsModel || busy}
+                  onClick={submit}
+                  title={needsModel ? 'Type a model id first' : undefined}
+                >
+                  {busy ? <Spinner /> : null}
+                  Propose a team <kbd>⌘↵</kbd>
+                </button>
+              </div>
+            </div>
+          </div>
+          {allowShell && (
+            <label className="shell-opt">
+              <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
+              <span>
+                Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
+              </span>
+            </label>
+          )}
+          {error && (
+            <div className="notice" style={{ marginTop: 12, color: 'var(--red)' }}>
+              {error}
+            </div>
+          )}
+          <div className="examples">
+            {EXAMPLES.map((ex) => (
+              <button
+                key={ex}
+                onClick={() => {
+                  setTask(ex);
+                  // keep the keyboard in the box, so the ⌘↵ hint works right away
+                  box.current?.focus();
+                }}
+              >
+                {ex}
+              </button>
             ))}
           </div>
-        )}
-      </div>
+          {providers.length > 0 && (
+            <div className="provider-list">
+              <div className="section-title">AI on this computer</div>
+              {providers.map((p) => (
+                <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </>
   );

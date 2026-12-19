@@ -79,6 +79,7 @@ export function MenuButton({ open, onClick }: { open: boolean; onClick: () => vo
       className="icon-btn menu-btn"
       aria-label={open ? 'Close menu' : 'Open menu'}
       aria-expanded={open}
+      aria-controls="sidebar"
       onClick={onClick}
     >
       <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden>

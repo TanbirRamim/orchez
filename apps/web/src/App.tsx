@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Run } from '@orchez/core/types';
 import { api, type ProviderInfo } from './api.ts';
 import { BrandMark, runDotTone } from './ui.tsx';
@@ -18,6 +18,8 @@ export function App() {
   const [offline, setOffline] = useState(false);
   const [runId, setRunId] = useState<string | null>(readRoute());
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
   const toast = useToast();
 
   const loadRuns = useCallback(async () => {
@@ -44,19 +46,34 @@ export function App() {
     };
   }, [loadRuns, loadProviders]);
 
+  // On narrow screens the sidebar is an overlay: move focus into it when it opens,
+  // and give focus back to the menu button when it's dismissed.
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    returnFocus.current?.focus();
+    returnFocus.current = null;
+  }, []);
+  const toggleSidebar = useCallback(() => {
+    if (sidebarOpen) return closeSidebar();
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSidebarOpen(true);
+  }, [sidebarOpen, closeSidebar]);
+
   useEffect(() => {
     if (!sidebarOpen) return;
+    sidebarRef.current?.querySelector<HTMLElement>('button')?.focus();
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setSidebarOpen(false);
+      if (e.key === 'Escape') closeSidebar();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [sidebarOpen]);
+  }, [sidebarOpen, closeSidebar]);
 
   const open = (id: string | null) => {
     window.location.hash = id ? `#/run/${id}` : '#/new';
     setRunId(id);
     setSidebarOpen(false);
+    returnFocus.current = null;
   };
 
   if (offline && !runs) {
@@ -73,8 +90,8 @@ export function App() {
 
   return (
     <div className="app">
-      {sidebarOpen && <div className="scrim sidebar-scrim" onClick={() => setSidebarOpen(false)} aria-hidden />}
-      <aside className={`sidebar${sidebarOpen ? ' open' : ''}`}>
+      {sidebarOpen && <div className="scrim sidebar-scrim" onClick={closeSidebar} aria-hidden />}
+      <aside id="sidebar" ref={sidebarRef} className={`sidebar${sidebarOpen ? ' open' : ''}`}>
         <div className="brand">
           <BrandMark />
           Orchez
@@ -110,7 +127,7 @@ export function App() {
             providers={providers}
             offline={offline}
             menuOpen={sidebarOpen}
-            onToggleMenu={() => setSidebarOpen((v) => !v)}
+            onToggleMenu={toggleSidebar}
             toast={toast.show}
             onChanged={loadRuns}
             onDeleted={() => {
@@ -123,7 +140,7 @@ export function App() {
             providers={providers}
             allowShell={allowShell}
             menuOpen={sidebarOpen}
-            onToggleMenu={() => setSidebarOpen((v) => !v)}
+            onToggleMenu={toggleSidebar}
             onProvidersChanged={loadProviders}
             onCreated={(r) => {
               loadRuns();

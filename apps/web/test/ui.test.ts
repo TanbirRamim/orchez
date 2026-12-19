@@ -454,8 +454,9 @@ test('at 390px the sidebar is hidden, opens with the menu button, closes with Es
     await page.goto(`${base()}/#/new`);
     await page.until('!!document.querySelector(".menu-btn")', 'the menu button');
 
-    // Sidebar starts hidden off-screen and page does not scroll horizontally.
-    assert.ok(await page.eval<boolean>('document.querySelector(".sidebar").getBoundingClientRect().right <= 0'), 'sidebar should be hidden at 390px');
+    // Sidebar starts hidden off-screen and page does not scroll horizontally. The
+    // previous test left the page at 1440px, so wait out the slide-out transition.
+    await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to be hidden at 390px');
     assert.ok(await page.eval<boolean>('document.documentElement.scrollWidth <= window.innerWidth'), 'New job page should not scroll sideways at 390px');
 
     const btnBox = await page.eval<{ x: number; y: number; expanded: string | null; label: string | null }>(
@@ -468,9 +469,13 @@ test('at 390px the sidebar is hidden, opens with the menu button, closes with Es
     await page.clickAt(btnBox.x, btnBox.y);
     await page.until('document.querySelector(".sidebar").getBoundingClientRect().left >= -1 && document.querySelector(".sidebar").getBoundingClientRect().right > 0', 'sidebar to open');
     assert.equal(await page.eval('document.querySelector(".menu-btn").getAttribute("aria-expanded")'), 'true');
+    await page.until('document.querySelector(".sidebar").contains(document.activeElement)', 'focus to move into the open sidebar');
     await page.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 });
     await page.until('document.querySelector(".sidebar").getBoundingClientRect().right <= 0', 'sidebar to close on Escape');
     assert.equal(await page.eval('document.querySelector(".menu-btn").getAttribute("aria-expanded")'), 'false');
+    assert.ok(await page.eval<boolean>('document.activeElement === document.querySelector(".menu-btn")'), 'Escape should give focus back to the menu button');
+    // Off-screen buttons must not stay in the Tab order.
+    await page.until('getComputedStyle(document.querySelector(".sidebar")).visibility === "hidden"', 'closed sidebar to leave the tab order');
 
     // Open again, close by clicking the scrim outside.
     await page.clickAt(btnBox.x, btnBox.y);
