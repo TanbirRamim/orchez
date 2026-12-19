@@ -110,7 +110,7 @@ export function createApp(engine: Engine, opts: AppOptions = {}) {
   };
 
   const allowShell = !!opts.allowShell;
-  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.0', allowShell }));
+  app.get('/api/health', (c) => c.json({ ok: true, version: '0.1.1', allowShell }));
   app.get('/api/providers', async (c) => c.json(await engine.providers.describe()));
   /** "Test connection": a free request that proves the key and endpoint work. Never throws. */
   app.post('/api/providers/:id/test', async (c) => {
