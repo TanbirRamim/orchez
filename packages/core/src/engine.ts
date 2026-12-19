@@ -7,10 +7,11 @@ import type { ProviderRegistry } from './providers/index.ts';
 import { Store, newRunId } from './store.ts';
 import { Workspace, dirtyMainNote } from './git.ts';
 import { planTeam } from './planner.ts';
-import { renderPrompt, slugify, toCardFile } from './prompt.ts';
+import { cutAtWord, renderPrompt, slugify, toCardFile } from './prompt.ts';
 import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
 import { pickWork, stallReason } from './scheduler.ts';
 import { runTurn } from './turn.ts';
+import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 
 const PAUSING_NOTE = 'Pausing. Agents finish their current step first.';
@@ -39,6 +40,8 @@ export class Engine {
   private locks = new Map<string, FileLock>();
   /** Runs this process is planning right now, with a way to cancel the planner call. */
   private planning = new Map<string, AbortController>();
+  /** Planning calls in flight, so shutdown can wait until they have stopped writing. */
+  private planners = new Set<Promise<void>>();
   private wakers = new Map<string, () => void>();
   private pollMs: number;
   private shuttingDown = false;
@@ -77,6 +80,7 @@ export class Engine {
   }): Promise<Run> {
     const goal = input.task.trim();
     if (!goal) throw new Error('Describe the job first.');
+    const model = checkModel(input.model);
     this.providers.get(input.providerId); // validate early
     // Types and ranges are checked here for every caller; whether shell access may be
     // turned on is the caller's decision (it needs the user's consent on this machine).
@@ -85,10 +89,10 @@ export class Engine {
     const id = newRunId();
     const run = this.store.createRun({
       id,
-      title: goal.split('\n')[0].slice(0, 60),
+      title: cutAtWord(goal.split('\n')[0], 60),
       task: goal,
       providerId: input.providerId,
-      model: input.model ?? null,
+      model,
       workspace: join(this.home, 'runs', id),
       settings,
       status: 'planning',
@@ -96,7 +100,7 @@ export class Engine {
       owner: this.ownerId,
     });
     this.emit(run.id, 'run.created', { task: goal, providerId: run.providerId, ...(teamSize ? { teamSize } : {}) });
-    const planning = this.plan(run.id, teamSize);
+    const planning = this.track(this.plan(run.id, teamSize));
     if (input.wait === false) {
       planning.catch(() => undefined);
       return run;
@@ -123,13 +127,23 @@ export class Engine {
     this.emit(runId, 'run.status', { status: 'planning', note: 'Planning again' });
     const created = this.store.eventsAfter(runId, 0, 50).find((e) => e.type === 'run.created');
     const teamSize = typeof created?.data.teamSize === 'number' ? created.data.teamSize : undefined;
-    const planning = this.plan(runId, teamSize);
+    const planning = this.track(this.plan(runId, teamSize));
     if (opts.wait === false) {
       planning.catch(() => undefined);
       return this.store.getRun(runId)!;
     }
     await planning;
     return this.store.getRun(runId)!;
+  }
+
+  private track(p: Promise<void>): Promise<void> {
+    const settled = p.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.planners.add(settled);
+    void settled.finally(() => this.planners.delete(settled));
+    return p;
   }
 
   private async plan(runId: string, teamSize?: number) {
@@ -155,6 +169,8 @@ export class Engine {
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
       });
       if (!stillMine()) return;
+      // Stopped while the planner was answering (shutdown): don't build a team now.
+      if (ac.signal.aborted) throw new Error('Planning was stopped.');
       await this.applyPlan(runId, res.plan);
       for (const w of res.warnings) this.emit(runId, 'run.warning', { message: w });
       this.store.updateRun(runId, {
@@ -170,7 +186,7 @@ export class Engine {
       // (`replan`): nothing was built yet, so there is nothing to pause or resume.
       const msg = this.shuttingDown
         ? 'Orchez shut down before the team was planned. Plan it again, or start a new run.'
-        : `Planning failed: ${(err as Error).message}`;
+        : `Planning failed: ${scrubSecrets((err as Error).message)}`;
       this.store.updateRun(runId, { status: 'failed', statusNote: msg });
       this.emit(runId, 'run.status', { status: 'failed', note: msg });
       throw err;
@@ -255,6 +271,12 @@ export class Engine {
       throw new Error(`${before.name}'s job card was changed elsewhere since you opened it (now rev ${before.rev}). Reopen it to see the latest, then edit again.`);
     }
     if (patch.providerId) this.providers.get(patch.providerId);
+    patch = { ...patch };
+    if (patch.name !== undefined) {
+      patch.name = patch.name.trim();
+      if (!patch.name) throw new Error('Give the agent a name.');
+    }
+    if (patch.model !== undefined) patch.model = checkModel(patch.model);
     const changed = Object.entries(patch).filter(([k, v]) => v !== undefined && (before as unknown as Record<string, unknown>)[k] !== v);
     if (!changed.length) return before;
     const agent = this.store.updateAgent(runId, agentId, { ...patch, rev: before.rev + 1 });
@@ -394,7 +416,13 @@ export class Engine {
 
   postMessage(runId: string, input: { to: string; body: string; from?: string }) {
     this.mustRun(runId);
-    const msg = this.store.addMessage({ runId, from: input.from ?? 'user', to: input.to || 'all', body: input.body });
+    // A message to someone who isn't on the team would be stored and never read.
+    const to = input.to || 'all';
+    if (to !== 'all') {
+      const agent = this.store.getAgent(runId, to);
+      if (!agent || agent.status === 'removed') throw new Error(`There is no agent "${to}" on this team. Send it to everyone, or to one of the team.`);
+    }
+    const msg = this.store.addMessage({ runId, from: input.from ?? 'user', to, body: input.body });
     this.emit(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body });
     this.wake(runId);
     return msg;
@@ -539,14 +567,20 @@ export class Engine {
   }
 
   /** Stop every loop in this process (used on shutdown). Runs stay "running" so they resume next start. */
-  async shutdown() {
+  async shutdown(opts: { timeoutMs?: number } = {}) {
     this.shuttingDown = true;
     for (const ac of this.planning.values()) ac.abort();
     for (const [runId, m] of this.aborts) {
       for (const ac of m.values()) ac.abort();
       this.wake(runId);
     }
-    await Promise.allSettled([...this.loops.values()]);
+    // Planning started in the background (the daemon's createRun and replan) must have
+    // stopped too, or it could still be writing to git and the database after we return.
+    // A planner CLI gets its stop signal above; the wait is capped in case one ignores it.
+    let timer: NodeJS.Timeout | undefined;
+    const cap = new Promise<void>((res) => (timer = setTimeout(res, opts.timeoutMs ?? 15_000)));
+    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners]), cap])]);
+    clearTimeout(timer);
   }
 
   private wake(runId: string) {
@@ -570,8 +604,9 @@ export class Engine {
       interrupted = this.adopt(runId);
     } catch (err) {
       this.store.releaseLease(runId, this.ownerId);
-      this.store.updateRun(runId, { status: 'paused', statusNote: (err as Error).message });
-      this.emit(runId, 'run.status', { status: 'paused', reason: 'error', note: (err as Error).message });
+      const note = scrubSecrets((err as Error).message);
+      this.store.updateRun(runId, { status: 'paused', statusNote: note });
+      this.emit(runId, 'run.status', { status: 'paused', reason: 'error', note });
       return Promise.reject(err);
     }
     if (opts.recovered || interrupted.length) this.emit(runId, 'run.recovered', { interrupted });
@@ -720,4 +755,16 @@ export class Engine {
 /** A run can be planned again when planning failed before any team was written. */
 export function canReplan(run: Pick<Run, 'status'>, agentCount: number): boolean {
   return run.status === 'failed' && agentCount === 0;
+}
+
+/**
+ * A model name goes on a CLI's command line (`--model <name>`), so it may not look like an
+ * option, and it is kept to a sane length. Empty means "the provider's default".
+ */
+export function checkModel(model: string | null | undefined): string | null {
+  const m = model?.trim();
+  if (!m) return null;
+  if (m.length > 200) throw new Error('That model name is too long.');
+  if (m.startsWith('-') || /[\s\u0000-\u001f]/.test(m)) throw new Error(`"${m.slice(0, 60)}" is not a model name.`);
+  return m;
 }

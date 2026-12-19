@@ -48,7 +48,7 @@ export class AnthropicProvider extends ApiKeyProvider {
     });
   }
 
-  protected async call({ model, key, req, signal, timeoutMs, onText }: CallContext): Promise<CallResult> {
+  protected async call({ model, key, req, signal, timeoutMs, onText, alive }: CallContext): Promise<CallResult> {
     const fallbacks = this.env.ORCHEZ_ANTHROPIC_FALLBACKS?.toLowerCase() !== 'off';
     const stream = this.client(key, timeoutMs).beta.messages.stream(
       {
@@ -61,6 +61,7 @@ export class AnthropicProvider extends ApiKeyProvider {
       { signal },
     );
     for await (const ev of stream) {
+      alive();
       if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') onText(ev.delta.text);
     }
     const msg = await stream.finalMessage();

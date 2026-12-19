@@ -176,6 +176,8 @@ function subscriptionEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   delete env.ANTHROPIC_API_KEY;
   delete env.ANTHROPIC_AUTH_TOKEN;
+  // Another server would receive the subscription's sign-in; the Codex adapter drops OPENAI_BASE_URL for the same reason.
+  delete env.ANTHROPIC_BASE_URL;
   delete env.CLAUDE_CODE_SIMPLE;
   return env;
 }

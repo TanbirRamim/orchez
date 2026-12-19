@@ -328,3 +328,61 @@ test('a run whose planning failed can be planned again over the API; Start expla
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('the daemon sweeps job-card folders a killed daemon left in the temp folder when it starts', async () => {
+  const { utimesSync } = await import('node:fs');
+  const home = mkdtempSync(join(tmpdir(), 'orchez-sweep-home-'));
+  const tmp = mkdtempSync(join(tmpdir(), 'orchez-sweep-tmp-'));
+  const saved = process.env.TMPDIR;
+  process.env.TMPDIR = tmp;
+  const stale = join(tmp, 'orchez-card-left-by-kill9');
+  mkdirSync(stale);
+  writeFileSync(join(stale, 'system.md'), 'the whole job card');
+  const old = (Date.now() - 2 * 60 * 60_000) / 1000;
+  utimesSync(stale, old, old);
+  const d = await startDaemon({ home, port: 0, quiet: true, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]) });
+  try {
+    assert.equal(existsSync(stale), false);
+  } finally {
+    await d.close();
+    if (saved === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = saved;
+    rmSync(home, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('an agent can\'t be renamed to nothing, messages must go to someone on the team, and a model name can\'t look like an option', async () => {
+  const t = make();
+  try {
+    const run = await (await t.req('/api/runs', { method: 'POST', json: { task: 'make a game', providerId: 'mock', teamSize: 2 } })).json();
+    await until(() => t.store.getRun(run.id)!.status === 'draft');
+    const patch = (json: unknown) => t.req(`/api/runs/${run.id}/agents/builder`, { method: 'PATCH', json });
+    const err = async (res: Response, status: number, re: RegExp) => {
+      assert.equal(res.status, status);
+      assert.match((await res.json()).error, re);
+    };
+
+    await err(await patch({ name: '' }), 400, /Give the agent a name/);
+    await err(await patch({ name: '   ' }), 400, /Give the agent a name/);
+    assert.equal(t.store.getAgent(run.id, 'builder')!.name, 'Builder');
+    assert.equal((await (await patch({ name: '  Maker  ' })).json()).name, 'Maker', 'names are trimmed');
+
+    const msg = (to: string) => t.req(`/api/runs/${run.id}/messages`, { method: 'POST', json: { to, body: 'hello' } });
+    await err(await msg('ghost'), 400, /There is no agent "ghost" on this team/);
+    assert.equal((await msg('builder')).status, 201);
+    assert.equal((await msg('all')).status, 201);
+    assert.equal((await t.req(`/api/runs/${run.id}/agents/tester`, { method: 'DELETE' })).status, 200);
+    await err(await msg('tester'), 400, /no agent "tester" on this team/);
+    assert.ok(t.store.getMessages(run.id).every((m) => m.to === 'builder' || m.to === 'all'), 'nothing was stored for nobody');
+
+    await err(await patch({ model: '--dangerously-skip-permissions' }), 400, /is not a model name/);
+    await err(await patch({ model: 'x'.repeat(201) }), 400, /too long/);
+    await err(await patch({ model: 'sonnet --yolo' }), 400, /is not a model name/);
+    assert.equal(t.store.getAgent(run.id, 'builder')!.model, null);
+    assert.equal((await (await patch({ model: 'qwen2.5:7b' })).json()).model, 'qwen2.5:7b');
+    await err(await t.req('/api/runs', { method: 'POST', json: { task: 'x', providerId: 'mock', model: '-m' } }), 400, /is not a model name/);
+  } finally {
+    await t.done();
+  }
+});

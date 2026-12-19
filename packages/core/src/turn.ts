@@ -1,7 +1,8 @@
 import type { Agent, Run, Task, TaskStatus } from './types.ts';
 import type { Provider } from './providers/types.ts';
-import { ProviderError } from './providers/types.ts';
+import { ProviderError, canReadFiles } from './providers/types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
+import { scrubSecrets } from './providers/api/common.ts';
 import type { Store } from './store.ts';
 import { hostname } from 'node:os';
 import { isRecordedProcess, type Lock } from './lease.ts';
@@ -94,6 +95,9 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return ws.syncFromMain(agent.id);
     });
     const wt = ws.worktree(agent.id);
+    // Agents that can't open files themselves (chat models, Codex with its shell off) get
+    // the files' text in the briefing. A CLI agent's context is large, so it gets more of it.
+    const filesInBriefing = !canReadFiles(provider, run.settings.allowShell);
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -102,7 +106,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       tasks: store.getTasks(runId),
       agents: store.getAgents(runId),
       inbox: store.inbox(runId, agent.id, agent.inboxCursor),
-      workspace: ws.describe(wt, { withContents: provider.kind === 'chat', skip: ['.team/'] }),
+      workspace: ws.describe(wt, { withContents: filesInBriefing, maxChars: provider.kind === 'agentic' ? 100_000 : undefined, skip: ['.team/'] }),
       conflicts,
       previousSummary: statusBefore === 'todo' && task.note ? task.note : null,
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
@@ -110,7 +114,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     let result;
     try {
       result = await provider.run({
-        system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind)}`,
+        system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind, { filesInBriefing })}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
@@ -204,7 +208,8 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return;
     }
     const aborted = signal.aborted || err instanceof Removed;
-    const message = (err as Error).message;
+    // Whatever a provider or CLI said goes into the database; no key may go with it.
+    const message = scrubSecrets((err as Error).message);
     if (pick.kind !== 'review' && taskChanged()?.status === 'doing') {
       const back: TaskStatus = statusBefore === 'changes' ? 'changes' : 'todo';
       store.updateTask(runId, task.id, { status: back });

@@ -44,3 +44,9 @@ test('the Quick start begins with the clone, says how to get pnpm, and names the
   // pnpm 10 was checked from a fresh clone: install, the full test suite and pnpm start.
   assert.match(JSON.parse(read('package.json')).packageManager ?? '', /^pnpm@10\.\d+\.\d+$/);
 });
+
+test('the README is honest about Node versions: tested on 22 and 23, 24 not tried', () => {
+  const readme = read('README.md');
+  assert.doesNotMatch(readme, /Node 22, not 24/);
+  assert.match(readme, /Tested on Node 22 and 23\. Node 24 hasn't been tried\./);
+});

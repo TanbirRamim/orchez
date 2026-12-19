@@ -10,6 +10,7 @@ export * from './types.ts';
 export { ClaudeCliProvider, describeToolUse } from './claude-cli.ts';
 export { CodexCliProvider, explainCodexError, type CliProviderOptions } from './codex-cli.ts';
 export { AgyCliProvider, explainAgyError } from './agy-cli.ts';
+export { sweepTempDirs, TEMP_PREFIXES } from './cli-shared.ts';
 export { OllamaProvider } from './http.ts';
 export * from './api/index.ts';
 export { MockProvider, PLANNER_MARKER, type MockOptions } from './mock.ts';

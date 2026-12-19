@@ -151,7 +151,7 @@ export class OpenAIChatProvider extends ApiKeyProvider {
     });
   }
 
-  protected async call({ model, key, req, signal, timeoutMs, onText }: CallContext): Promise<CallResult> {
+  protected async call({ model, key, req, signal, timeoutMs, onText, alive }: CallContext): Promise<CallResult> {
     const limit = this.maxTokens ? (this.preset.id === 'openai' ? { max_completion_tokens: this.maxTokens } : { max_tokens: this.maxTokens }) : {};
     const stream = await this.client(key, timeoutMs).chat.completions.create(
       {
@@ -170,6 +170,7 @@ export class OpenAIChatProvider extends ApiKeyProvider {
     let finish: string | null = null;
     let usage: CallResult['usage'];
     for await (const chunk of stream) {
+      alive();
       // OpenRouter reports errors after a 200 as a chunk with `error` and finish_reason "error".
       const inlineError = (chunk as { error?: { code?: number | string; message?: string } }).error;
       if (inlineError) {

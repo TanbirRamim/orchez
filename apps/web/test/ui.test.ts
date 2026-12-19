@@ -261,7 +261,9 @@ test('a run can be deleted from the app, after a confirmation', { skip }, async 
   const run = await draftRun();
   await page.goto(`${base()}/#/run/${run.id}`);
   await page.until(`!!document.querySelector('[aria-label="More actions"]')`, 'the actions menu');
-  const listed = await page.until<number>(`document.querySelectorAll('.run-item').length`, 'the run list');
+  // goto only changes the hash, so the sidebar may still show the list from before this run was made.
+  // Count only once the new run is in it (it is the active item).
+  const listed = await page.until<number>(`!!document.querySelector('.run-item.active') && document.querySelectorAll('.run-item').length`, 'the new run in the sidebar');
   await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
   await page.click('Delete run');
   await sleep(200);

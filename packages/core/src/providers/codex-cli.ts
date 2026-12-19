@@ -19,7 +19,11 @@ import { combinedPrompt, envWithout, formatDuration, tail, withoutReport, withSc
  *   `read-only` for planner calls. Never `danger-full-access` or `--yolo`.
  * - `-c approval_policy="never"`: exec mode cannot answer approval prompts, so the model is
  *   told up front that it can't ask, instead of having requests rejected mid-turn.
- * - `-c features.shell_tool=false` unless shell access is allowed for the run.
+ * - `-c features.shell_tool=false` and `-c features.unified_exec=false` unless shell access is
+ *   allowed for the run. The second is insurance: `unified_exec` is a separate shell feature.
+ *   Codex has no file-reading tool besides its shell, so with shell off it can't open files;
+ *   `readsFiles` tells the engine to put the files' text in the briefing instead. Edits
+ *   still work, through Codex's `apply_patch` tool.
  * - `--ignore-user-config`: the person's MCP servers, profiles and model provider stay out of
  *   agent turns (the counterpart of Claude Code's `--safe-mode`). Codex still signs in from
  *   CODEX_HOME, exactly as the docs say.
@@ -73,6 +77,11 @@ export class CodexCliProvider implements Provider {
     this.killGraceMs = opts.killGraceMs ?? 3000;
   }
 
+  /** Codex reads files through its shell tool; with shell access off it has nothing to read them with. */
+  readsFiles({ allowShell }: { allowShell: boolean }): boolean {
+    return allowShell;
+  }
+
   async available(): Promise<ProviderAvailability> {
     const path = resolveBin(this.bin);
     if (!path) return { ok: false, state: 'not-installed', detail: 'Codex CLI is not installed.', setup: SETUP_INSTALL };
@@ -111,7 +120,7 @@ export class CodexCliProvider implements Provider {
       '-c',
       'approval_policy="never"',
     ];
-    if (req.textOnly || !req.allowShell) args.push('-c', 'features.shell_tool=false');
+    if (req.textOnly || !req.allowShell) args.push('-c', 'features.shell_tool=false', '-c', 'features.unified_exec=false');
     args.push('-C', cwd);
     if (req.model) args.push('-m', req.model);
     args.push('-');

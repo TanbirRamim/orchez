@@ -13,6 +13,7 @@ test('claude-cli: drives the CLI headless with isolation flags and never --bare'
   const log = join(dir, 'calls.jsonl');
   process.env.FAKE_CLAUDE_LOG = log;
   process.env.ANTHROPIC_API_KEY = 'sk-should-not-leak';
+  process.env.ANTHROPIC_BASE_URL = 'http://elsewhere.example';
   try {
     const p = new ClaudeCliProvider(FAKE);
     const acts: ProviderActivity[] = [];
@@ -35,11 +36,13 @@ test('claude-cli: drives the CLI headless with isolation flags and never --bare'
     assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Write,Edit,Glob,Grep');
     assert.equal(call.stdin, 'BRIEFING');
     assert.equal(call.apiKey, null, 'API key must not reach the subscription CLI');
+    assert.equal(call.baseUrl, null, 'the subscription sign-in must not be sent to another server');
     assert.ok(acts.some((a) => a.summary === 'Wrote hello.txt'));
     assert.ok(acts.some((a) => a.kind === 'text' && a.summary === 'All set.'));
   } finally {
     delete process.env.FAKE_CLAUDE_LOG;
     delete process.env.ANTHROPIC_API_KEY;
+    delete process.env.ANTHROPIC_BASE_URL;
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -6,7 +6,7 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
-import { Engine, SettingsError, Store, UnsafePathError, Workspace, dbPath, defaultRegistry, orchezHome, validateSettings, validateTeamSize, type ProviderRegistry } from '@orchez/core';
+import { Engine, SettingsError, Store, UnsafePathError, Workspace, dbPath, defaultRegistry, orchezHome, sweepTempDirs, validateSettings, validateTeamSize, type ProviderRegistry } from '@orchez/core';
 
 export const DEFAULT_PORT = 4317;
 
@@ -191,7 +191,7 @@ export function createApp(engine: Engine, opts: AppOptions = {}) {
       role: str(b.role, 'role', { optional: true, max: 300 }),
       prompt: str(b.prompt, 'prompt', { optional: true, max: 50_000 }),
       providerId: b.providerId === null ? null : str(b.providerId, 'providerId', { optional: true }),
-      model: b.model === null ? null : str(b.model, 'model', { optional: true }),
+      model: b.model === null ? null : str(b.model, 'model', { optional: true, max: 200 }),
     };
     if (b.rev !== undefined && (typeof b.rev !== 'number' || !Number.isInteger(b.rev))) throw new HttpError(400, '"rev" must be a whole number.');
     return c.json(await engine.updateAgent(run(c).id, c.req.param('agentId')!, patch as never, { expectRev: b.rev as number | undefined }));
@@ -332,6 +332,8 @@ export async function startDaemon(
     s.on('error', rej);
   });
   const bound = server.address() as { address: string; port: number };
+  // Job-card and planner folders left in the temp folder by a daemon that was killed.
+  sweepTempDirs();
   const resumed = engine.recover();
   // Keep sweeping: a run whose owner was on another machine, or hung without dying,
   // becomes recoverable once its heartbeat goes stale.

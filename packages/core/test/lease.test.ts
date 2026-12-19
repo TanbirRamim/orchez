@@ -3,8 +3,8 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { Engine, MockProvider, ProviderRegistry, type Provider, type ProviderRequest } from '../src/index.ts';
+import { spawn, spawnSync } from 'node:child_process';
+import { Engine, MockProvider, ProviderRegistry, isRecordedProcess, parseProcStat, processStartedAt, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -193,5 +193,91 @@ test('the git lock is shared between lock objects (processes) and a lock left by
     assert.equal(got, 'took it');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('without `ps` on the PATH (slim Linux images), checking a recorded process does not throw', () => {
+  // Used to fail with "Cannot read properties of undefined (reading 'trim')", which then
+  // showed up as the pause note on every resume.
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
+  const old = process.env.PATH;
+  process.env.PATH = '/nonexistent';
+  try {
+    const started = processStartedAt(child.pid!);
+    const rec = { pid: child.pid!, host: hostname(), startedAt: Date.now() };
+    if (existsSync('/proc/stat')) {
+      // Linux reads the start time from /proc instead, so the process is still recognised.
+      assert.ok(started !== null && Math.abs(started - Date.now()) < 10_000, String(started));
+      assert.equal(isRecordedProcess(rec), true);
+    } else {
+      // Nowhere to read it from: unknown, so never treated as ours (and never killed).
+      assert.equal(started, null);
+      assert.equal(isRecordedProcess(rec), false);
+    }
+  } finally {
+    process.env.PATH = old;
+    child.kill('SIGKILL');
+  }
+});
+
+test('the start time in /proc/<pid>/stat is read from field 22, even with spaces and parentheses in the name', () => {
+  const stat = '4321 (my (odd) name) S 1 4321 4321 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 1 0 12345 1000 50';
+  assert.equal(parseProcStat(stat, 1_700_000_000), 1_700_000_000_000 + 123_450);
+  assert.equal(parseProcStat('garbage', 1_700_000_000), null);
+});
+
+test('shutdown waits for planning started in the background, so nothing writes to the run after it returns', async () => {
+  // A planner that takes a while to give up after being told to stop (a CLI finishing its
+  // last write). Shutdown used to return at once, and cleanup then raced git (ENOTEMPTY).
+  let finished = false;
+  let called = false;
+  const slowPlanner: Provider = {
+    id: 'slow-planner', label: 'slow planner', kind: 'chat', billing: 'none', defaultModel: null,
+    available: async () => ({ ok: true, detail: '' }),
+    run: async (req) => {
+      called = true;
+      await sleep(400); // ignores req.signal on purpose
+      finished = true;
+      return new MockProvider().run(req);
+    },
+  };
+  const t = setup({ extra: [slowPlanner] });
+  let cleaned = false;
+  try {
+    const run = await t.engine.createRun({ task: 'make a game', providerId: 'slow-planner', wait: false });
+    for (let i = 0; i < 100 && !called; i++) await sleep(10);
+    assert.ok(called, 'the planner was called');
+    await t.engine.shutdown();
+    assert.equal(finished, true, 'shutdown returned before the planner had stopped');
+    const r = t.store.getRun(run.id)!;
+    assert.equal(r.status, 'failed');
+    assert.match(r.statusNote ?? '', /shut down before the team was planned/);
+    assert.equal(t.store.getAgents(run.id).length, 0, 'a plan that arrives after shutdown is not applied');
+    const eventsAtShutdown = t.store.eventsAfter(run.id, 0, 10_000).length;
+    await sleep(200);
+    assert.equal(t.store.eventsAfter(run.id, 0, 10_000).length, eventsAtShutdown, 'nothing happens after shutdown returned');
+    await t.cleanup(); // closes the store and removes the folder; must not race anything
+    cleaned = true;
+  } finally {
+    if (!cleaned) await t.cleanup().catch(() => undefined);
+  }
+});
+
+test('shutdown does not wait forever for a planner that never stops', async () => {
+  const stuck: Provider = {
+    id: 'stuck', label: 'stuck', kind: 'chat', billing: 'none', defaultModel: null,
+    available: async () => ({ ok: true, detail: '' }),
+    // Gives up only long after the cap (a CLI that ignores its stop signal for a while).
+    run: () => new Promise((_res, rej) => setTimeout(() => rej(new Error('gave up')), 1500)),
+  };
+  const t = setup({ extra: [stuck] });
+  try {
+    await t.engine.createRun({ task: 'x', providerId: 'stuck', wait: false });
+    await sleep(100);
+    const started = Date.now();
+    await t.engine.shutdown({ timeoutMs: 300 });
+    assert.ok(Date.now() - started < 2000);
+  } finally {
+    await t.cleanup();
   }
 });
