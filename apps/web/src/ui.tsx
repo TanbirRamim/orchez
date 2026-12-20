@@ -496,6 +496,15 @@ export function Menu({
       cancelAnimationFrame(raf);
     };
   }, [open, setOpen]);
+  // An item that changes under the focus (a confirmation timing out, an action disabling it)
+  // can drop focus to the page; put it back on the menu so the keys keep working.
+  useEffect(() => {
+    if (!open || !wrap.current) return;
+    const a = document.activeElement as HTMLElement | null;
+    if (a && a !== document.body && wrap.current.contains(a) && !(a as HTMLButtonElement).disabled) return;
+    if (a && a !== document.body && !wrap.current.contains(a)) return;
+    wrap.current.querySelector<HTMLElement>('[role^="menuitem"]:not([disabled])')?.focus();
+  });
   const onKey = (e: ReactKeyboardEvent) => {
     if (!open) return;
     const els = [...(wrap.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])') ?? [])];
@@ -549,7 +558,8 @@ export function Menu({
               <div key={i} className="menu-sep" role="separator" />
             ) : (
               <button
-                key={it.label}
+                // by position, not label: a confirm step that relabels or disables the item must not unmount the focused button
+                key={i}
                 type="button"
                 role={it.checked === undefined ? 'menuitem' : 'menuitemradio'}
                 aria-checked={it.checked}

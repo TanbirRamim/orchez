@@ -809,6 +809,14 @@ afterEach(async () => {
   if (page) await unfault().catch(() => undefined);
 });
 const calls = (re: string) => page.eval<number>(`(window.__calls ?? []).filter((c) => new RegExp(${JSON.stringify(re)}).test(c)).length`);
+/** Wait for something on the daemon's side (the page has its own `page.until`). */
+async function until(check: () => boolean, what: string, ms = 8000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+}
 const toastSays = (text: string) => `[...document.querySelectorAll('.toast-msg')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`;
 const enabledButton = (text: string) => `!![...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled)`;
 const menuItem = (text: string) => `[...document.querySelectorAll('[role^=menuitem]')].find((b) => b.textContent.includes(${JSON.stringify(text)}))`;
@@ -834,6 +842,7 @@ test('offline, the page asks the daemon once every few seconds, not twice, and c
 test('the open file preview is fetched again only when that file changes, not on every event', { skip }, async () => {
   const run = await draftRun('mock', 2);
   await daemon.engine.start(run.id);
+  await daemon.engine.waitForLoop(run.id);
   await page.goto(`${base()}/#/run/${run.id}`);
   await page.click('Result');
   const label = await page.until<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md'))?.textContent.trim()`, 'the file list');
@@ -886,7 +895,7 @@ test('Delete is disabled while another action is on its way', { skip }, async ()
   assert.equal(disabled, 'true', 'Delete waits for the start to finish');
   await page.press('Escape');
   await unfault();
-  await page.until(`document.querySelector('.pill')?.textContent.trim() !== 'Draft'`, 'the run to start');
+  await until(() => daemon.engine.store.getRun(run.id)!.status !== 'draft', 'the run to start');
   await daemon.engine.waitForLoop(run.id);
 });
 
@@ -959,8 +968,8 @@ test('if the daemon goes away in the middle of an action, the app says so and re
   await page.until(`document.querySelector('.conn')?.textContent.includes('Running on this computer')`, 'the connection to come back', 8000);
   await page.until(enabledButton('Start the team'), 'Start to work again');
   await page.click('Start the team');
+  await until(() => daemon.engine.store.getRun(run.id)!.status !== 'draft', 'the run to start');
   await daemon.engine.waitForLoop(run.id);
-  await page.until(`document.querySelector('.pill')?.textContent.trim() !== 'Draft'`, 'the run to start');
 });
 
 test('when an answer, a delete or a budget change fails, the app says why and keeps what was typed', { skip }, async () => {
@@ -1044,4 +1053,52 @@ test('design: Orchez lines are quiet one-liners, the phone shows a picked file n
   } finally {
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   }
+});
+
+test('review fixes: a menu keeps focus when its confirmation times out, a half-written job survives J/K, and a send keeps what was typed meanwhile', { skip }, async () => {
+  const store = daemon.engine.store;
+  // 1. "Click again to delete" times out while the menu is open: focus stays in the menu
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('[aria-label="More actions"]')`, 'the actions menu');
+  await page.eval(`document.querySelector('[aria-label="More actions"]').focus()`);
+  await page.press('ArrowDown');
+  await page.until(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'focus in the menu');
+  await page.eval(`(${menuItem('Delete run')}).focus()`);
+  await page.eval(`document.activeElement.click()`);
+  await page.until(`document.activeElement?.textContent.includes('Click again to delete')`, 'the confirmation, focused');
+  await sleep(4500);
+  assert.ok(await page.eval(`!!${menuItem('Delete run')}`), 'the confirmation timed out');
+  assert.equal(await page.eval(`document.activeElement?.closest('[role=menu]') ? 'menu' : document.activeElement?.tagName`), 'menu', 'focus is still in the menu');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('[role=menu]')`, 'Escape to close the menu');
+  // 2. a half-written job survives J (to a run) and coming back
+  await page.goto(`${base()}/#/new`);
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'the new-job screen');
+  await page.eval(setField('[aria-label="Job description"]', 'Make a pomodoro timer with a'));
+  await page.eval(`document.activeElement.blur()`);
+  await page.press('j');
+  await page.until(`location.hash.startsWith('#/run/')`, 'J to open a run');
+  await page.press('c');
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'C back to a new job');
+  assert.equal(await page.eval(`document.querySelector('[aria-label="Job description"]').value`), 'Make a pomodoro timer with a');
+  await page.eval(setField('[aria-label="Job description"]', ''));
+  // 3. what is typed while a message is on its way stays in the box
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the composer');
+  await fault([{ method: 'POST', path: '/messages$', hold: true }]);
+  await page.eval(setField('.composer-input', 'First note'));
+  await page.eval(`document.querySelector('.send-btn').click()`);
+  await page.until(`(window.__held ?? []).length === 1`, 'the send to be on its way');
+  await page.eval(setField('.composer-input', 'Second note'));
+  // hiding and showing the panel mid-send must not allow a second send
+  await page.eval(`document.querySelector('[aria-label="Hide activity panel"]').click()`);
+  await page.eval(`document.querySelector('[aria-label="Activity panel"]').click()`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the panel back');
+  assert.ok(await page.eval(`document.querySelector('.send-btn').disabled`), 'Send waits for the first message');
+  await unfault();
+  await until(() => store.getMessages(run.id).length === 1, 'the first message');
+  await page.until(`document.querySelector('.composer-input').value === 'Second note'`, 'the new text to stay');
+  assert.equal(store.getMessages(run.id)[0].body, 'First note');
 });

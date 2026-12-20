@@ -351,8 +351,7 @@ export class Workspace {
     return true;
   }
 
-  /** The result folder's files for the app: no .git, no .team/, no links. */
-  /** The result's files, with size and last change, so a window can tell when one changed. */
+  /** The result folder's files for the app (no .git, no .team/, no links), with size and last change, so a window can tell when one changed. */
   listResult(limit = 2000): { path: string; size: number; mtime: number }[] {
     const out: { path: string; size: number; mtime: number }[] = [];
     const walk = (d: string) => {

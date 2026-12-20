@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react';
 import { ArrowDown, ArrowUp, CircleCheck, CircleX, MessageSquare, PanelRightClose, TriangleExclamationPoint } from 'lucide-react';
 import type { RunEvent, RunSnapshot } from '@orchez/core/types';
 import { describeEvent, type DescribedEvent } from '@orchez/core/describe';
@@ -15,6 +15,8 @@ const LONG = 200;
 export interface Draft {
   to: string;
   text: string;
+  /** A send is on its way: kept with the draft, so a remounted feed can't send it twice. */
+  sending?: boolean;
 }
 
 function ToneIcon({ tone }: { tone: DescribedEvent['tone'] }) {
@@ -41,17 +43,16 @@ export function ActivityFeed({
   toast: Toast;
   composerRef?: RefObject<HTMLInputElement | null>;
   draft: Draft;
-  onDraft: (d: Draft) => void;
+  onDraft: Dispatch<SetStateAction<Draft>>;
   /** Shown as a tab of the run screen (narrow windows) instead of a side panel. */
   asTab?: boolean;
   onHide?: () => void;
 }) {
   const { run, agents } = snap;
   const [details, setDetails] = useState(false);
-  const { to, text } = draft;
-  const setTo = (v: string) => onDraft({ ...draft, to: v });
-  const setText = (v: string) => onDraft({ ...draft, text: v });
-  const [sending, setSending] = useState(false);
+  const { to, text, sending = false } = draft;
+  const setTo = (v: string) => onDraft((d) => ({ ...d, to: v }));
+  const setText = (v: string) => onDraft((d) => ({ ...d, text: v }));
   const [unseen, setUnseen] = useState(0);
   const [open, setOpen] = useState<Set<number>>(() => new Set());
   const scroller = useRef<HTMLDivElement>(null);
@@ -86,16 +87,17 @@ export function ActivityFeed({
   };
 
   const send = async () => {
-    if (!text.trim() || sending) return;
-    setSending(true);
+    const body = text.trim();
+    if (!body || sending) return;
+    onDraft((d) => ({ ...d, sending: true }));
     try {
-      await api.message(run.id, { to, body: text.trim() });
-      onDraft({ to, text: '' });
+      await api.message(run.id, { to, body });
+      // Clear only what was sent: anything typed (or a new recipient picked) meanwhile stays.
+      onDraft((d) => ({ ...d, sending: false, text: d.text.trim() === body ? '' : d.text }));
       toBottom();
     } catch (e) {
+      onDraft((d) => ({ ...d, sending: false }));
       toast((e as Error).message, 'error');
-    } finally {
-      setSending(false);
     }
   };
 

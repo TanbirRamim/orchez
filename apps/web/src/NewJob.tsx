@@ -14,6 +14,7 @@ const EXAMPLES: { label: string; task: string }[] = [
 
 /** The daemon refuses longer job descriptions; say so before it does. */
 const MAX_TASK = 20_000;
+const DRAFT_KEY = 'orchez-new-job';
 
 const BILLING: Record<ProviderInfo['billing'], string> = {
   'subscription-cli': 'Your subscription',
@@ -151,7 +152,22 @@ export function NewJob({
   /** Reload the provider list, e.g. after the person installed a CLI or signed in. */
   onProvidersChanged: () => Promise<void>;
 }) {
-  const [task, setTask] = useState('');
+  // The description outlives the screen (J/K or a click on a run leaves it), for this tab's session.
+  const [task, setTask] = useState(() => {
+    try {
+      return sessionStorage.getItem(DRAFT_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  useEffect(() => {
+    try {
+      if (task) sessionStorage.setItem(DRAFT_KEY, task);
+      else sessionStorage.removeItem(DRAFT_KEY);
+    } catch {
+      // private mode: kept while the screen is open
+    }
+  }, [task]);
   const [shell, setShell] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const [providerId, setProviderId] = useState('');
@@ -200,15 +216,19 @@ export function NewJob({
       ...(shell ? { allowShell: true } : {}),
     };
     try {
-      onCreated(
-        await api.createRun({
-          task: task.trim(),
-          providerId,
-          model: showModel && model.trim() ? model.trim() : undefined,
-          teamSize: size ? Number(size) : undefined,
-          settings,
-        }),
-      );
+      const run = await api.createRun({
+        task: task.trim(),
+        providerId,
+        model: showModel && model.trim() ? model.trim() : undefined,
+        teamSize: size ? Number(size) : undefined,
+        settings,
+      });
+      try {
+        sessionStorage.removeItem(DRAFT_KEY);
+      } catch {
+        // nothing kept
+      }
+      onCreated(run);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
