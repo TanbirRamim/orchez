@@ -106,6 +106,7 @@ export class MockProvider implements Provider {
       description: 'Confirm everything fits together.',
       assignee: reviewer,
       reviewer: null,
+      check: true,
       dependsOn: plan.tasks.map((_, i) => i + 1),
     });
     return 'Here is the team.\n```json\n' + JSON.stringify(plan, null, 2) + '\n```';
@@ -127,6 +128,7 @@ export class MockProvider implements Provider {
         status: 'done',
         summary: approve ? `${taskId} looks good.` : `${taskId} needs one more pass.`,
         review: approve ? { verdict: 'approve', notes: 'Looks complete.' } : { verdict: 'changes', notes: 'Add a short summary line at the end.' },
+        verified: { method: 'read', how: `Read ${path}.` },
       };
       return `Reviewed ${path}.\n<report>\n${JSON.stringify(report)}\n</report>`;
     }

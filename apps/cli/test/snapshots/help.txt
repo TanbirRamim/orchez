@@ -11,6 +11,7 @@ Watch:
   runs          List runs, newest first
   status        Show a run's team and task board
   log           Show a run's activity feed
+  open          Open a run's web page in your browser
   card          Show an agent's job card
 
 Steer:

@@ -4,12 +4,12 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AnthropicProvider, Engine, MockProvider, ProviderRegistry, Store, type RunEvent } from '@orchez/core';
-import { createApp, startDaemon } from '../src/server.ts';
+import { SiteServers, createApp, startDaemon } from '../src/server.ts';
 
 function make(opts: Parameters<typeof createApp>[1] = {}) {
   const home = mkdtempSync(join(tmpdir(), 'orchez-api-'));
   const store = new Store(join(home, 'state.db'));
-  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), new AnthropicProvider({ env: {} })]), home, pollMs: 20 });
+  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), new AnthropicProvider({ env: {} })]), home, pollMs: 20, renderer: null });
   const app = createApp(engine, opts);
   const req = (path: string, init: RequestInit & { json?: unknown } = {}) => {
     const headers: Record<string, string> = { host: 'localhost:4317', ...(init.headers as Record<string, string>) };
@@ -49,6 +49,42 @@ test('create, edit, start and finish a run over the API', async () => {
     assert.equal(started.status, 'running');
     await until(() => t.store.getRun(run.id)!.status === 'done');
   } finally {
+    await t.done();
+  }
+});
+
+test('the finish over the API: what was checked, the page, and a read-only server for it', async () => {
+  const sites = new SiteServers();
+  const t = make({ sites });
+  try {
+    const run = await (await t.req('/api/runs', { method: 'POST', json: { task: 'make a page', providerId: 'mock', teamSize: 2, settings: { maxTurns: 40 } } })).json();
+    await until(() => t.store.getRun(run.id)!.status === 'draft');
+    // no page yet
+    assert.equal((await t.req(`/api/runs/${run.id}/site`, { method: 'POST' })).status, 404);
+    await t.req(`/api/runs/${run.id}/start`, { method: 'POST' });
+    await until(() => t.store.getRun(run.id)!.status === 'done', 15_000);
+    const report = await (await t.req(`/api/runs/${run.id}/report`)).json();
+    assert.equal(report.tested, false);
+    assert.equal(report.page, null);
+    assert.deepEqual(report.abilities, { checksRunCode: 'none', workRunsCode: 'none', pageCheck: false });
+    assert.equal((await (await t.req(`/api/runs/${run.id}`)).json()).run.tested, false);
+
+    // a page in the result gets its own server on 127.0.0.1, separate from the app
+    writeFileSync(join(run.workspace, 'main', 'index.html'), '<h1>hi</h1>');
+    const site = await (await t.req(`/api/runs/${run.id}/site`, { method: 'POST' })).json();
+    assert.equal(site.page, 'index.html');
+    assert.match(site.url, /^http:\/\/127\.0\.0\.1:\d+\/index\.html$/);
+    assert.notEqual(new URL(site.url).port, '4317');
+    assert.equal(await (await fetch(site.url)).text(), '<h1>hi</h1>');
+    assert.equal((await fetch(new URL('/.git/config', site.url))).status, 404);
+    // the same run reuses its server; deleting the run closes it
+    assert.equal((await (await t.req(`/api/runs/${run.id}/site`, { method: 'POST' })).json()).url, site.url);
+    await t.req(`/api/runs/${run.id}`, { method: 'DELETE' });
+    await assert.rejects(fetch(site.url));
+    // the endpoint is a write: a page on another site can't trigger it
+    assert.equal((await t.req(`/api/runs/${run.id}/site`, { method: 'POST', headers: { 'x-orchez': '' } })).status, 403);
+  } finally {
+    await sites.close();
     await t.done();
   }
 });
@@ -114,7 +150,7 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
   try {
     // A run left "running" by a crashed process.
     const store = new Store(join(home, 'state.db'));
-    const pre = new Engine({ store, providers, home });
+    const pre = new Engine({ store, providers, home, renderer: null });
     const run = await pre.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
     store.updateRun(run.id, { status: 'running' });
     store.close();
@@ -135,7 +171,7 @@ test('run settings are validated: wrong types, out-of-range values and unknown k
   const t = make();
   try {
     const post = (settings: unknown, extra: Record<string, unknown> = {}) => t.req('/api/runs', { method: 'POST', json: { task: 'x', providerId: 'mock', settings, ...extra } });
-    for (const bad of [{ maxTurns: 'lots' }, { parallel: 500 }, { agentMaxSteps: -1 }, { maxFixCycles: 1.5 }, { maxTurns: null }, { bogus: 1 }, 'nope', [1]]) {
+    for (const bad of [{ maxTurns: 'lots' }, { parallel: 500 }, { agentMaxSteps: -1 }, { maxFixCycles: 1.5 }, { maxTurns: null }, { verify: 'yes' }, { bogus: 1 }, 'nope', [1]]) {
       const r = await post(bad);
       assert.equal(r.status, 400, JSON.stringify(bad));
       assert.ok((await r.json()).error);
@@ -145,7 +181,7 @@ test('run settings are validated: wrong types, out-of-range values and unknown k
     const ok = await post({ maxTurns: 10, parallel: 3, agentMaxSteps: 20, maxFixCycles: 1 }, { teamSize: 2 });
     assert.equal(ok.status, 202);
     const run = await ok.json();
-    assert.deepEqual(run.settings, { maxTurns: 10, maxFixCycles: 1, parallel: 3, agentMaxSteps: 20, allowShell: false });
+    assert.deepEqual(run.settings, { maxTurns: 10, maxFixCycles: 1, parallel: 3, agentMaxSteps: 20, allowShell: false, verify: true });
     await until(() => t.store.getRun(run.id)!.status === 'draft');
     const patch = await t.req(`/api/runs/${run.id}`, { method: 'PATCH', json: { settings: { maxFixCycles: 'abc' } } });
     assert.equal(patch.status, 400);
@@ -193,7 +229,7 @@ test('a finished run can be deleted with its folder; a running one cannot', asyn
   const slowMock = new MockProvider({ id: 'slow', latencyMs: 300 });
   const home = mkdtempSync(join(tmpdir(), 'orchez-api-'));
   const store = new Store(join(home, 'state.db'));
-  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), slowMock]), home, pollMs: 20 });
+  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), slowMock]), home, pollMs: 20, renderer: null });
   const app = createApp(engine);
   const req = (path: string, method = 'GET') => app.request(path, { method, headers: { host: 'localhost:4317', ...(method !== 'GET' ? { 'x-orchez': '1' } : {}) } });
   try {
@@ -308,7 +344,7 @@ test('Test connection: reports a missing key without failing, 404 for unknown pr
 test('a run whose planning failed can be planned again over the API; Start explains why it cannot run', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-api-'));
   const store = new Store(join(home, 'state.db'));
-  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0, failOnCalls: [1] })]), home, pollMs: 20 });
+  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0, failOnCalls: [1] })]), home, pollMs: 20, renderer: null });
   const app = createApp(engine);
   const req = (path: string, method = 'GET') => app.request(path, { method, headers: { host: 'localhost:4317', ...(method !== 'GET' ? { 'x-orchez': '1' } : {}) } });
   try {

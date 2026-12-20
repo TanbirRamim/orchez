@@ -6,7 +6,24 @@ import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
-import { Engine, SettingsError, Store, UnsafePathError, Workspace, dbPath, defaultRegistry, orchezHome, sweepTempDirs, validateSettings, validateTeamSize, type ProviderRegistry } from '@orchez/core';
+import {
+  Engine,
+  SettingsError,
+  Store,
+  UnsafePathError,
+  Workspace,
+  dbPath,
+  defaultRegistry,
+  findEntryPage,
+  orchezHome,
+  runReport,
+  startSiteServer,
+  sweepTempDirs,
+  validateSettings,
+  validateTeamSize,
+  type ProviderRegistry,
+  type SiteServer,
+} from '@orchez/core';
 
 export const DEFAULT_PORT = 4317;
 
@@ -36,6 +53,12 @@ const str = (v: unknown, field: string, opts: { optional?: boolean; max?: number
   }
   if (typeof v !== 'string') throw new HttpError(400, `"${field}" must be text.`);
   if (opts.max && v.length > opts.max) throw new HttpError(400, `"${field}" is too long.`);
+  return v;
+};
+
+const taskKind = (v: unknown): 'work' | 'check' | undefined => {
+  if (v === undefined || v === null) return undefined;
+  if (v !== 'work' && v !== 'check') throw new HttpError(400, '"kind" must be "work" or "check".');
   return v;
 };
 
@@ -70,9 +93,38 @@ export function openFolder(path: string): Promise<void> {
   });
 }
 
-export function createApp(engine: Engine, opts: AppOptions = {}) {
+/**
+ * "Open the page": each run's result folder gets its own read-only server on 127.0.0.1 with
+ * its own port, started on first use. A page is never same-origin with the app or with
+ * another run's page.
+ */
+export class SiteServers {
+  private servers = new Map<string, Promise<SiteServer>>();
+
+  open(runId: string, folder: string): Promise<SiteServer> {
+    let s = this.servers.get(runId);
+    if (!s) {
+      s = startSiteServer(folder);
+      s.catch(() => this.servers.delete(runId));
+      this.servers.set(runId, s);
+    }
+    return s;
+  }
+
+  async close(runId?: string) {
+    const ids = runId ? [runId] : [...this.servers.keys()];
+    for (const id of ids) {
+      const s = this.servers.get(id);
+      this.servers.delete(id);
+      await s?.then((x) => x.close()).catch(() => undefined);
+    }
+  }
+}
+
+export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServers } = {}) {
   const app = new Hono();
   const { store } = engine;
+  const sites = opts.sites ?? new SiteServers();
 
   app.use('*', async (c, next) => {
     const host = (c.req.header('host') ?? '').replace(/:\d+$/, '');
@@ -150,7 +202,33 @@ export function createApp(engine: Engine, opts: AppOptions = {}) {
     return c.json(store.getRun(r.id));
   });
 
-  app.delete('/api/runs/:id', (c) => c.json({ ok: true, ...engine.deleteRun(run(c).id) }));
+  app.delete('/api/runs/:id', async (c) => {
+    const id = run(c).id;
+    const r = engine.deleteRun(id);
+    await sites.close(id);
+    return c.json({ ok: true, ...r });
+  });
+
+  /**
+   * The honest finish: what was checked and how, what wasn't, what the team asks of you,
+   * whether there is a page to open, and what the agents of this run can do.
+   */
+  app.get('/api/runs/:id/report', (c) => {
+    const r = run(c);
+    const ws = new Workspace(r.workspace);
+    const page = existsSync(ws.repo) ? findEntryPage(ws.repo, ws.listResult().map((f) => f.path)) : null;
+    const abilities = engine.providers.has(r.providerId) ? engine.abilities(engine.providers.get(r.providerId), r.settings) : null;
+    return c.json({ ...runReport(store, r.id), page, abilities });
+  });
+
+  app.post('/api/runs/:id/site', async (c) => {
+    const r = run(c);
+    const ws = new Workspace(r.workspace);
+    const page = existsSync(ws.repo) ? findEntryPage(ws.repo, ws.listResult().map((f) => f.path)) : null;
+    if (!page) throw new HttpError(404, "There's no web page in the result yet.");
+    const site = await sites.open(r.id, ws.repo);
+    return c.json({ url: `${site.origin}${page.split('/').map(encodeURIComponent).join('/')}`, page });
+  });
 
   // The result: a file list, a text preview, and "open the folder" for people who don't use a terminal.
   app.get('/api/runs/:id/files', (c) => c.json(new Workspace(run(c).workspace).listResult()));
@@ -208,6 +286,7 @@ export function createApp(engine: Engine, opts: AppOptions = {}) {
       engine.addTask(run(c).id, {
         title: str(b.title, 'title', { max: 200 })!,
         description: str(b.description, 'description', { optional: true, max: 5000 }),
+        kind: taskKind(b.kind),
         assignee: str(b.assignee, 'assignee', { optional: true }) ?? null,
         reviewer: str(b.reviewer, 'reviewer', { optional: true }) ?? null,
       }),
@@ -331,7 +410,8 @@ export async function startDaemon(
   const store = new Store(dbPath(home));
   const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
   const webDist = resolve(dirname(fileURLToPath(import.meta.url)), '../../web/dist');
-  const app = createApp(engine, { webDist, allowShell: opts.allowShell, opener: opts.opener });
+  const sites = new SiteServers();
+  const app = createApp(engine, { webDist, allowShell: opts.allowShell, opener: opts.opener, sites });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
@@ -362,6 +442,7 @@ export async function startDaemon(
     engine,
     close: async () => {
       clearInterval(sweep);
+      await sites.close();
       await engine.shutdown();
       await new Promise<void>((res) => server.close(() => res()));
       store.close();

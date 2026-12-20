@@ -109,7 +109,7 @@ export function App() {
           {runs?.length === 0 && <div className="side-label">Nothing yet.</div>}
           {runs?.map((r) => (
             <button key={r.id} className={`run-item${r.id === runId ? ' active' : ''}`} onClick={() => open(r.id)} title={r.task}>
-              <span className={`dot ${runDotTone(r.status)}${r.status === 'running' ? ' live' : ''}`} />
+              <span className={`dot ${runDotTone(r)}${r.status === 'running' ? ' live' : ''}`} />
               <span className="run-item-title">{r.title}</span>
             </button>
           ))}

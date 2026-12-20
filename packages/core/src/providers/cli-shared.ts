@@ -1,6 +1,7 @@
-import { lstatSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isPrivate, makeTempDir, tempRootCandidates } from '../temp.ts';
 
 /**
  * Helpers shared by the subscription CLI adapters (Codex, Antigravity).
@@ -20,7 +21,7 @@ export function envWithout(names: string[]): NodeJS.ProcessEnv {
  * must not be wherever the daemon happens to run, so they get an empty throwaway folder.
  */
 export function withScratchDir<T>(prefix: string, use: (dir: string) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), prefix));
+  const dir = makeTempDir(prefix);
   return use(dir).finally(() => rmSync(dir, { recursive: true, force: true }));
 }
 
@@ -51,10 +52,10 @@ export function tail(text: string, lines = 3): string {
 }
 
 /**
- * Prefixes of the folders the CLI adapters make in the temp folder: the Claude Code job
- * card (0700, holding the full card) and the planners' throwaway working folders.
+ * Prefixes of the folders Orchez makes in its private temp folder: the Claude Code job
+ * card (holding the full card), the planners' throwaway working folders and Chrome profiles.
  */
-export const TEMP_PREFIXES = ['orchez-card-', 'orchez-codex-', 'orchez-agy-'];
+export const TEMP_PREFIXES = ['orchez-card-', 'orchez-codex-', 'orchez-agy-', 'orchez-chrome-'];
 
 /**
  * Remove folders a turn left behind in the temp folder because its process was killed
@@ -64,7 +65,12 @@ export const TEMP_PREFIXES = ['orchez-card-', 'orchez-codex-', 'orchez-agy-'];
  * Returns the names removed.
  */
 export function sweepTempDirs(opts: { olderThanMs?: number; dir?: string; now?: number } = {}): string[] {
-  const dir = opts.dir ?? tmpdir();
+  // Before 0.2 these folders were made in the temp folder itself, so look there too.
+  if (!opts.dir) {
+    const roots = tempRootCandidates().filter(isPrivate);
+    return [...roots, tmpdir()].flatMap((dir) => sweepTempDirs({ ...opts, dir }));
+  }
+  const dir = opts.dir;
   const cutoff = (opts.now ?? Date.now()) - (opts.olderThanMs ?? 60 * 60_000);
   const removed: string[] = [];
   let names: string[];

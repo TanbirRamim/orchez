@@ -85,7 +85,8 @@ export function RunView(props: {
 
   const doneCount = tasks.filter((t) => t.status === 'done').length;
   const provider = props.providers.find((p) => p.id === run.providerId);
-  const warn = run.status === 'paused' || run.status === 'failed' || (run.status === 'stopped' && !!run.statusNote);
+  const warn =
+    run.status === 'paused' || run.status === 'failed' || (run.status === 'stopped' && !!run.statusNote) || (run.status === 'done' && run.tested === false);
   const working = agents.filter((a) => a.status === 'working').length;
   const note =
     run.status === 'planning'
@@ -98,7 +99,7 @@ export function RunView(props: {
       <header className="topbar">
         <MenuButton open={props.menuOpen} onClick={props.onToggleMenu} />
         <h1 title={run.task}>{run.title}</h1>
-        <RunStatusPill status={run.status} />
+        <RunStatusPill run={run} />
         {run.settings.allowShell && (
           <span className="pill red" title="Agents in this run can run any command on your computer, with your permissions.">
             Shell on
@@ -159,7 +160,7 @@ export function RunView(props: {
           ) : tab === 'board' ? (
             <BoardView snap={snap} refresh={refresh} toast={props.toast} />
           ) : (
-            <ResultView run={run} lastSeq={snap.lastSeq} toast={props.toast} onOpen={openFolder} />
+            <ResultView run={run} agents={agents} lastSeq={snap.lastSeq} toast={props.toast} onOpen={openFolder} />
           )}
         </section>
         <ActivityFeed snap={snap} events={events} live={props.offline ? false : live} toast={props.toast} />

@@ -3,9 +3,12 @@ import type { Provider } from './providers/types.ts';
 import { PLANNER_MARKER } from './providers/mock.ts';
 import { parseLooseJson } from './protocol.ts';
 import { slugify } from './prompt.ts';
+import { plannerAbilities, type TeamAbilities } from './abilities.ts';
 
 export interface PlanOptions {
   teamSize?: number;
+  /** What the agents can and can't do in this run; the planner writes duties only within it. */
+  abilities?: TeamAbilities;
   model?: string | null;
   signal?: AbortSignal;
   onActivity?: (summary: string) => void;
@@ -22,7 +25,7 @@ const SYSTEM = `${PLANNER_MARKER} that work together through a shared task board
 Given a job, propose the smallest team that can do it well, and write each member a plain-language job card.
 You only plan. Do not do the job itself. Answer with JSON only.`;
 
-function plannerPrompt(goal: string, teamSize?: number): string {
+function plannerPrompt(goal: string, teamSize?: number, abilities?: TeamAbilities): string {
   const size = teamSize ? `about ${teamSize} agents` : 'about 3 or 4 agents (never more than 6)';
   return `The job:
 """
@@ -34,10 +37,10 @@ Design a team of ${size}. Guidelines:
 - At least one agent reviews other people's work. Nobody reviews their own tasks.
 - Every task has exactly one assignee. Most tasks name a reviewer.
 - Do NOT create separate "review X" or "fix X" tasks. Reviewing and fixing happen automatically: when a task names a reviewer, the coordinator sends finished work to them and routes their requested changes back to the author.
-- End with one final task that checks the whole result against the job.
+- End with one final task that checks the whole result against the job ("check": true).
 - Write for a non-technical reader: short, concrete sentences. No jargon, no hype.
 - Keep tasks small enough for one focused work session each. 3 to 8 tasks total.
-
+${abilities ? `\n${plannerAbilities(abilities)}\n` : ''}
 Return exactly this JSON shape:
 {
   "title": "short name for this job, max 6 words",
@@ -54,10 +57,10 @@ Return exactly this JSON shape:
     }
   ],
   "tasks": [
-    {"title": "...", "description": "what to produce and where", "assignee": "agent-id", "reviewer": "agent-id or null", "dependsOn": [1]}
+    {"title": "...", "description": "what to produce and where", "assignee": "agent-id", "reviewer": "agent-id or null", "dependsOn": [1], "check": false}
   ]
 }
-"dependsOn" lists earlier task numbers (1-based) that must be done first.`;
+"dependsOn" lists earlier task numbers (1-based) that must be done first. "check" is true for a task that tests or checks work instead of producing it.`;
 }
 
 const arr = (v: unknown): string[] =>
@@ -132,9 +135,15 @@ export function normalizePlan(raw: unknown, goal: string): { plan: TeamPlan; war
           ),
         ]
       : [];
-    tasks.push({ title, description: String(t.description ?? '').trim(), assignee, reviewer, dependsOn });
+    const check = t.check === true || t.check === 'true';
+    tasks.push({ title, description: String(t.description ?? '').trim(), assignee, reviewer, dependsOn, ...(check ? { check: true } : {}) });
     kept.set(i + 1, tasks.length);
   });
+  // The closing "check the whole result" task is a check even when the model forgot to say so.
+  const last = tasks[tasks.length - 1];
+  // "Write tests" or "Add tests" at the end produces work, so it isn't one.
+  const makes = /^(write|add|build|create|make(?! sure)|set up|draft)\b/i.test(last?.title ?? '');
+  if (tasks.length > 1 && last && !last.check && !last.reviewer && !makes && /\b(check|verif|test|review|qa)/i.test(last.title)) last.check = true;
   if (!tasks.length) {
     tasks.push({ title: 'Do the job', description: goal, assignee: agents[0].id, reviewer: agents[1]?.id ?? null });
     warnings.push('The planner returned no tasks; added one task for the whole job.');
@@ -172,13 +181,13 @@ export function fallbackPlan(goal: string): TeamPlan {
     ],
     tasks: [
       { title: 'Do the job', description: goal, assignee: 'maker', reviewer: 'checker' },
-      { title: 'Final check', description: 'Check the whole result against the job.', assignee: 'checker', reviewer: null, dependsOn: [1] },
+      { title: 'Final check', description: 'Check the whole result against the job.', assignee: 'checker', reviewer: null, dependsOn: [1], check: true },
     ],
   };
 }
 
 export async function planTeam(provider: Provider, goal: string, opts: PlanOptions = {}): Promise<PlanResult> {
-  let prompt = plannerPrompt(goal, opts.teamSize);
+  let prompt = plannerPrompt(goal, opts.teamSize, opts.abilities);
   let lastError = '';
   for (let attempt = 1; attempt <= 2; attempt++) {
     opts.onActivity?.(attempt === 1 ? 'Drafting a team' : 'Asking again for a valid plan');
@@ -194,7 +203,7 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
       return { plan, warnings, fallback: false };
     } catch (err) {
       lastError = (err as Error).message;
-      prompt = `${plannerPrompt(goal, opts.teamSize)}\n\nYour previous answer could not be used (${lastError}). Reply with the JSON object only.`;
+      prompt = `${plannerPrompt(goal, opts.teamSize, opts.abilities)}\n\nYour previous answer could not be used (${lastError}). Reply with the JSON object only.`;
     }
   }
   return {

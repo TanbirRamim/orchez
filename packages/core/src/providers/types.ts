@@ -1,3 +1,6 @@
+import type { CodeAccess, SandboxPolicy } from '../sandbox.ts';
+export type { CodeAccess, SandboxPolicy } from '../sandbox.ts';
+
 /**
  * A provider is anything that can turn a system prompt plus a user prompt into text.
  *
@@ -24,8 +27,13 @@ export interface ProviderRequest {
   model?: string | null;
   /** Upper bound on tool-use steps for agentic providers. */
   maxSteps?: number;
-  /** Allow shell commands (agentic providers only). */
+  /** Allow shell commands (agentic providers only). Unconfined: they run as the user. */
   allowShell?: boolean;
+  /**
+   * Let the agent run commands inside the provider's sandbox, confined by this policy
+   * (agentic providers that have one; ignored by the rest and when allowShell is on).
+   */
+  sandbox?: SandboxPolicy;
   /** Planner calls set this: no tools, one reply. */
   textOnly?: boolean;
   signal?: AbortSignal;
@@ -44,6 +52,8 @@ export interface ProviderUsage {
 export interface ProviderResult {
   text: string;
   usage?: ProviderUsage;
+  /** Shell commands the agent ran, when the provider can tell. Used to check a review that says it ran something. */
+  commandsRun?: number;
 }
 
 /**
@@ -89,6 +99,12 @@ export interface Provider {
    * does for chat providers. Leave it out when the answer is always yes.
    */
   readsFiles?(opts: { allowShell: boolean }): boolean;
+  /**
+   * Agentic providers: can an agent run code on a turn with these settings, and how
+   * confined is it? `sandbox` asks for the provider's sandbox (a check turn). Leave it out
+   * when the only way is the person's unconfined shell access.
+   */
+  codeAccess?(opts: { allowShell: boolean; sandbox: boolean }): CodeAccess;
   run(req: ProviderRequest): Promise<ProviderResult>;
 }
 
@@ -100,6 +116,13 @@ export interface Provider {
 export function canReadFiles(provider: Pick<Provider, 'kind' | 'readsFiles'>, allowShell: boolean): boolean {
   if (provider.kind !== 'agentic') return false;
   return provider.readsFiles ? provider.readsFiles({ allowShell }) : true;
+}
+
+/** How an agent on this provider can run code on a turn with these settings. */
+export function codeAccessOf(provider: Pick<Provider, 'kind' | 'codeAccess'>, opts: { allowShell: boolean; sandbox: boolean }): CodeAccess {
+  if (provider.kind !== 'agentic') return 'none';
+  if (provider.codeAccess) return provider.codeAccess(opts);
+  return opts.allowShell ? 'unconfined' : 'none';
 }
 
 export class ProviderError extends Error {

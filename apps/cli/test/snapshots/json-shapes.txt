@@ -15,7 +15,8 @@
         "maxFixCycles": "number",
         "parallel": "number",
         "agentMaxSteps": "number",
-        "allowShell": "boolean"
+        "allowShell": "boolean",
+        "verify": "boolean"
       },
       "createdAt": "string",
       "updatedAt": "string",
@@ -39,7 +40,8 @@
         "maxFixCycles": "number",
         "parallel": "number",
         "agentMaxSteps": "number",
-        "allowShell": "boolean"
+        "allowShell": "boolean",
+        "verify": "boolean"
       },
       "createdAt": "string",
       "updatedAt": "string",

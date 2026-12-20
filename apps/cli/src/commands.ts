@@ -49,6 +49,10 @@ export const FLAGS: Record<string, FlagSpec> = {
   'max-turns': { name: 'max-turns', value: 'n', desc: 'Turn budget for the whole run (default: 24)' },
   parallel: { name: 'parallel', value: 'n', desc: 'Agents working at the same time (default: 2)' },
   steps: { name: 'steps', value: 'n', desc: 'Tool steps per agent turn, CLI providers only (default: 12)' },
+  'no-verify': {
+    name: 'no-verify',
+    desc: "Don't let checks run code in a sandbox or open web pages; reviews only read the files",
+  },
   'allow-shell': {
     name: 'allow-shell',
     desc: 'Let CLI agents run shell commands. They can run any command on your computer, with your permissions; Orchez asks first',
@@ -69,7 +73,7 @@ export const FLAGS: Record<string, FlagSpec> = {
   'no-color': { name: 'no-color', desc: 'Turn off colour (NO_COLOR=1 works too)' },
 };
 
-const PLAN_FLAGS = ['provider', 'model', 'agents', 'max-turns', 'parallel', 'steps', 'allow-shell', 'yes'];
+const PLAN_FLAGS = ['provider', 'model', 'agents', 'max-turns', 'parallel', 'steps', 'no-verify', 'allow-shell', 'yes'];
 
 export const COMMANDS: CommandSpec[] = [
   {
@@ -129,6 +133,16 @@ export const COMMANDS: CommandSpec[] = [
     about: 'With --json, prints one JSON object per line (NDJSON), which works with --follow too.',
     flags: ['follow', 'json', 'verbose'],
     examples: ['orchez log last', 'orchez log last --follow'],
+  },
+  {
+    name: 'open',
+    group: 'Watch',
+    summary: "Open a run's web page in your browser",
+    args: '<run>',
+    about:
+      "Serves the run's result folder on 127.0.0.1, read-only, and opens its index.html in your browser. Press Ctrl-C to stop serving it.",
+    flags: [],
+    examples: ['orchez open last'],
   },
   {
     name: 'card',

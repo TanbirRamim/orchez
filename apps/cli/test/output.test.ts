@@ -152,7 +152,7 @@ test('ASCII symbols where the terminal cannot draw Unicode', () => {
   withHome((home) => {
     const r = orchez(home, ['run', 'make a thing', '--agents', '2', '-y', '-q'], { TERM: 'linux' });
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /^v Done - Every task/m);
+    assert.match(r.stdout, /^! Done, not tested - Every task/m);
     assert.doesNotMatch(r.stdout, /[✓✗●○›·→…]/);
   });
 });

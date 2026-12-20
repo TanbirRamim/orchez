@@ -36,7 +36,7 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
         running: ['Run started', 'progress'],
         paused: [d.note ? `Paused: ${s(d.note)}` : `Paused${by}`, 'warning'],
         stopped: [d.reason === 'budget' ? 'Stopped: turn budget used up' : `Stopped${by}`, 'warning'],
-        done: ['Every task is done', 'success'],
+        done: d.tested === false ? ['Every task is done, but nobody ran the work or opened the page', 'warning'] : ['Every task is done', 'success'],
         draft: ['Team ready for review', 'neutral'],
         planning: ['Planning the team again', 'progress'],
         failed: [`Failed: ${s(d.note)}`, 'danger'],
@@ -63,13 +63,14 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     case 'turn.activity':
       return { ...base, text: s(d.summary), tone: 'neutral', minor: d.kind !== 'status' };
     case 'turn.end': {
+      const how = verifiedLabel(d.verified);
       if (d.kind === 'review') {
         if (!d.verdict) return { ...base, text: `Reviewed${task} without a clear verdict; will look again`, tone: 'neutral' };
         const ok = d.verdict === 'approve';
-        return { ...base, text: `${ok ? 'Approved' : 'Asked for changes on'}${task}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: ok ? 'success' : 'warning' };
+        return { ...base, text: `${ok ? 'Approved' : 'Asked for changes on'}${task}${how}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: ok ? 'success' : 'warning' };
       }
       const st = s(d.status);
-      const text = st === 'done' ? `Finished${task}` : st === 'blocked' ? `Blocked on${task}` : `Paused work on${task}`;
+      const text = st === 'done' ? `Finished${task}${how}` : st === 'blocked' ? `Blocked on${task}` : `Paused work on${task}`;
       return { ...base, text: `${text}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: st === 'done' ? 'success' : st === 'blocked' ? 'danger' : 'neutral' };
     }
     case 'turn.error':
@@ -79,6 +80,8 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     case 'task.updated':
       return { ...base, who: null, text: `${e.taskId} is now ${s(d.status)}${d.reason ? ` (${s(d.reason)})` : ''}`, tone: 'neutral', minor: true };
     case 'message': {
+      // Something the team asks of the person stands out: it needs them.
+      if (d.to === 'user' && d.from !== 'user') return { ...base, who: name(s(d.from)), text: `to you: ${s(d.body)}`, tone: 'warning' };
       const to = d.to === 'all' ? 'everyone' : name(s(d.to)) ?? s(d.to);
       return { ...base, who: name(s(d.from)), text: `to ${to}: ${s(d.body)}`, tone: d.from === 'user' ? 'user' : 'neutral' };
     }
@@ -89,4 +92,10 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     default:
       return null;
   }
+}
+
+/** How a check was done, for the feed: " (ran it)", " (looked at the page)", " (read only)". */
+export function verifiedLabel(v: unknown): string {
+  const m = v && typeof v === 'object' ? (v as { method?: unknown }).method : null;
+  return m === 'executed' ? ' (ran it)' : m === 'rendered' ? ' (looked at the page)' : m === 'read' ? ' (read only)' : '';
 }

@@ -21,12 +21,26 @@ export interface ReportTask {
   reviewer?: string | null;
 }
 
+/**
+ * How a reviewer (or a check task) checked the work. `executed`: it ran the code or its
+ * tests on this turn. `rendered`: it judged from the page Orchez opened for it. `read`: it
+ * only read the files.
+ */
+export type VerifyMethod = 'executed' | 'rendered' | 'read';
+
+export interface Verification {
+  method: VerifyMethod;
+  how: string;
+}
+
 export interface TurnReport {
   status: 'done' | 'in_progress' | 'blocked';
   summary: string;
   messages: ReportMessage[];
   newTasks: ReportTask[];
   review: { verdict: 'approve' | 'changes'; notes: string; reassign?: string } | null;
+  /** How the work was checked, on reviews and check tasks. Null when the agent didn't say. */
+  verified: Verification | null;
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
 }
@@ -36,7 +50,16 @@ export interface FileWrite {
   content: string;
 }
 
-export function protocolInstructions(kind: ProviderKind, opts: { filesInBriefing?: boolean } = {}): string {
+export function protocolInstructions(
+  kind: ProviderKind,
+  opts: {
+    filesInBriefing?: boolean;
+    /** The "What you can do on this turn" section (abilities.ts). */
+    abilities?: string;
+    /** A review or a check task: the report must say how the work was checked. */
+    verifying?: boolean;
+  } = {},
+): string {
   const files =
     kind === 'agentic'
       ? [
@@ -74,7 +97,14 @@ export function protocolInstructions(kind: ProviderKind, opts: { filesInBriefing
     '- messages: optional notes to teammates by id, or "all", or "user" for the person running the team.',
     '- newTasks: optional, only if you discover necessary work nobody owns: [{"title": "...", "description": "...", "assignee": "agent-id"}].',
     '- When you are asked to REVIEW, also include "review": {"verdict": "approve" | "changes", "notes": "what must change, concretely"}.',
+    ...(opts.verifying
+      ? [
+          '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
+          '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
+        ]
+      : []),
     '- Be honest. Never claim something works if you did not check it.',
+    ...(opts.abilities ? ['', opts.abilities] : []),
   ].join('\n');
 }
 
@@ -100,6 +130,8 @@ export function buildBriefing(input: {
   previousSummary?: string | null;
   /** The reviewer's last review of this task had no verdict. */
   reviewRetry?: boolean;
+  /** Orchez's report on the web page it opened (render.ts), or why it couldn't. */
+  pageCheck?: string | null;
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -125,6 +157,9 @@ export function buildBriefing(input: {
       );
     }
   }
+  if (kind !== 'review' && task.kind === 'check') {
+    out.push('', 'This is a check task: test or check the work the team produced against the job, then report what passed and what did not. Fix only small, obvious things yourself; for anything else, tell the owner in a message.');
+  }
   if (kind === 'fix' && task.note) {
     out.push('', 'The reviewer asked for these changes:', task.note);
   }
@@ -148,6 +183,7 @@ export function buildBriefing(input: {
     if (inbox.some((m) => m.from === 'user')) out.push('Messages from the user take priority over everything else.');
   }
   out.push('', '## Project files', input.workspace || '(empty so far)');
+  if (input.pageCheck) out.push('', input.pageCheck);
   out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);
   return out.join('\n');
 }
@@ -226,6 +262,7 @@ export function parseReport(text: string): TurnReport {
       messages: [],
       newTasks: [],
       review: null,
+      verified: null,
       wellFormed: false,
     };
   }
@@ -266,7 +303,28 @@ export function parseReport(text: string): TurnReport {
       };
     }
   }
-  return { status, summary: asStr(r.summary).slice(0, 2000), messages, newTasks, review, wellFormed };
+  return { status, summary: asStr(r.summary).slice(0, 2000), messages, newTasks, review, verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified), wellFormed };
+}
+
+/** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */
+export function parseVerified(v: unknown): Verification | null {
+  let method = '';
+  let how = '';
+  if (typeof v === 'string') {
+    const m = /^\s*(executed|rendered|read)\b[\s:,.-]*([\s\S]*)$/i.exec(v);
+    if (!m) return null;
+    method = m[1];
+    how = m[2];
+  } else if (v && typeof v === 'object') {
+    const o = v as Record<string, unknown>;
+    method = asStr(o.method ?? o.by ?? o.how_verified);
+    how = asStr(o.how ?? o.details ?? o.notes);
+  } else {
+    return null;
+  }
+  const word = method.trim().toLowerCase();
+  const normal: VerifyMethod | null = /^(executed|ran|run|tested)/.test(word) ? 'executed' : /^(rendered|page|screenshot|looked)/.test(word) ? 'rendered' : /^(read|reading|traced|code[- ]?review)/.test(word) ? 'read' : null;
+  return normal ? { method: normal, how: how.trim().slice(0, 1000) } : null;
 }
 
 function salvageReport(text: string): Record<string, unknown> | null {
@@ -277,10 +335,12 @@ function salvageReport(text: string): Record<string, unknown> | null {
     return m ? m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') : '';
   };
   const verdict = /"verdict"\s*:\s*"(\w+)"/.exec(text)?.[1];
+  const method = /"method"\s*:\s*"(\w+)"/.exec(text)?.[1];
   return {
     status,
     summary: field('summary'),
     review: verdict ? { verdict, notes: field('notes') } : undefined,
+    verified: method ? { method, how: field('how') } : undefined,
   };
 }
 

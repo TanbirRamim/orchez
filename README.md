@@ -55,6 +55,7 @@ pnpm orchez edit last builder            # opens the job card in $EDITOR
 pnpm orchez say last "Use plain CSS, no frameworks" --to builder
 pnpm orchez pause last
 pnpm orchez start last                   # continue
+pnpm orchez open last                    # serve the result's web page and open it
 ```
 
 `pnpm orchez --help` lists every command, and `pnpm orchez <command> --help` shows its flags and examples. Here is a real run with Claude Code, 2 agents and a 5-turn budget, shortened (the colours and the live status line at the bottom don't show here):
@@ -195,6 +196,21 @@ Shell access is off by default. With it off, Claude Code agents can only read an
 - The daemon refuses shell access over its API unless you started it with `pnpm start --allow-shell`. A web page or a script can't turn it on by itself.
 - Codex and Antigravity (both experimental) follow the same setting. With it off, Codex's shell tool is switched off and Antigravity runs in a mode that refuses commands. With it on, their commands run inside the vendor's own sandbox (for Codex: writes only in the agent's folder, no network), which is tighter than Claude Code's Bash.
 
+### Checks that run the work
+
+Reviews and check tasks (a tester's tests, the final check) don't only read the work. With Claude Code they get a `Bash` tool inside Claude Code's own sandbox (Seatbelt on macOS, bubblewrap on Linux), set up by Orchez for that one turn:
+
+- Commands can write only in the agent's own folder and Claude Code's own temp folder (`/tmp/claude-<uid>`). The run's result folder, its `.git` and the folder's `.git` pointer stay read-only.
+- They can't read your home folder, `~/.ssh`, `~/.aws`, `~/.config`, keychain files, the Orchez database, other runs or Orchez's temp files. The project, and the Node or Python on your `PATH`, stay readable. A Node or Python from a version manager that works through shims (pyenv, rustup) may not run, because its files are in your home folder.
+- There's no network, not even to Orchez on `127.0.0.1`. Environment variables that look like secrets (`*_TOKEN`, `*_KEY`, URLs with a password) are removed.
+- If the sandbox can't start, the command doesn't run. Nothing falls back to running unsandboxed.
+
+When the result has a web page, Orchez opens it for the reviewer in its own headless Chrome, at a desktop size and a phone size. The page can load only its own files: the internet, name lookups, WebRTC and every other port on your computer are blocked, and `alert()` boxes are answered. The reviewer gets the console errors, blocked requests, the text and controls on the page, layout problems and two screenshots. Orchez clicks nothing, so this shows how the page loads, not whether every button works.
+
+Every check says how it was done: ran it, looked at the page, or read only. Orchez holds the claim against what happened on that turn: "I ran the tests" from a turn that ran no command counts as reading only, and the feed says so. A run where nothing was run or opened finishes as **Done, not tested**, in amber, not green. The Result tab and the CLI summary list what was checked and how, what wasn't, and anything the team asked you to do. `orchez open <run>` and the **Open the page** button serve the result on `127.0.0.1`, read-only, on a port of its own.
+
+Only Claude Code gets this sandbox. Codex and Antigravity checks run code only when you turn on shell access for the run, and then in the vendor's own sandbox, which still reads the whole disk. The API-key and Ollama providers can't run anything. With those, checks read the work (they still get Orchez's look at the page), and the finish says so. To turn all of this off for a run, pass `--no-verify`. Linux needs `bubblewrap` and `socat` installed (`sudo apt install bubblewrap socat`); without them, checks read only.
+
 ## How a run works
 
 1. **Plan.** The planner asks the AI for a team and 3 to 8 tasks as JSON. If the reply can't be used after two tries, Orchez falls back to a simple builder and reviewer plan and tells you.
@@ -246,7 +262,8 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
   - Antigravity: that it reads the job card from stdin as its headless docs describe (`--input-format stream-json`), the parameter names of its file tools (the docs only show `run_command`), the wording of its sign-in, quota and permission messages (the docs promise them but don't quote them), and whether a worktree counts as a trusted workspace without a prompt.
   - Antigravity: if a CLI prints plain text instead of JSON events, Orchez uses that text as the reply. An exit with no output at all is treated as a failure, because before version 1.1.1 that is how a failed request (often a used-up quota) looked.
   - Antigravity's `auto` mode needs its terminal sandbox and a personal account. Where it isn't available, the CLI falls back to its default mode, and with `--allow-shell` file edits may then be refused.
-- Claude Code agents can't run code or open a browser unless you pass `--allow-shell`, so their reviews are code reading only. They say so in their reports. There's no sandbox yet that lets them run code safely.
+- Checks open a page and look at it, but they don't click through it yet. Agents can't use the internet, so research jobs rely on what the model already knows.
+- The sandboxed checks were tried on macOS (Claude Code 2.1). On Linux they rely on Claude Code's bubblewrap sandbox, which hasn't been tried with Orchez yet.
 - Nothing is packaged yet. There's no desktop app (Tauri is planned) and no one-click install.
 - Tested on Node 22 and 23. Node 24 hasn't been tried.
 - Tested on macOS and Linux (the CI runs on Ubuntu). Windows hasn't been tried.

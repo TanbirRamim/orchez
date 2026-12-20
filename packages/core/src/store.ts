@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS runs (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
   owner TEXT,
-  heartbeat_at INTEGER
+  heartbeat_at INTEGER,
+  tested INTEGER
 );
 CREATE TABLE IF NOT EXISTS agents (
   run_id TEXT NOT NULL,
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   id TEXT NOT NULL,
   title TEXT NOT NULL,
   description TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'work',
   assignee TEXT,
   reviewer TEXT,
   status TEXT NOT NULL,
@@ -97,6 +99,7 @@ CREATE TABLE IF NOT EXISTS events (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_run ON events(run_id, seq);
+CREATE INDEX IF NOT EXISTS events_run_type ON events(run_id, type, seq);
 CREATE TABLE IF NOT EXISTS processes (
   run_id TEXT NOT NULL,
   agent_id TEXT NOT NULL,
@@ -141,6 +144,7 @@ function rowToRun(r: Row): Run {
     updatedAt: num(r.updated_at),
     owner: str(r.owner),
     heartbeatAt: r.heartbeat_at === null ? null : num(r.heartbeat_at),
+    tested: r.tested === null || r.tested === undefined ? null : num(r.tested) === 1,
   };
 }
 
@@ -168,6 +172,7 @@ function rowToTask(r: Row): Task {
     runId: String(r.run_id),
     title: String(r.title),
     description: String(r.description),
+    kind: r.kind === 'check' ? 'check' : 'work',
     assignee: str(r.assignee),
     reviewer: str(r.reviewer),
     status: r.status as Task['status'],
@@ -222,6 +227,19 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    this.migrate();
+  }
+
+  /**
+   * Bring a database written by an older Orchez up to date. Columns are only ever added,
+   * with a default, so an older Orchez can still open the file afterwards.
+   */
+  private migrate() {
+    const cols = (table: string) => new Set((this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).map((r) => String(r.name)));
+    // 0.2.0: check tasks (the final check, a tester's checks) are told apart from work.
+    if (!cols('tasks').has('kind')) this.db.exec("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'");
+    // 0.2.0: whether a finished run's checks ran the work or opened the page.
+    if (!cols('runs').has('tested')) this.db.exec('ALTER TABLE runs ADD COLUMN tested INTEGER');
   }
 
   close() {
@@ -283,7 +301,7 @@ export class Store {
 
   updateRun(
     id: string,
-    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings'>>,
+    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested'>>,
   ): Run {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -298,6 +316,7 @@ export class Store {
     if (patch.providerId !== undefined) set('provider_id', patch.providerId);
     if (patch.model !== undefined) set('model', patch.model);
     if (patch.settings !== undefined) set('settings', JSON.stringify(patch.settings));
+    if (patch.tested !== undefined) set('tested', patch.tested === null ? null : patch.tested ? 1 : 0);
     set('updated_at', Date.now());
     this.db.prepare(`UPDATE runs SET ${cols.join(', ')} WHERE id = ?`).run(...vals, id);
     return this.getRun(id)!;
@@ -436,6 +455,7 @@ export class Store {
     id?: string;
     title: string;
     description: string;
+    kind?: Task['kind'];
     assignee: string | null;
     reviewer?: string | null;
     dependsOn?: string[];
@@ -448,14 +468,15 @@ export class Store {
     );
     this.db
       .prepare(
-        `INSERT INTO tasks (run_id, id, title, description, assignee, reviewer, status, depends_on, attempts, note, created_by, position, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+        `INSERT INTO tasks (run_id, id, title, description, kind, assignee, reviewer, status, depends_on, attempts, note, created_by, position, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
       )
       .run(
         t.runId,
         id,
         t.title,
         t.description,
+        t.kind === 'check' ? 'check' : 'work',
         t.assignee,
         t.reviewer ?? null,
         t.status ?? 'todo',
@@ -479,7 +500,7 @@ export class Store {
   updateTask(
     runId: string,
     id: string,
-    patch: Partial<Pick<Task, 'title' | 'description' | 'assignee' | 'reviewer' | 'status' | 'dependsOn' | 'attempts' | 'note'>>,
+    patch: Partial<Pick<Task, 'title' | 'description' | 'kind' | 'assignee' | 'reviewer' | 'status' | 'dependsOn' | 'attempts' | 'note'>>,
   ): Task {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -548,6 +569,11 @@ export class Store {
         .prepare('SELECT * FROM events WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?')
         .all(runId, afterSeq, limit) as Row[]
     ).map(rowToEvent);
+  }
+
+  /** Every event of one type in a run, oldest first (the run report reads only turn ends). */
+  eventsOfType(runId: string, type: string): RunEvent[] {
+    return (this.db.prepare('SELECT * FROM events WHERE run_id = ? AND type = ? ORDER BY seq').all(runId, type) as Row[]).map(rowToEvent);
   }
 
   /** The most recent event of one type for a task, e.g. which kind of turn last started on it. */

@@ -1,5 +1,5 @@
 import { basename } from 'node:path';
-import type { Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
+import type { CodeAccess, Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
 import { ProviderError } from './types.ts';
 import { resolveBin, runProcess, shorten } from './util.ts';
 import { combinedPrompt, envWithout, formatDuration, tail, withoutReport, withScratchDir } from './cli-shared.ts';
@@ -80,6 +80,15 @@ export class CodexCliProvider implements Provider {
   /** Codex reads files through its shell tool; with shell access off it has nothing to read them with. */
   readsFiles({ allowShell }: { allowShell: boolean }): boolean {
     return allowShell;
+  }
+
+  /**
+   * Commands run only with the person's shell access, inside Codex's workspace-write sandbox
+   * (writes in the worktree, no network). That sandbox still reads the whole disk, so Codex
+   * gets no sandboxed check turns of its own: with shell access off it runs nothing.
+   */
+  codeAccess({ allowShell }: { allowShell: boolean }): CodeAccess {
+    return allowShell ? 'unconfined' : 'none';
   }
 
   async available(): Promise<ProviderAvailability> {

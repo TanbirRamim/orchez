@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import type { Run } from '@orchez/core/types';
-import { api, type ResultFile, type ResultFilePreview } from './api.ts';
-import { Spinner } from './ui.tsx';
+import type { Agent, Run } from '@orchez/core/types';
+import { api, type CheckedTask, type ResultFile, type ResultFilePreview, type RunCheckReport } from './api.ts';
+import { Avatar, Spinner } from './ui.tsx';
 
 const SHOWN = 300;
 
@@ -9,14 +9,35 @@ function size(n: number) {
   return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
 }
 
-/** The merged result: where it is, a button to open it, its files, and a text preview. */
-export function ResultView({ run, lastSeq, toast, onOpen }: { run: Run; lastSeq: number; toast: (m: string) => void; onOpen: () => void }) {
+const METHOD: Record<CheckedTask['method'], string> = {
+  executed: 'Ran it',
+  rendered: 'Looked at the page',
+  read: 'Read only',
+  none: 'Nobody checked it',
+};
+
+/** The merged result: how it was checked, what the team asks, where it is, and its files. */
+export function ResultView({
+  run,
+  agents,
+  lastSeq,
+  toast,
+  onOpen,
+}: {
+  run: Run;
+  agents: Agent[];
+  lastSeq: number;
+  toast: (m: string) => void;
+  onOpen: () => void;
+}) {
   const [files, setFiles] = useState<ResultFile[] | null>(null);
+  const [report, setReport] = useState<RunCheckReport | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [preview, setPreview] = useState<ResultFilePreview | null>(null);
+  const [opening, setOpening] = useState(false);
   const path = `${run.workspace}/main`;
 
-  // Reload the list as the team merges work (lastSeq moves with every event).
+  // Reload as the team merges work (lastSeq moves with every event).
   useEffect(() => {
     if (run.status === 'planning') return;
     let live = true;
@@ -24,6 +45,10 @@ export function ResultView({ run, lastSeq, toast, onOpen }: { run: Run; lastSeq:
       api.resultFiles(run.id).then(
         (f) => live && setFiles(f),
         (e: Error) => live && toast(e.message),
+      );
+      api.report(run.id).then(
+        (r) => live && setReport(r),
+        () => undefined, // the files still show; the card waits for the next event
       );
     }, 150);
     return () => {
@@ -44,6 +69,26 @@ export function ResultView({ run, lastSeq, toast, onOpen }: { run: Run; lastSeq:
     };
   }, [run.id, selected, lastSeq]);
 
+  // The tab opens before the request, so the browser doesn't treat it as an unasked pop-up.
+  const openPage = async () => {
+    const tab = window.open('about:blank', '_blank');
+    setOpening(true);
+    try {
+      const { url } = await api.openSite(run.id);
+      if (tab) {
+        tab.opener = null;
+        tab.location.href = url;
+      } else {
+        window.open(url, '_blank', 'noopener');
+      }
+    } catch (e) {
+      tab?.close();
+      toast((e as Error).message);
+    } finally {
+      setOpening(false);
+    }
+  };
+
   if (run.status === 'planning') return <div className="empty">The result appears here once the team starts working.</div>;
 
   return (
@@ -57,10 +102,16 @@ export function ResultView({ run, lastSeq, toast, onOpen }: { run: Run; lastSeq:
             {path}
           </code>
         </div>
-        <button className="btn primary" onClick={onOpen}>
+        {report?.page && (
+          <button className="btn primary" onClick={openPage} disabled={opening} title={`Opens ${report.page} from this computer, read-only`}>
+            Open the page
+          </button>
+        )}
+        <button className={`btn${report?.page ? '' : ' primary'}`} onClick={onOpen}>
           Open result folder
         </button>
       </div>
+      {report && <CheckCard run={run} agents={agents} report={report} />}
       {files === null ? (
         <div className="empty">
           <Spinner />
@@ -100,6 +151,94 @@ export function ResultView({ run, lastSeq, toast, onOpen }: { run: Run; lastSeq:
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+/**
+ * The honest finish: which work was run or opened and how, which was only read, and what
+ * the team asks of the person. Shown once there is anything to say.
+ */
+function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report: RunCheckReport }) {
+  const done = run.status === 'done';
+  if (!done && !report.verified.length && !report.requests.length) return null;
+  const agent = (id: string | null) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
+  const notTested = done && !report.tested;
+  return (
+    <section className={`checks${notTested ? ' warn' : ''}`} aria-label="How the work was checked">
+      {done && (
+        <div className="checks-head">
+          <strong>{notTested ? 'Done, not tested' : report.notVerified.length ? 'Partly tested' : 'Tested'}</strong>
+          <span>
+            {notTested
+              ? report.abilities?.checksRunCode === 'none' && !report.abilities.pageCheck
+                ? 'The checks in this run could only read the files. Try the result yourself before you rely on it.'
+                : 'Nobody ran the work or opened the page. Try it yourself before you rely on it.'
+              : report.notVerified.length
+                ? 'Some work was run or opened; the rest was only read.'
+                : 'Every task was run or opened by a check.'}
+          </span>
+        </div>
+      )}
+      {report.verified.length > 0 && (
+        <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />
+      )}
+      {done && report.notVerified.length > 0 && (
+        <CheckList title="Not run or opened" tone="" items={report.notVerified} agent={agent} />
+      )}
+      {report.requests.length > 0 && (
+        <div className="checks-group">
+          <div className="checks-title">The team asks you</div>
+          <ul className="asks">
+            {report.requests.map((r, i) => (
+              <li key={i}>
+                <Avatar agent={agent(r.from) ?? { id: r.from, name: r.from }} />
+                <div>
+                  <span className="asks-who">{agent(r.from)?.name ?? r.from}</span>
+                  {r.taskId && <span className="asks-task">{r.taskId}</span>}
+                  <p>{r.body}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </section>
+  );
+}
+
+function CheckList({
+  title,
+  tone,
+  items,
+  agent,
+}: {
+  title: string;
+  tone: string;
+  items: CheckedTask[];
+  agent: (id: string | null) => Agent | null;
+}) {
+  return (
+    <div className="checks-group">
+      <div className="checks-title">{title}</div>
+      <ul className="check-list">
+        {items.map((t) => (
+          <li key={t.taskId}>
+            <span className={`dot ${tone}`} aria-hidden />
+            <span className="check-id">{t.taskId}</span>
+            <div className="check-body">
+              <div>
+                <span className="check-name">{t.title}</span>
+                <span className="check-how">
+                  {METHOD[t.method]}
+                  {agent(t.by) ? `, by ${agent(t.by)!.name}` : ''}
+                </span>
+              </div>
+              {(t.downgraded || t.how) && <p>{t.downgraded ? `Not counted: ${t.downgraded}.` : t.how}</p>}
+            </div>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

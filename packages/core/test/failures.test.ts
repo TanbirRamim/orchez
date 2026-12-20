@@ -155,7 +155,7 @@ test('a dead process on this machine loses its lease at once; a live one keeps i
     const run = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
     t.store.updateRun(run.id, { status: 'running' });
     t.store.acquireLease(run.id, deadOwner); // fresh heartbeat, but the process is gone
-    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20 });
+    const second = new Engine({ store: t.store, providers: t.providers, home: t.home, pollMs: 20, renderer: null });
     assert.deepEqual(second.recover(), [run.id]);
     await second.waitForLoop(run.id);
     assert.equal(t.store.getRun(run.id)!.status, 'done');
@@ -171,7 +171,7 @@ const agent = (id: string, status: Agent['status'] = 'idle'): Agent => ({
   id, runId: 'r', name: id, role: '', prompt: '', providerId: null, model: null, status, position: 0, rev: 1, turns: 0, inboxCursor: 0, currentTaskId: null,
 });
 const task = (id: string, assignee: string | null, status: Task['status'], extra: Partial<Task> = {}): Task => ({
-  id, runId: 'r', title: id, description: '', assignee, reviewer: null, status, dependsOn: [], attempts: 0, note: null, createdBy: 'planner', position: 0, updatedAt: 0, ...extra,
+  id, runId: 'r', title: id, description: '', kind: 'work', assignee, reviewer: null, status, dependsOn: [], attempts: 0, note: null, createdBy: 'planner', position: 0, updatedAt: 0, ...extra,
 });
 
 test('scheduler: review before fix before new work; dependencies respected; busy agents skipped', () => {

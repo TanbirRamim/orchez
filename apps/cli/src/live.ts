@@ -2,7 +2,10 @@
 // line, and the summary at the end.
 
 import {
+  Workspace,
   describeEvent,
+  findEntryPage,
+  runReport,
   toJobCard,
   type Agent,
   type DescribedEvent,
@@ -13,6 +16,8 @@ import {
   type Tone,
 } from '@orchez/core';
 import { clock, formatDuration, relativeTime, StatusLine, table, tildify, warn, wrap, type Cell, type Printer, type Ui } from './ui.ts';
+import { existsSync } from 'node:fs';
+import { OPENER } from './open.ts';
 
 export interface Ctx {
   ui: Ui;
@@ -331,12 +336,16 @@ const HEAD: Record<Run['status'], { word: string; mark: (p: Printer) => string }
 export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null }) {
   const { ui, engine } = ctx;
   const p = ui.out;
-  const h = HEAD[run.status];
+  const report = run.status === 'done' ? runReport(engine.store, run.id) : null;
+  // A finished run where nothing was run or opened is not a green "Done". The stored flag
+  // decides, as in the app: runs finished before 0.2 have none, and aren't called untested.
+  const h = run.status === 'done' && run.tested === false ? { word: 'Done, not tested', mark: (q: Printer) => q.c.yellow(q.sym.warn) } : HEAD[run.status];
+  const note = run.statusNote;
   const tasks = engine.store.getTasks(run.id);
   const done = tasks.filter((t) => t.status === 'done').length;
   const blocked = tasks.filter((t) => t.status === 'blocked').length;
   p.line();
-  p.line(`${h.mark(p)} ${p.c.bold(h.word)}${run.statusNote ? ` ${p.c.dim(p.sym.dot)} ${run.statusNote}` : ''}`);
+  p.line(`${h.mark(p)} ${p.c.bold(h.word)}${note ? ` ${p.c.dim(p.sym.dot)} ${note}` : ''}`);
   p.line();
   const rows: [string, string][] = [];
   rows.push(['Tasks', `${done} of ${tasks.length} done${blocked ? `, ${blocked} blocked` : ''}`]);
@@ -347,6 +356,9 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   if (cost !== null && billing !== 'none') rows.push(['Cost', `$${cost.toFixed(2)}${billing === 'subscription-cli' ? ' (API-equivalent; your plan covers it)' : ''}`]);
   rows.push(['Result', tildify(`${run.workspace}/main`)]);
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
+  // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
+  const known = report && run.tested !== null ? report : null;
+  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run) });
   const next = nextStep(ctx, run, blocked > 0);
   if (next) {
     p.line();
@@ -354,9 +366,56 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   }
 }
 
+const METHOD: Record<string, string> = { executed: 'ran it', rendered: 'looked at the page', read: 'read only', none: 'nobody checked it' };
+
+function requestsOf(ctx: Ctx, run: Run) {
+  return ctx.engine.store
+    .getMessages(run.id)
+    .filter((m) => m.to === 'user' && m.from !== 'user')
+    .map((m) => ({ from: m.from, taskId: m.taskId, body: m.body, at: m.createdAt }));
+}
+
+/** What was checked and how, what wasn't, and what the team asks of the person. */
+function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
+  const p = ctx.ui.out;
+  const agents = ctx.engine.store.getAgents(run.id, { includeRemoved: true });
+  const style = agentStyler(p, agents);
+  const nm = (id: string | null) => (id ? (agents.find((a) => a.id === id)?.name ?? id) : '');
+  const flat = (text: string) => text.replace(/\s*\n\s*/g, ' ');
+  const idW = Math.max(2, ...[...report.verified, ...report.notVerified].map((t) => t.taskId.length));
+  const line = (mark: string, t: { taskId: string; title: string; method: string; how: string; by: string | null; downgraded: string | null }) => {
+    const detail = [METHOD[t.method] ?? t.method, t.by ? `by ${nm(t.by)}` : ''].filter(Boolean).join(', ');
+    const how = t.downgraded ? ` (${t.downgraded})` : t.how ? `: ${flat(t.how)}` : '';
+    const text = `${t.title} ${p.c.dim(`${p.sym.dot} ${detail}${how}`)}`;
+    p.line(`  ${mark} ${p.c.dim(t.taskId.padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+  };
+  if (report.verified.length) {
+    p.line();
+    p.line(p.c.bold('Checked'));
+    for (const t of report.verified) line(p.c.green(p.sym.ok), t);
+  }
+  if (report.notVerified.length) {
+    p.line();
+    p.line(p.c.bold('Not run or opened'));
+    for (const t of report.notVerified) line(p.c.dim(p.sym.idle), t);
+  }
+  if (report.requests.length) {
+    p.line();
+    p.line(p.c.bold('The team asks you'));
+    for (const r of report.requests) {
+      const text = `${style(nm(r.from))(nm(r.from))}: ${flat(r.body)}`;
+      p.line(`  ${p.c.yellow(p.sym.warn)} ${p.tty ? wrap(text, p.width - 1, 4) : text}`);
+    }
+  }
+}
+
 function nextStep(ctx: Ctx, run: Run, blocked: boolean): string | null {
   const bin = ctx.ui.bin;
-  if (run.status === 'done') return null;
+  if (run.status === 'done') {
+    const ws = new Workspace(run.workspace);
+    const page = existsSync(ws.repo) ? findEntryPage(ws.repo, ws.listResult().map((f) => f.path)) : null;
+    return page ? `Open the page: \`${bin} open ${run.id}\`` : `Open the result folder: \`${OPENER} ${tildify(ws.repo)}\``;
+  }
   if (run.status === 'failed') return `See what happened: \`${bin} log ${run.id}\``;
   if (blocked) return `See why tasks are blocked: \`${bin} status ${run.id}\`, then continue: \`${bin} start ${run.id}\``;
   if (run.status === 'running') return null;

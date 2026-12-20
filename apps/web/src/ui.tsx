@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import type { Agent, RunStatus, TaskStatus } from '@orchez/core/types';
+import type { Agent, Run, RunStatus, TaskStatus } from '@orchez/core/types';
 
 // Muted, readable avatar colours. Picked by agent id so an agent keeps its colour everywhere.
 const AVATAR = ['#4f6bd8', '#2f8a6a', '#b4632d', '#1f7f8c', '#3d7ea6', '#a2504f', '#6b7a2f', '#5a6472'];
@@ -29,18 +29,25 @@ const RUN_STATUS: Record<RunStatus, { label: string; tone: string }> = {
   failed: { label: 'Failed', tone: 'red' },
 };
 
-export function RunStatusPill({ status }: { status: RunStatus }) {
-  const s = RUN_STATUS[status];
+/** A finished run whose checks never ran the work or opened the page is not a green "Done". */
+const NOT_TESTED = { label: 'Done, not tested', tone: 'amber' };
+
+function statusOf(run: Pick<Run, 'status' | 'tested'>) {
+  return run.status === 'done' && run.tested === false ? NOT_TESTED : RUN_STATUS[run.status];
+}
+
+export function RunStatusPill({ run }: { run: Pick<Run, 'status' | 'tested'> }) {
+  const s = statusOf(run);
   return (
     <span className={`pill ${s.tone}`}>
-      <span className={`dot ${s.tone}${status === 'running' || status === 'planning' ? ' live' : ''}`} />
+      <span className={`dot ${s.tone}${run.status === 'running' || run.status === 'planning' ? ' live' : ''}`} />
       {s.label}
     </span>
   );
 }
 
-export function runDotTone(status: RunStatus) {
-  return RUN_STATUS[status].tone;
+export function runDotTone(run: Pick<Run, 'status' | 'tested'>) {
+  return statusOf(run).tone;
 }
 
 export const TASK_LABEL: Record<TaskStatus, string> = {
