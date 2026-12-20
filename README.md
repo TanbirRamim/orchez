@@ -49,6 +49,8 @@ Open http://localhost:4317. Orchez picks an AI you already have, such as Claude 
 
 Orchez calls `git` from the PATH. You can point it somewhere else with `ORCHEZ_GIT=/path/to/git`.
 
+Stuck during setup? See [Troubleshooting](docs/troubleshooting.md).
+
 ## The CLI
 
 Everything in the UI also works from a terminal. The examples use a clone (`pnpm orchez`); with the npm package, type `npx orchez` or `orchez` instead:
@@ -298,7 +300,7 @@ Orchez is open for contributors. Good places to start are the [good first issues
 
 Questions go to [Discussions](https://github.com/TanbirRamim/orchez/discussions), bugs to [issues](https://github.com/TanbirRamim/orchez/issues/new/choose), and security problems to [SECURITY.md](SECURITY.md). Everyone taking part follows the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Thanks to everyone who has contributed: [@adarshcode007](https://github.com/adarshcode007) (narrow-screen sidebar #13, renames in job cards #14).
+Thanks to everyone who has contributed: [@adarshcode007](https://github.com/adarshcode007) (narrow-screen sidebar #13, renames in job cards #14), [@TariQMah](https://github.com/TariQMah) (troubleshooting page #15).
 
 ## License
 
