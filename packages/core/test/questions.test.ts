@@ -254,6 +254,8 @@ test('only a sentence that asks counts: links and code with "?" in them do not h
   assert.equal(asksSomething('Open http://localhost:5173/?tab=1 to see it.'), false);
   assert.equal(asksSomething('Use `a ?? b` for the default.'), false);
   assert.equal(asksSomething('Should the button be blue?'), true);
+  assert.equal(asksSomething('**Which one?** I can do either.'), true);
+  assert.equal(asksSomething('どちらにしますか？'), true);
   assert.equal(asksSomething('Which one ("small" or "large")? I can do either.'), true);
 });
 

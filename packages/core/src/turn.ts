@@ -385,10 +385,15 @@ function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: T
  * a question and doesn't hold the task.
  */
 export function questionsAsked(report: TurnReport): string | null {
+  const asked = questionList(report);
+  return asked.length ? asked.join('\n\n') : null;
+}
+
+function questionList(report: TurnReport): string[] {
   const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && asksSomething(m.body)).map((m) => m.body)]
     .map((q) => q?.trim())
     .filter((q): q is string => !!q);
-  return asked.length ? [...new Set(asked)].join('\n\n') : null;
+  return [...new Set(asked)];
 }
 
 /**
@@ -400,7 +405,7 @@ export function asksSomething(body: string): boolean {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`[^`]*`/g, ' ')
     .replace(/\b\w+:\/\/\S+/g, ' ');
-  return /\?(?=\s|$|["')\]])/.test(prose);
+  return /[?？](?=\s|$|["')\]*_])/.test(prose);
 }
 
 /**
@@ -413,7 +418,7 @@ function keepQuestion(store: Store, runId: string, agent: Agent, taskId: string,
   if (!asked || !cur || cur.status === 'done') return;
   const question = addQuestion(cur.question, asked);
   if (question !== cur.question) store.updateTask(runId, taskId, { question });
-  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : asked.split('\n\n');
+  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : questionList(report);
   for (const body of unsent) {
     const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId });
     store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId });
@@ -502,7 +507,8 @@ export function applyOutcome(
   }
   if (report.status === 'blocked') {
     // Being blocked is a question for the person: it stays open until they answer it.
-    const nt = store.updateTask(runId, task.id, { status: 'blocked', note: report.summary, question: question ?? (report.summary || `${agent.name} is blocked.`) });
+    // A fix round keeps the reviewer's notes, as below.
+    const nt = store.updateTask(runId, task.id, { status: 'blocked', note: kind === 'fix' ? task.note : report.summary, question: question ?? (report.summary || `${agent.name} is blocked.`) });
     store.addEvent(runId, 'task.updated', { status: 'blocked', assignee: nt.assignee, note: nt.note, question: nt.question }, { taskId: task.id, agentId: agent.id });
     if (!asked) tellPerson(`I'm blocked on ${task.id}: ${report.summary}`);
     return;
