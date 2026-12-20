@@ -978,6 +978,7 @@ test('when an answer, a delete or a budget change fails, the app says why and ke
   store.updateTask(run.id, 'T1', { status: 'blocked', note: 'Which grade level?' });
   store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
   await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-board')`, 'the run screen');
   await page.eval(`document.querySelector('#tab-board').click()`);
   await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
   // Answer
@@ -1049,6 +1050,11 @@ test('design: Orchez lines are quiet one-liners, the phone shows a picked file n
     const shown = await page.eval<number>(`[...document.querySelectorAll('.result *')].filter((e) => e.offsetParent && e.children.length === 0 && e.textContent.trim() === 'work/T1.md').length`);
     assert.equal(shown, 1, 'the file name shows once');
     assert.ok(await page.eval(`document.querySelector('.preview-label').offsetParent !== null`), 'the preview says what it is');
+    // a long result path is cut with an ellipsis; it never widens the screen past the phone
+    assert.ok((await page.eval<string>(`document.querySelector('.result-path').textContent`)).length > 40, 'a long path to test with');
+    const spill = await page.eval<string[]>(`['.pane', '.result', '.result-head', '.checks', '.files'].filter((s) => { const e = document.querySelector(s); return e && (e.scrollWidth > e.clientWidth + 1 || e.getBoundingClientRect().right > innerWidth + 1); })`);
+    assert.deepEqual(spill, [], 'nothing on the Result screen is wider than the phone');
+    assert.ok(await page.eval(`[...document.querySelectorAll('.result-actions .btn')].every((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.right <= innerWidth; })`), 'the result buttons are on screen');
     await page.shot('phone-result-once');
   } finally {
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
