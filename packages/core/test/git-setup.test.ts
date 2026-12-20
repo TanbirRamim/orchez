@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkGit, explainGitFailure } from '../src/git.ts';
+import { checkGit, explainGitFailure, git } from '../src/git.ts';
 import { setup } from './helpers.ts';
 
 /**
@@ -78,4 +78,10 @@ test('the git check says what to do when git is missing, has no Command Line Too
 test('other git failures are left as they are', () => {
   assert.equal(explainGitFailure('fatal: not a git repository'), null);
   assert.match(explainGitFailure('xcode-select: note: No developer tools were found, requesting install.') ?? '', /xcode-select --install/);
+});
+
+test('a missing working folder is not reported as missing git', async () => {
+  const r = await git(join(tmpdir(), 'oz-no-such-folder', 'main'), ['status'], { allowFail: true }).catch((e: Error) => e);
+  assert.ok(!(r instanceof Error) || !/isn't installed/.test(r.message), String(r instanceof Error ? r.message : ''));
+  assert.ok(!(r instanceof Error), 'allowFail still returns the failure');
 });

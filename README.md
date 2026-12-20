@@ -240,7 +240,7 @@ If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), 
 ## Tests
 
 ```sh
-pnpm test         # 354 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm test         # 396 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
 pnpm typecheck
 ```
 

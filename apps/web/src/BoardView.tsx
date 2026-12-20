@@ -28,7 +28,9 @@ export function BoardView({
   dialogOnly?: boolean;
 }) {
   const { run, tasks, agents } = snap;
-  const blocked = tasks.filter((t) => t.status === 'blocked');
+  // Needs you: blocked tasks, and any task with a question still open (one asked on a turn that
+  // went back for a merge conflict waits there too, with somewhere to answer it).
+  const blocked = tasks.filter((t) => t.status === 'blocked' || (t.question && t.status !== 'done'));
   const byId = (id: string | null) => agents.find((a) => a.id === id) ?? null;
   const dialog = adding && <AddTaskDialog runId={run.id} agents={agents} onClose={() => setAdding(false)} refresh={refresh} toast={toast} />;
   if (dialogOnly) return <>{dialog}</>;
@@ -234,9 +236,11 @@ function AskRow({
             Answer
           </button>
         </form>
-        <button className="btn ghost" onClick={guard(onRetry)} disabled={busy} title="Put it back in the queue for its owner, without an answer">
-          Try again
-        </button>
+        {task.status === 'blocked' && (
+          <button className="btn ghost" onClick={guard(onRetry)} disabled={busy} title="Put it back in the queue for its owner, without an answer">
+            Try again
+          </button>
+        )}
         <button className="btn ghost" onClick={guard(onAccept)} disabled={busy} title="You checked it yourself: count it as done">
           Mark done
         </button>

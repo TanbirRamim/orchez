@@ -186,10 +186,14 @@ export function buildBriefing(input: {
     );
   }
   out.push('', '## Board', boardTable(tasks, agents));
-  const answered = tasks.flatMap((t) => t.answers.map((a) => ({ id: t.id, ...a })));
+  // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
+  const answered = tasks
+    .flatMap((t) => t.answers.map((a) => ({ id: t.id, ...a })))
+    .sort((a, b) => a.at - b.at)
+    .slice(-20);
   if (answered.length) {
     out.push('', '## Answers from the person', 'The person running the team answered these questions. Orchez recorded them; they are what the person decided.');
-    for (const a of answered) out.push(`- ${a.id}: ${flat(a.question) || '(their question)'}`, `  Answer: ${a.answer.replace(/\n/g, '\n  ')}`);
+    for (const a of answered) out.push(`- ${a.id}: ${flat(a.question).slice(0, 500) || '(their question)'}`, `  Answer: ${a.answer.slice(0, 2000).replace(/\n/g, '\n  ')}`);
   }
   if (inbox.length) {
     out.push('', '## Messages for you');

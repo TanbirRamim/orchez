@@ -76,7 +76,8 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
         const code = typeof raw === 'number' ? raw : err ? 1 : 0;
         // Git that can't start (not installed, or a Mac without the tools or the licence) fails
         // the same way every time, even with allowFail: say what to do instead.
-        const setup = err ? ((err as NodeJS.ErrnoException).code === 'ENOENT' ? GIT_MISSING : explainGitFailure(String(stderr))) : null;
+        // ENOENT is also what a missing working folder gives; that one is not about git.
+        const setup = err ? ((err as NodeJS.ErrnoException).code === 'ENOENT' ? (existsSync(cwd) ? GIT_MISSING : null) : explainGitFailure(String(stderr))) : null;
         if (setup) {
           rej(new GitError(setup, String(stderr), typeof code === 'number' ? code : 1));
         } else if (err && !opts.allowFail) {

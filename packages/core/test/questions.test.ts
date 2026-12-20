@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLANNER_MARKER, Store, applyOutcome, buildBriefing, parseReport, runReport, type Provider, type ProviderRequest } from '../src/index.ts';
+import { PLANNER_MARKER, Store, applyOutcome, asksSomething, buildBriefing, parseReport, runReport, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 /**
@@ -193,18 +193,88 @@ test('a reviewer cannot approve work while a question on it is open', () => {
   }
 });
 
-test('the person marking a task done closes its question; Try again keeps it open', async () => {
+test('the person marking a task done, or retrying it without an answer, closes its question', async () => {
   const t = setup();
   try {
     const run = await t.engine.createRun({ task: 'x', providerId: 'mock', teamSize: 2 });
     const id = t.store.getTasks(run.id)[0].id;
     t.store.updateTask(run.id, id, { status: 'blocked', question: 'Which font?' });
     t.engine.updateTask(run.id, id, { status: 'todo' });
-    assert.equal(t.store.getTask(run.id, id)!.question, 'Which font?');
-    t.store.updateTask(run.id, id, { status: 'blocked' });
+    assert.equal(t.store.getTask(run.id, id)!.question, null, 'Try again goes on without the answer');
+    t.store.updateTask(run.id, id, { status: 'blocked', question: 'Which size?' });
     t.engine.updateTask(run.id, id, { status: 'done' });
     assert.equal(t.store.getTask(run.id, id)!.question, null);
     assert.throws(() => t.engine.answerTask(run.id, id, '   '), /empty/);
+    // nothing to answer: a second click doesn't record the answer twice
+    assert.throws(() => t.engine.answerTask(run.id, id, 'Large'), /no open question/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('a blocked report, retried with Try again, can finish on the next turn', () => {
+  const { s, run, task, done } = store();
+  try {
+    const agent = s.getAgent(run.id, 'a')!;
+    s.updateTask(run.id, task.id, { status: 'doing' });
+    applyOutcome(s, run, agent, s.getTask(run.id, task.id)!, 'work', parseReport('<report>{"status":"blocked","summary":"npm install failed: no network."}</report>'), noMerge);
+    assert.equal(s.getTask(run.id, task.id)!.status, 'blocked');
+    s.updateTask(run.id, task.id, { status: 'todo', question: null }); // what Try again does (engine test above)
+    s.updateTask(run.id, task.id, { status: 'doing' });
+    applyOutcome(s, run, agent, s.getTask(run.id, task.id)!, 'work', parseReport('<report>{"status":"done","summary":"Installed it."}</report>'), noMerge);
+    assert.equal(s.getTask(run.id, task.id)!.status, 'review');
+  } finally {
+    done();
+  }
+});
+
+test('a question in a fix round keeps the reviewer’s notes and its round count; the answer sends it back as a fix', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'x', providerId: 'mock', teamSize: 2 });
+    const r = t.store.getRun(run.id)!;
+    const task = t.store.getTasks(run.id).find((x) => x.reviewer)!;
+    const agent = t.store.getAgent(run.id, task.assignee!)!;
+    t.store.updateTask(run.id, task.id, { status: 'doing', attempts: 1, note: 'Make the heading bigger.' });
+    applyOutcome(t.store, r, agent, t.store.getTask(run.id, task.id)!, 'fix', parseReport('<report>{"status":"done","summary":"Done.","question":"How big?"}</report>'), noMerge);
+    let cur = t.store.getTask(run.id, task.id)!;
+    assert.equal(cur.status, 'blocked');
+    assert.equal(cur.note, 'Make the heading bigger.');
+    t.engine.answerTask(run.id, task.id, '32px');
+    cur = t.store.getTask(run.id, task.id)!;
+    assert.equal(cur.status, 'changes');
+    assert.equal(cur.attempts, 1);
+    assert.equal(cur.note, 'Make the heading bigger.');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('only a sentence that asks counts: links and code with "?" in them do not hold a task', () => {
+  assert.equal(asksSomething('Open http://localhost:5173/?tab=1 to see it.'), false);
+  assert.equal(asksSomething('Use `a ?? b` for the default.'), false);
+  assert.equal(asksSomething('Should the button be blue?'), true);
+  assert.equal(asksSomething('Which one ("small" or "large")? I can do either.'), true);
+});
+
+test('a question asked on a turn that could not move the task is still recorded and sent', async () => {
+  // The person edits main/ while T1's turn runs, so the turn can't merge: its question must not be lost.
+  class EditsMain extends QuestionTeam {
+    override async run(req: ProviderRequest) {
+      if (!/## Your turn: T1/.test(req.prompt)) return super.run(req);
+      writeFileSync(join(req.cwd!, '..', '..', 'main', 'GOAL.md'), 'edited by hand\n');
+      const res = await super.run(req);
+      return { ...res, text: `<file path="GOAL.md">\n# Goal, by the asker\n</file>\n${res.text}` };
+    }
+  }
+  const team = new EditsMain();
+  const t = setup({ extra: [team] });
+  try {
+    const run = await t.engine.createRun({ task: 'tic-tac-toe', providerId: 'questions' });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    assert.match(t.store.getTask(run.id, 'T1')!.question ?? '', /How hard/);
+    assert.ok(t.store.getMessages(run.id).some((m) => m.to === 'user' && /How hard/.test(m.body)));
   } finally {
     await t.cleanup();
   }

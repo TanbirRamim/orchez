@@ -67,9 +67,11 @@ export function runReport(store: Store, runId: string): RunReport {
 
 /** The questions still waiting for the person: asked on a task and not answered yet. */
 export function openQuestions(tasks: Task[]): RunReport['requests'] {
+  // A blocked task without a recorded question (blocked before questions were recorded, or for
+  // another reason) still needs the person: its note says what for.
   return tasks
-    .filter((t) => t.question && t.status !== 'done')
-    .map((t) => ({ from: t.assignee ?? 'team', taskId: t.id, body: t.question!, at: t.updatedAt }));
+    .filter((t) => t.status !== 'done' && (t.question || (t.status === 'blocked' && t.note)))
+    .map((t) => ({ from: t.assignee ?? 'team', taskId: t.id, body: (t.question ?? t.note)!, at: t.updatedAt }));
 }
 
 /** The status note of a finished run. */

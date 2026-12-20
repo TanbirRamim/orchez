@@ -102,7 +102,10 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   saveRef.current = save;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.repeat) return;
+      // Only while this sheet is the top dialog: not under a confirmation stacked on it.
+      const open = document.querySelectorAll('dialog[open]');
+      if (!open[open.length - 1]?.classList.contains('drawer')) return;
       if (e.key.toLowerCase() !== 's' && e.code !== 'KeyS') return;
       e.preventDefault();
       saveRef.current();

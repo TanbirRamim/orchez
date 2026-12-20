@@ -268,6 +268,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         });
         emit(runId, 'task.updated', { status: back, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
       }
+      keepQuestion(store, runId, agent, task.id, report, false);
       if (store.getRun(runId)?.status === 'running') pauseRun(store, runId, note, 'dirty');
       emit(runId, 'turn.end', { kind: pick.kind, status: report.status, verdict: null, summary: report.summary, ms: Date.now() - startedAt, usage: result.usage ?? null }, ref);
       return;
@@ -284,6 +285,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       addDiscoveredTasks(store, runId, agent, report);
       applyOutcome(store, run, agent, current, pick.kind, report, merge);
     } else {
+      keepQuestion(store, runId, agent, task.id, report, true);
       emit(
         runId,
         'run.warning',
@@ -383,10 +385,39 @@ function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: T
  * a question and doesn't hold the task.
  */
 export function questionsAsked(report: TurnReport): string | null {
-  const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && m.body.includes('?')).map((m) => m.body)]
+  const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && asksSomething(m.body)).map((m) => m.body)]
     .map((q) => q?.trim())
     .filter((q): q is string => !!q);
   return asked.length ? [...new Set(asked)].join('\n\n') : null;
+}
+
+/**
+ * Does a note to the person ask them something? A sentence that ends in "?", not one inside a
+ * link (http://localhost:5173/?tab=1) or a code span.
+ */
+export function asksSomething(body: string): boolean {
+  const prose = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/\b\w+:\/\/\S+/g, ' ');
+  return /\?(?=\s|$|["')\]])/.test(prose);
+}
+
+/**
+ * A question asked on a turn that doesn't move the task (main/ had unsaved changes, or someone
+ * changed the task meanwhile) is still recorded, and still reaches the person.
+ */
+function keepQuestion(store: Store, runId: string, agent: Agent, taskId: string, report: TurnReport, messagesPosted: boolean) {
+  const asked = questionsAsked(report);
+  const cur = store.getTask(runId, taskId);
+  if (!asked || !cur || cur.status === 'done') return;
+  const question = addQuestion(cur.question, asked);
+  if (question !== cur.question) store.updateTask(runId, taskId, { question });
+  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : asked.split('\n\n');
+  for (const body of unsent) {
+    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId });
+  }
 }
 
 /** An open question plus what was asked now, without saying the same thing twice. */
@@ -478,7 +509,8 @@ export function applyOutcome(
   }
   if (question) {
     // Done, or another turn, while the person hasn't answered yet: it waits for them instead.
-    return set('blocked', { note: report.status === 'done' ? waiting(question) : report.summary });
+    // A fix round keeps the reviewer's notes: they are still what has to change.
+    return set('blocked', { note: kind === 'fix' ? task.note : report.status === 'done' ? waiting(question) : report.summary });
   }
   if (report.status === 'done') {
     const reviewer = task.reviewer && task.reviewer !== agent.id ? resolveAgent(store, runId, task.reviewer) : null;

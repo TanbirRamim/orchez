@@ -12,7 +12,7 @@ export * from './scheduler.ts';
 export * from './lease.ts';
 export * from './settings.ts';
 export * from './safe-path.ts';
-export { runTurn, applyOutcome, type TurnContext } from './turn.ts';
+export { runTurn, applyOutcome, asksSomething, type TurnContext } from './turn.ts';
 export * from './sandbox.ts';
 export * from './abilities.ts';
 export * from './report.ts';
