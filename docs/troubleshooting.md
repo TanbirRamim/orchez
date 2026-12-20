@@ -6,15 +6,15 @@ run from your clone: `pnpm start` for the board and daemon, and
 `pnpm orchez <command>` for the CLI. `pnpm orchez --help` lists every
 command.
 
-## `Port is busy, trying ...`
+## `Port 4317 is already in use`
 
-Another process is already using the board's port (4317 by default).
-Orchez does not fail: it retries on the next port and prints the address
-it actually bound. Open the printed `Local` URL, not the one you
-expected. To free the original port instead, stop the other process
-(often an earlier Orchez board that is still running) and start again.
+Something is already listening on the board's port (4317 by default).
+Most often it's an earlier Orchez that is still running, so first try
+opening http://localhost:4317. If it's something else, stop it, or start
+Orchez on another port with `pnpm orchez serve --port 4318` (or set
+`ORCHEZ_PORT`).
 
-## No agent detected / `No agent`
+## No AI tool found / `none set up yet`
 
 Orchez drives the AI tools you already have; it does not bundle one. The
 startup banner lists which providers are ready, and
@@ -29,9 +29,9 @@ on the board to try Orchez without any agent.
 The suggested team came back empty, so there is nothing to approve. This
 usually means no provider was ready to draft the team (see above) or the
 job description was too vague to staff. Confirm a provider is ready in
-the startup banner, then describe the job in a sentence or two — what
-you want built and any constraints — and try again. You can also skip
-the suggestion and add agents yourself on the board.
+the startup banner, then describe the job in a sentence or two (what
+you want built and any constraints). The run shows why planning failed
+and a **Plan again** button that plans the same job again.
 
 ## Board does not update / stale run
 
@@ -52,7 +52,7 @@ finished work.
 - **Node too old:** Orchez needs Node 22.13 or newer (it uses the
   built-in `node:sqlite`), plus git and pnpm. No pnpm? Run
   `corepack enable` once. Upgrade Node and retry `pnpm start`.
-- **Port busy:** see above — use the printed URL.
+- **Port in use:** see the first section above.
 - **git not found:** Orchez calls `git` from the PATH; point it
   somewhere else with `ORCHEZ_GIT=/path/to/git`.
 
