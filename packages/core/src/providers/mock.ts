@@ -143,8 +143,8 @@ export class MockProvider implements Provider {
         : `# ${title}\n\nWritten by ${me}.\n`;
     const report = {
       status: 'done',
-      summary: kind === 'fix' ? `Applied the review notes on ${taskId}.` : `Finished ${taskId}.`,
-      messages: kind === 'work' ? [{ to: 'all', body: `${taskId} is ready.` }] : [],
+      summary: kind === 'fix' ? `Applied the review notes on ${taskId}.` : `Wrote a first draft in ${path}.`,
+      messages: kind === 'work' ? [{ to: 'all', body: `${taskId} is ready for review.` }] : [],
     };
     req.onActivity?.({ kind: 'tool', summary: `Wrote ${path}` });
     return `Done.\n<file path="${path}">\n${body}</file>\n<report>\n${JSON.stringify(report)}\n</report>`;

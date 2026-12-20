@@ -4,7 +4,7 @@
  *
  * Skipped (with a message) when Chrome is not installed; set ORCHEZ_CHROME to its path.
  */
-import { test, before, after } from 'node:test';
+import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -118,6 +118,8 @@ let daemon: DaemonHandle;
 let models: Server;
 let chrome: ChildProcess;
 let page: Page;
+/** Fails its first call: a run planned with it fails. Set `broken.calls = 0` to fail the next one. */
+const broken = new MockProvider({ id: 'broken', latencyMs: 0, failOnCalls: [1] });
 let home: string;
 let profile: string;
 const opened: string[] = [];
@@ -143,7 +145,7 @@ before(async () => {
     providers: new ProviderRegistry([
       new MockProvider({ latencyMs: 0 }),
       new MockProvider({ id: 'slow', latencyMs: 4000 }),
-      new MockProvider({ id: 'broken', latencyMs: 0, failOnCalls: [1] }),
+      broken,
       fakeCli('fake-ready', 'Claude Code (your subscription)', { ok: true, state: 'ready', detail: 'Signed in with subscription (max)' }),
       fakeCli('fake-signed-out', 'Codex (your ChatGPT plan)', { ok: false, state: 'signed-out', detail: 'Codex CLI is installed but not signed in.', setup }),
       fakeCli('fake-missing', 'Antigravity (your Google AI plan)', { ok: false, state: 'not-installed', detail: 'Antigravity CLI is not installed.', setup }),
@@ -763,6 +765,282 @@ test('at 390px a run works on a phone: tabs include Activity, the board is a lis
     await page.press('Escape');
     await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close');
     await page.shot('phone-run');
+  } finally {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
+});
+
+/* ------------------------------------------------- failures and the queued fixes */
+
+interface Fault {
+  method: string;
+  /** A regular expression for the request's path. */
+  path: string;
+  status?: number;
+  error?: string;
+  /** As if the daemon were gone: the request never reaches it. */
+  down?: boolean;
+  /** Wait until unfault() lets it through, as a slow daemon would. */
+  hold?: boolean;
+}
+
+/** Page code that answers some requests with a failure, holds or drops others, and counts every request. */
+const faultScript = (rules: Fault[]) => `(() => {
+  if (!window.__realFetch) window.__realFetch = window.fetch;
+  const rules = ${JSON.stringify(rules)};
+  window.__calls = [];
+  window.__held = [];
+  window.fetch = (u, o = {}) => {
+    const method = (o.method ?? 'GET').toUpperCase();
+    const path = new URL(String(u), location.href).pathname;
+    window.__calls.push(method + ' ' + path);
+    const r = rules.find((r) => (r.method === '*' || r.method === method) && new RegExp(r.path).test(path));
+    if (!r) return window.__realFetch(u, o);
+    if (r.down) return Promise.reject(new TypeError('Failed to fetch'));
+    if (r.hold) return new Promise((res, rej) => window.__held.push(() => window.__realFetch(u, o).then(res, rej)));
+    return Promise.resolve(new Response(JSON.stringify({ error: r.error ?? 'Something went wrong.' }), { status: r.status ?? 500, headers: { 'content-type': 'application/json' } }));
+  };
+  return true;
+})()`;
+const fault = (rules: Fault[]) => page.eval(faultScript(rules));
+const unfault = () => page.eval(`(() => { (window.__held ?? []).splice(0).forEach((go) => go()); if (window.__realFetch) window.fetch = window.__realFetch; return true; })()`);
+// A test that fails half-way must not leave the next one talking to a broken daemon.
+afterEach(async () => {
+  if (page) await unfault().catch(() => undefined);
+});
+const calls = (re: string) => page.eval<number>(`(window.__calls ?? []).filter((c) => new RegExp(${JSON.stringify(re)}).test(c)).length`);
+const toastSays = (text: string) => `[...document.querySelectorAll('.toast-msg')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`;
+const enabledButton = (text: string) => `!![...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled)`;
+const menuItem = (text: string) => `[...document.querySelectorAll('[role^=menuitem]')].find((b) => b.textContent.includes(${JSON.stringify(text)}))`;
+
+test('offline, the page asks the daemon once every few seconds, not twice, and comes back by itself', { skip }, async () => {
+  await page.goto(`${base()}/#/new`);
+  const { identifier } = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: faultScript([{ method: 'GET', path: '^/api/runs$', down: true }]) });
+  let n = 0;
+  try {
+    await page.send('Page.reload');
+    await page.until(`document.querySelector('.offline h1')?.textContent === "Orchez isn't running"`, 'the offline screen');
+    await page.eval(`window.__calls.length = 0`);
+    await sleep(6500);
+    n = await calls('^GET /api/runs$');
+  } finally {
+    await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    await unfault();
+  }
+  await page.until(`!!document.querySelector('.app')`, 'the app, once the daemon answers', 8000);
+  assert.ok(n >= 1 && n <= 2, `${n} checks in 6.5 seconds: one timer, every 3 to 4 seconds`);
+});
+
+test('the open file preview is fetched again only when that file changes, not on every event', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  const label = await page.until<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md'))?.textContent.trim()`, 'the file list');
+  await page.click(label);
+  await page.until(`document.querySelector('.file-preview pre')?.textContent.includes('Written by builder')`, 'the file preview');
+  await fault([]);
+  for (let i = 1; i <= 3; i++) {
+    await api(`/api/runs/${run.id}`, { method: 'PATCH', body: JSON.stringify({ settings: { maxTurns: 40 + i } }) });
+    await sleep(500);
+  }
+  assert.ok((await calls(`^GET /api/runs/${run.id}/files$`)) >= 1, 'the events reached the page');
+  assert.equal(await calls(`^GET /api/runs/${run.id}/file$`), 0, 'the unchanged file was not fetched again');
+  // a changed file is shown fresh
+  writeFileSync(join(run.workspace, 'main', 'work', 'T1.md'), '# Photosynthesis\n\nEdited by hand, a little longer now.\n');
+  await api(`/api/runs/${run.id}`, { method: 'PATCH', body: JSON.stringify({ settings: { maxTurns: 50 } }) });
+  await page.until(`document.querySelector('.file-preview pre')?.textContent.includes('Edited by hand')`, 'the changed file in the preview');
+  await unfault();
+});
+
+test('a half-typed message and its recipient survive hiding and showing the activity panel', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  const second = daemon.engine.store.getAgents(run.id)[1];
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the composer');
+  await page.eval(setField('.composer-input', 'Use British spelling'));
+  await page.eval(setField('.composer .to-pick', second.id));
+  await page.eval(`document.querySelector('[aria-label="Hide activity panel"]').click()`);
+  await page.until(`!document.querySelector('.composer-input')`, 'the panel to hide');
+  await page.eval(`document.querySelector('[aria-label="Activity panel"]').click()`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the panel to show again');
+  assert.equal(await page.eval(`document.querySelector('.composer-input').value`), 'Use British spelling');
+  assert.equal(await page.eval(`document.querySelector('.composer .to-pick').value`), second.id);
+  // sent, it's cleared as before
+  await page.eval(`document.querySelector('.send-btn').click()`);
+  await page.until(`document.querySelector('.composer-input').value === ''`, 'the sent message to clear');
+  assert.equal(daemon.engine.store.getMessages(run.id).at(-1)?.body, 'Use British spelling');
+});
+
+test('Delete is disabled while another action is on its way', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: 'POST', path: '/start$', hold: true }]);
+  await page.click('Start the team');
+  await page.until(`document.querySelector('[data-slot=primary]')?.disabled`, 'Start to be in flight');
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  const disabled = await page.until<string>(`(() => { const b = ${menuItem('Delete run')}; return b ? String(b.disabled) : null; })()`, 'the Delete item');
+  assert.equal(disabled, 'true', 'Delete waits for the start to finish');
+  await page.press('Escape');
+  await unfault();
+  await page.until(`document.querySelector('.pill')?.textContent.trim() !== 'Draft'`, 'the run to start');
+  await daemon.engine.waitForLoop(run.id);
+});
+
+test('"Click again to remove" goes back to "Remove from team" after a few seconds', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card');
+  await page.click('Remove from team');
+  await page.until(enabledButton('Click again to remove'), 'the confirmation');
+  await sleep(4500);
+  assert.ok(await page.eval(enabledButton('Remove from team')), 'the confirmation timed out');
+  assert.ok(!(await page.eval(`${enabledButton('Click again to remove')}`)));
+  assert.equal(daemon.engine.store.getAgents(run.id).length, 2, 'nobody was removed');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the job card to close');
+});
+
+test('when Start, Pause or Plan again fails, the app says why and the button works again', { skip }, async () => {
+  const store = daemon.engine.store;
+  // Start
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: 'POST', path: '/start$', status: 409, error: 'Another run is using this folder.' }]);
+  await page.click('Start the team');
+  await page.until(toastSays('Another run is using this folder.'), 'the start error');
+  await page.until(enabledButton('Start the team'), 'Start to work again');
+  assert.equal(store.getRun(run.id)!.status, 'draft');
+  await unfault();
+  // Pause
+  const slow = await draftRun('slow', 2);
+  await page.goto(`${base()}/#/run/${slow.id}`);
+  await page.click('Start the team');
+  await page.until(enabledButton('Pause'), 'the run to start');
+  await fault([{ method: 'POST', path: '/pause$', status: 500, error: 'Could not pause.' }]);
+  await page.click('Pause');
+  await page.until(toastSays('Could not pause.'), 'the pause error');
+  await page.until(enabledButton('Pause'), 'Pause to work again');
+  assert.equal(store.getRun(slow.id)!.status, 'running');
+  await unfault();
+  await daemon.engine.stop(slow.id);
+  await daemon.engine.waitForLoop(slow.id);
+  // Plan again
+  broken.calls = 0;
+  await assert.rejects(daemon.engine.createRun({ task: 'Plan me after a second failure.', providerId: 'broken', teamSize: 2 }));
+  const failed = store.listRuns().find((r) => r.task === 'Plan me after a second failure.')!;
+  await page.goto(`${base()}/#/run/${failed.id}`);
+  await page.until(enabledButton('Plan again'), 'the Plan again button');
+  await fault([{ method: 'POST', path: '/plan$', status: 500, error: 'The planner is not available.' }]);
+  await page.click('Plan again');
+  await page.until(toastSays('The planner is not available.'), 'the plan-again error');
+  await page.until(enabledButton('Plan again'), 'Plan again to work again');
+  assert.equal(store.getRun(failed.id)!.status, 'failed');
+  await unfault();
+});
+
+test('if the daemon goes away in the middle of an action, the app says so and recovers when it is back', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: '*', path: '^/api/', down: true }]);
+  await page.click('Start the team');
+  await page.until(toastSays('Cannot reach the Orchez daemon on this machine.'), 'the unreachable error');
+  await page.until(`document.querySelector('.conn')?.textContent.includes('Reconnecting')`, 'the sidebar to say it is reconnecting', 8000);
+  assert.ok(await page.eval(`document.querySelector('[data-slot=primary]').disabled`), 'no actions while the daemon is away');
+  assert.equal(daemon.engine.store.getRun(run.id)!.status, 'draft');
+  await unfault();
+  await page.until(`document.querySelector('.conn')?.textContent.includes('Running on this computer')`, 'the connection to come back', 8000);
+  await page.until(enabledButton('Start the team'), 'Start to work again');
+  await page.click('Start the team');
+  await daemon.engine.waitForLoop(run.id);
+  await page.until(`document.querySelector('.pill')?.textContent.trim() !== 'Draft'`, 'the run to start');
+});
+
+test('when an answer, a delete or a budget change fails, the app says why and keeps what was typed', { skip }, async () => {
+  const store = daemon.engine.store;
+  const run = await draftRun('mock', 2);
+  store.updateTask(run.id, 'T1', { status: 'blocked', note: 'Which grade level?' });
+  store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
+  // Answer
+  await fault([{ method: 'POST', path: '/messages$', status: 500, error: 'The inbox is locked.' }]);
+  await page.eval(setField('#ask-T1', 'Ninth grade'));
+  await page.click('Answer');
+  await page.until(toastSays('The inbox is locked.'), 'the answer error');
+  await page.until(enabledButton('Answer'), 'Answer to work again');
+  assert.equal(await page.eval(`document.querySelector('#ask-T1').value`), 'Ninth grade', 'the answer is kept');
+  assert.equal(store.getTask(run.id, 'T1')!.status, 'blocked');
+  assert.equal(store.getMessages(run.id).length, 0);
+  // Budget
+  await fault([{ method: 'PATCH', path: `^/api/runs/${run.id}$`, status: 500, error: 'Settings are read-only right now.' }]);
+  await page.eval(`document.querySelector('.meter-btn').click()`);
+  await page.until(`!!document.querySelector('.budget-pop input')`, 'the budget popover');
+  const before = store.getRun(run.id)!.settings.maxTurns;
+  await page.eval(setField('.budget-pop input', String(before + 5)));
+  await page.click(`Set the budget to ${before + 5}`);
+  await page.until(`[...document.querySelectorAll('.budget-note.bad')].some((n) => n.textContent.includes('Settings are read-only right now.'))`, 'the budget error in the popover');
+  assert.equal(await page.eval(`document.querySelector('.budget-pop input').value`), String(before + 5));
+  assert.ok(await page.eval(enabledButton(`Set the budget to ${before + 5}`)), 'the button works again');
+  assert.equal(store.getRun(run.id)!.settings.maxTurns, before);
+  await page.press('Escape');
+  // Delete
+  store.updateRun(run.id, { status: 'stopped' });
+  await fault([{ method: 'DELETE', path: `^/api/runs/${run.id}$`, status: 500, error: 'The folder is in use.' }]);
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  await page.click('Delete run');
+  await page.click('Click again to delete');
+  await page.until(toastSays('The folder is in use.'), 'the delete error');
+  assert.equal(await page.eval(`location.hash`), `#/run/${run.id}`, 'still on the run');
+  await sleep(800);
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  const disabled = await page.until<string>(`(() => { const b = ${menuItem('Delete run')}; return b ? String(b.disabled) : null; })()`, 'the Delete item');
+  assert.equal(disabled, 'false', 'Delete can be tried again');
+  await page.press('Escape');
+  await unfault();
+  assert.equal((await api(`/api/runs/${run.id}`)).status, 200);
+});
+
+test('design: Orchez lines are quiet one-liners, the phone shows a picked file name once, and 768 has no empty To-do hole', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  // the feed: "Every task is done" is one small line with its time, no name or mark
+  const sys = await page.until<{ meta: boolean; mark: boolean; time: boolean; size: number; body: number } | null>(
+    `(() => { const row = [...document.querySelectorAll('.feed-row')].find((r) => r.textContent.includes('Every task is done')); if (!row) return null;
+      return { meta: !!row.querySelector('.feed-meta'), mark: !!row.querySelector('.sys-mark'), time: !!row.querySelector('.feed-text time'),
+        size: parseFloat(getComputedStyle(row.querySelector('.feed-text')).fontSize), body: parseFloat(getComputedStyle(document.body).fontSize) }; })()`,
+    'the done line',
+  );
+  assert.deepEqual({ meta: sys!.meta, mark: sys!.mark, time: sys!.time }, { meta: false, mark: false, time: true });
+  assert.ok(sys!.size < sys!.body, 'smaller than the team’s lines');
+  // 768: every task is done, so To do, Working and In review are empty and step aside
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 1024, deviceScaleFactor: 1, mobile: false });
+  try {
+    await page.eval(`document.querySelector('#tab-board').click()`);
+    await page.until(`document.querySelectorAll('.board-col').length === 4`, 'the board');
+    assert.equal(await page.eval(`[...document.querySelectorAll('.col-empty')].filter((e) => e.offsetParent).length`), 0, 'no dashed placeholders at 768');
+    assert.equal(await page.eval(`[...document.querySelectorAll('.board-col')].filter((e) => e.offsetParent).length`), 1, 'only Done shows');
+    // 390: the picked file's name shows in the list, not again over its contents
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page.eval(`document.querySelector('#tab-result').click()`);
+    const label = await page.until<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md'))?.textContent.trim()`, 'the file list');
+    await page.click(label);
+    await page.until(`!!document.querySelector('.file-preview pre')`, 'the preview');
+    const shown = await page.eval<number>(`[...document.querySelectorAll('.result *')].filter((e) => e.offsetParent && e.children.length === 0 && e.textContent.trim() === 'work/T1.md').length`);
+    assert.equal(shown, 1, 'the file name shows once');
+    assert.ok(await page.eval(`document.querySelector('.preview-label').offsetParent !== null`), 'the preview says what it is');
+    await page.shot('phone-result-once');
   } finally {
     await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
   }

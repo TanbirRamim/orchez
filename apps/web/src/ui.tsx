@@ -241,6 +241,20 @@ export function EmptyState({ icon, title, children, action, heading }: { icon?: 
   );
 }
 
+/** How long a "Click again to …" confirmation waits before it quietly goes back. */
+export const CONFIRM_MS = 4000;
+
+/** A two-step confirmation that disarms itself after CONFIRM_MS, so a stray click much later can't confirm. */
+export function useArmed(ms = CONFIRM_MS) {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), ms);
+    return () => window.clearTimeout(t);
+  }, [armed, ms]);
+  return [armed, setArmed] as const;
+}
+
 /** True while a media query matches; follows changes. */
 export function useMedia(query: string) {
   const [match, setMatch] = useState(() => typeof window !== 'undefined' && window.matchMedia(query).matches);

@@ -103,6 +103,8 @@ export interface RunCheckReport {
 export interface ResultFile {
   path: string;
   size: number;
+  /** Last change, in ms. */
+  mtime?: number;
 }
 
 export interface ResultFilePreview extends ResultFile {

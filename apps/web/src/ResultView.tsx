@@ -55,10 +55,13 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
 
   // A new file shows the spinner, not the last file's contents under its name.
   useEffect(() => setPreview(null), [selected]);
+  // The open file is fetched again only when the list says it changed (size or time),
+  // not on every burst of events while the team works.
+  const listed = selected ? files?.find((f) => f.path === selected) : undefined;
+  const version = listed ? `${listed.size}:${listed.mtime ?? ''}` : 'gone';
   useEffect(() => {
     if (!selected) return;
     let live = true;
-    // reloads as the team works, debounced like the file list
     const t = window.setTimeout(() => {
       api.resultFile(run.id, selected).then(
         (p) => live && setPreview(p),
@@ -69,7 +72,7 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
       live = false;
       window.clearTimeout(t);
     };
-  }, [run.id, selected, lastSeq]);
+  }, [run.id, selected, version]);
 
   // The tab opens before the request, so the browser doesn't treat it as an unasked pop-up.
   const openPage = async () => {
@@ -182,9 +185,12 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
             ) : (
               <>
                 <div className="file-preview-head">
-                  <FileIcon path={preview.path} />
-                  <span className="mono">{preview.path}</span>
-                  <span className="file-size">{size(preview.size)}</span>
+                  <span className="preview-id">
+                    <FileIcon path={preview.path} />
+                    <span className="mono">{preview.path}</span>
+                    <span className="file-size">{size(preview.size)}</span>
+                  </span>
+                  <span className="preview-label">Contents</span>
                   <span className="spacer" />
                   <Tip label="Copy contents">
                     <button type="button" className="icon-btn sm" aria-label="Copy the file's contents" onClick={() => copy(preview.text ?? '', 'Contents')}>

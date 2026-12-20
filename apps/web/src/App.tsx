@@ -329,10 +329,8 @@ export function Toasts({ items, onDismiss }: { items: ToastItem[]; onDismiss: (i
 /** The daemon isn't answering and nothing has loaded yet: say what to run, and keep trying. */
 function Offline({ onRetry, toast, toasts, onDismiss }: { onRetry: () => Promise<void>; toast: (m: string) => void; toasts: ToastItem[]; onDismiss: (id: number) => void }) {
   const [checking, setChecking] = useState(false);
-  useEffect(() => {
-    const t = window.setInterval(onRetry, 3000);
-    return () => window.clearInterval(t);
-  }, [onRetry]);
+  // No timer of its own: the app already asks for the run list every few seconds, and
+  // that request is what brings this screen back to the app.
   const cmds = [
     { label: 'Installed from npm', cmd: 'npx orchez serve' },
     { label: 'In a clone of the repo', cmd: 'pnpm start' },

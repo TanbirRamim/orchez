@@ -352,8 +352,9 @@ export class Workspace {
   }
 
   /** The result folder's files for the app: no .git, no .team/, no links. */
-  listResult(limit = 2000): { path: string; size: number }[] {
-    const out: { path: string; size: number }[] = [];
+  /** The result's files, with size and last change, so a window can tell when one changed. */
+  listResult(limit = 2000): { path: string; size: number; mtime: number }[] {
+    const out: { path: string; size: number; mtime: number }[] = [];
     const walk = (d: string) => {
       for (const name of readdirSync(d).sort()) {
         if (out.length >= limit) return;
@@ -362,7 +363,7 @@ export class Workspace {
         const st = lstatSync(p);
         if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(p);
-        else if (st.isFile()) out.push({ path: relative(this.repo, p).split(sep).join('/'), size: st.size });
+        else if (st.isFile()) out.push({ path: relative(this.repo, p).split(sep).join('/'), size: st.size, mtime: Math.round(st.mtimeMs) });
       }
     };
     if (existsSync(this.repo)) walk(this.repo);

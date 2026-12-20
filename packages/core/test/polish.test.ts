@@ -122,3 +122,40 @@ test('planning again reads as a sentence in the feed, not "Status: planning"', a
   const d = describeEvent({ seq: 1, runId: 'r', type: 'run.status', data: { status: 'planning', note: 'Planning again' }, agentId: null, taskId: null, ts: 0 } as never);
   assert.equal(d?.text, 'Planning the team again');
 });
+
+test('a finish line does not repeat itself when the summary only restates it ("Finished T1: Finished T1.")', async () => {
+  const { describeEvent } = await import('../src/index.ts');
+  const ev = (data: Record<string, unknown>, taskId = 'T1') =>
+    describeEvent({ seq: 1, runId: 'r', type: 'turn.end', data, agentId: 'a1', taskId, createdAt: 0 } as never, [{ id: 'a1', name: 'Builder' }]);
+  assert.equal(ev({ kind: 'work', status: 'done', summary: 'Finished T1.' })?.text, 'Finished T1');
+  assert.equal(ev({ kind: 'work', status: 'done', summary: 'finished t1' })?.text, 'Finished T1');
+  assert.equal(ev({ kind: 'work', status: 'done', summary: 'Finished T1.', verified: { method: 'read' } })?.text, 'Finished T1 (read only)');
+  assert.equal(ev({ kind: 'work', status: 'blocked', summary: 'Blocked on T1.' })?.text, 'Blocked on T1');
+  assert.equal(ev({ kind: 'review', verdict: 'approve', summary: 'Approved T1.' })?.text, 'Approved T1');
+  // a summary that says something more is kept
+  assert.equal(ev({ kind: 'work', status: 'done', summary: 'Wrote work/T1.md.' })?.text, 'Finished T1: Wrote work/T1.md.');
+  assert.equal(ev({ kind: 'work', status: 'done', summary: 'Finished T1 and added tests.' })?.text, 'Finished T1: Finished T1 and added tests.');
+});
+
+test('the demo team says what it did, not the same news twice in a row', async () => {
+  const { describeEvent } = await import('../src/index.ts');
+  const { setup } = await import('./helpers.ts');
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'Write a short guide to tea.', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    const agents = t.store.getAgents(run.id);
+    const lines = t.store
+      .eventsAfter(run.id, 0, 9999)
+      .map((e) => describeEvent(e, agents))
+      .filter((d) => d && !d.minor)
+      .map((d) => d!.text);
+    for (const l of lines) assert.doesNotMatch(l, /^(Finished|Approved|Blocked on) (T\d+)\b.*: \1 \2\.?$/, `repeats itself: ${l}`);
+    // the hand-off message adds something the finish line doesn't: who it's for or where the work is
+    const handoffs = lines.filter((l) => /^to .*: T\d+ is ready/.test(l));
+    assert.ok(handoffs.length > 0, 'the mock still hands work over');
+    for (const l of handoffs) assert.doesNotMatch(l, /^to everyone: T\d+ is ready\.$/, `says nothing the finish line doesn't: ${l}`);
+  } finally {
+    await t.cleanup();
+  }
+});

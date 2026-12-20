@@ -2395,6 +2395,22 @@ details[open] > summary .chev {
 .feed-more:hover {
   color: var(--text);
 }
+/* Orchez's own lines (started, paused, done) are signposts, not voices: one small line, no name or mark. */
+.feed-row.system {
+  padding-top: var(--s-1);
+  padding-bottom: var(--s-1);
+}
+.feed-row.system .feed-text {
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+.feed-row.system .feed-text.warning,
+.feed-row.system .feed-text.danger {
+  color: var(--text-2);
+}
+.feed-row.system .feed-time {
+  margin-left: var(--s-2);
+}
 .feed-row.minor .feed-text {
   color: var(--text-3);
   font-size: var(--fs-small);
@@ -2818,6 +2834,16 @@ details[open] > summary .chev {
   white-space: nowrap;
   color: var(--text);
 }
+.preview-id {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  min-width: 0;
+}
+.preview-label {
+  display: none;
+  color: var(--text-2);
+}
 .file-preview-head svg {
   flex-shrink: 0;
   color: var(--text-3);
@@ -3012,6 +3038,11 @@ details[open] > summary .chev {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     row-gap: var(--s-6);
   }
+  /* Two columns to a row: an empty column would leave a dashed hole beside a full one,
+     so it steps aside and the others move up. Four across, it holds its place. */
+  .board-col:has(.col-empty) {
+    display: none;
+  }
 }
 
 @media (max-width: 900px) {
@@ -3161,9 +3192,6 @@ details[open] > summary .chev {
     border-radius: 0;
     background: none;
   }
-  .board-col:has(.col-empty) {
-    display: none;
-  }
   .board-col .col .task {
     padding: 10px var(--s-3);
     gap: 2px;
@@ -3186,6 +3214,13 @@ details[open] > summary .chev {
   .files-col {
     border-right: 0;
     border-bottom: 1px solid var(--line);
+  }
+  /* Stacked, the picked file's name and size are right above in the list: don't say them twice. */
+  .preview-id {
+    display: none;
+  }
+  .preview-label {
+    display: inline;
   }
   .file-list {
     max-height: 220px;

@@ -67,11 +67,12 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
       if (d.kind === 'review') {
         if (!d.verdict) return { ...base, text: `Reviewed${task} without a clear verdict; will look again`, tone: 'neutral' };
         const ok = d.verdict === 'approve';
-        return { ...base, text: `${ok ? 'Approved' : 'Asked for changes on'}${task}${how}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: ok ? 'success' : 'warning' };
+        const head = `${ok ? 'Approved' : 'Asked for changes on'}${task}`;
+        return { ...base, text: `${head}${how}${more(head, d.summary)}`, tone: ok ? 'success' : 'warning' };
       }
       const st = s(d.status);
-      const text = st === 'done' ? `Finished${task}${how}` : st === 'blocked' ? `Blocked on${task}` : `Paused work on${task}`;
-      return { ...base, text: `${text}${d.summary ? `: ${s(d.summary)}` : ''}`, tone: st === 'done' ? 'success' : st === 'blocked' ? 'danger' : 'neutral' };
+      const head = st === 'done' ? `Finished${task}` : st === 'blocked' ? `Blocked on${task}` : `Paused work on${task}`;
+      return { ...base, text: `${head}${st === 'done' ? how : ''}${more(head, d.summary)}`, tone: st === 'done' ? 'success' : st === 'blocked' ? 'danger' : 'neutral' };
     }
     case 'turn.error':
       return { ...base, text: d.aborted ? `Interrupted${task}` : `Problem${task}: ${s(d.message)}`, tone: d.aborted ? 'warning' : 'danger' };
@@ -92,6 +93,13 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     default:
       return null;
   }
+}
+
+/** ": summary", unless the summary only says the line again ("Finished T1: Finished T1."). */
+function more(head: string, summary: unknown): string {
+  const text = s(summary).trim();
+  const bare = (v: string) => v.toLowerCase().replace(/[\s.!]+$/, '');
+  return !text || bare(text) === bare(head) ? '' : `: ${text}`;
 }
 
 /** How a check was done, for the feed: " (ran it)", " (looked at the page)", " (read only)". */

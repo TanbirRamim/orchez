@@ -4,7 +4,7 @@ import type { Agent, Run } from '@orchez/core/types';
 import { bulletsToList, CARD_SECTIONS, setSection, toJobCard, type CardSectionKey } from '@orchez/core/prompt';
 import { api } from './api.ts';
 import type { Toast } from './hooks.ts';
-import { Avatar, CloseButton, Kbd, Modal, MOD } from './ui.tsx';
+import { Avatar, CloseButton, Kbd, Modal, MOD, useArmed } from './ui.tsx';
 
 type Mode = 'plain' | 'advanced';
 
@@ -46,7 +46,7 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   // Remount plain fields when the text changed in the full prompt, so they re-read it.
   const [plainKey, setPlainKey] = useState(0);
   const [busy, setBusy] = useState(false);
-  const [confirmRemove, setConfirmRemove] = useState(false);
+  const [confirmRemove, setConfirmRemove] = useArmed();
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const dirty = draft !== agent.prompt || name.trim() !== agent.name;

@@ -11,6 +11,12 @@ const GROUP_MS = 3 * 60_000;
 /** Longer messages show three lines until opened, so one report can't fill the panel. */
 const LONG = 200;
 
+/** What's typed in the composer, and to whom. Kept by the run screen, so hiding the feed keeps it. */
+export interface Draft {
+  to: string;
+  text: string;
+}
+
 function ToneIcon({ tone }: { tone: DescribedEvent['tone'] }) {
   if (tone === 'success') return <CircleCheck size={13} className="tone-icon green" aria-hidden />;
   if (tone === 'warning') return <TriangleExclamationPoint size={13} className="tone-icon amber" aria-hidden />;
@@ -24,6 +30,8 @@ export function ActivityFeed({
   live,
   toast,
   composerRef,
+  draft,
+  onDraft,
   asTab,
   onHide,
 }: {
@@ -32,14 +40,17 @@ export function ActivityFeed({
   live: boolean | null;
   toast: Toast;
   composerRef?: RefObject<HTMLInputElement | null>;
+  draft: Draft;
+  onDraft: (d: Draft) => void;
   /** Shown as a tab of the run screen (narrow windows) instead of a side panel. */
   asTab?: boolean;
   onHide?: () => void;
 }) {
   const { run, agents } = snap;
   const [details, setDetails] = useState(false);
-  const [to, setTo] = useState('all');
-  const [text, setText] = useState('');
+  const { to, text } = draft;
+  const setTo = (v: string) => onDraft({ ...draft, to: v });
+  const setText = (v: string) => onDraft({ ...draft, text: v });
   const [sending, setSending] = useState(false);
   const [unseen, setUnseen] = useState(0);
   const [open, setOpen] = useState<Set<number>>(() => new Set());
@@ -79,7 +90,7 @@ export function ActivityFeed({
     setSending(true);
     try {
       await api.message(run.id, { to, body: text.trim() });
-      setText('');
+      onDraft({ to, text: '' });
       toBottom();
     } catch (e) {
       toast((e as Error).message, 'error');
@@ -137,17 +148,19 @@ export function ActivityFeed({
           <ol className="feed-list">
             {rows.map((d, i) => {
               const prev = rows[i - 1];
-              const grouped = !!prev && !d.minor && !prev.minor && prev.who === d.who && d.at - prev.at < GROUP_MS && d.tone !== 'warning';
+              // Orchez's own lines: one quiet line with the time at its end.
+              const system = d.who === null && !d.minor;
+              const grouped = !system && !!prev && !d.minor && !prev.minor && prev.who === d.who && d.at - prev.at < GROUP_MS && d.tone !== 'warning';
               const agent = agents.find((a) => a.name === d.who) ?? null;
               const toYou = d.text.startsWith('to you:');
               const fromYou = d.who === 'You';
               return (
-                <li key={d.seq} className={`feed-row${d.minor ? ' minor' : ''}${grouped ? ' grouped' : ''}${toYou ? ' to-you' : ''}${fromYou ? ' from-you' : ''}`}>
+                <li key={d.seq} className={`feed-row${d.minor ? ' minor' : ''}${system ? ' system' : ''}${grouped ? ' grouped' : ''}${toYou ? ' to-you' : ''}${fromYou ? ' from-you' : ''}`}>
                   <span className="feed-gutter">
-                    {grouped || d.minor ? null : agent ? <Avatar agent={agent} size="sm" /> : <span className="sys-mark" aria-hidden />}
+                    {grouped || d.minor || system ? null : agent ? <Avatar agent={agent} size="sm" /> : <span className="sys-mark" aria-hidden />}
                   </span>
                   <div className="feed-body">
-                    {!grouped && !d.minor && (
+                    {!grouped && !d.minor && !system && (
                       <div className="feed-meta">
                         <span className="feed-who">{d.who ?? 'Orchez'}</span>
                         <time className="feed-time" dateTime={new Date(d.at).toISOString()} title={fullTime(d.at)}>
@@ -164,6 +177,11 @@ export function ActivityFeed({
                         </>
                       ) : (
                         d.text
+                      )}
+                      {system && (
+                        <time className="feed-time" dateTime={new Date(d.at).toISOString()} title={fullTime(d.at)}>
+                          {timeOf(d.at)}
+                        </time>
                       )}
                     </p>
                     {d.text.length > LONG && (

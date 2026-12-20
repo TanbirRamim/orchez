@@ -25,10 +25,10 @@ import type { Run, RunSnapshot, Task } from '@orchez/core/types';
 import { BudgetMeter, ContinueButton } from './Budget.tsx';
 import { api, ApiError, type ProviderInfo } from './api.ts';
 import { useRun, type Toast } from './hooks.ts';
-import { EmptyState, Menu, MenuButton, RunStatusPill, Skeleton, Spinner, Tip, useMedia } from './ui.tsx';
+import { EmptyState, Menu, MenuButton, RunStatusPill, Skeleton, Spinner, Tip, useArmed, useMedia } from './ui.tsx';
 import { TeamView } from './TeamView.tsx';
 import { BoardView } from './BoardView.tsx';
-import { ActivityFeed } from './ActivityFeed.tsx';
+import { ActivityFeed, type Draft } from './ActivityFeed.tsx';
 import { ResultView } from './ResultView.tsx';
 import { useCommands, type Command } from './commands.tsx';
 
@@ -145,6 +145,9 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
   });
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState<'agent' | 'task' | null>(null);
+  // The composer's text lives here, not in the feed: hiding the panel (or the window
+  // narrowing it into a tab) unmounts the feed, and a half-typed message must survive that.
+  const [draft, setDraft] = useState<Draft>({ to: 'all', text: '' });
   const composer = useRef<HTMLInputElement>(null);
   // The Activity tab only exists while the feed has no room of its own.
   const current: Tab = tab === 'activity' && !narrow ? 'team' : tab;
@@ -251,7 +254,17 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
   ];
 
   const feed = (
-    <ActivityFeed snap={snap} events={events} live={props.offline ? false : props.live} toast={toast} composerRef={composer} asTab={narrow} onHide={narrow ? undefined : toggleFeed} />
+    <ActivityFeed
+      snap={snap}
+      events={events}
+      live={props.offline ? false : props.live}
+      toast={toast}
+      composerRef={composer}
+      draft={draft}
+      onDraft={setDraft}
+      asTab={narrow}
+      onHide={narrow ? undefined : toggleFeed}
+    />
   );
 
   return (
@@ -278,6 +291,7 @@ function RunScreen(props: Props & { snap: RunSnapshot; events: ReturnType<typeof
         <MoreMenu
           run={run}
           disabled={props.offline}
+          busy={busy}
           onOpen={openFolder}
           onCopy={copyPath}
           onDelete={remove}
@@ -481,12 +495,7 @@ function Controls({
 }
 
 function StopButton({ disabled, onStop }: { disabled: boolean; onStop: () => void }) {
-  const [armed, setArmed] = useState(false);
-  useEffect(() => {
-    if (!armed) return;
-    const t = window.setTimeout(() => setArmed(false), 4000);
-    return () => window.clearTimeout(t);
-  }, [armed]);
+  const [armed, setArmed] = useArmed();
   return (
     <button
       className={`btn ${armed ? 'danger-solid' : 'ghost danger'}`}
@@ -507,6 +516,7 @@ function StopButton({ disabled, onStop }: { disabled: boolean; onStop: () => voi
 function MoreMenu({
   run,
   disabled,
+  busy,
   onOpen,
   onCopy,
   onDelete,
@@ -515,14 +525,16 @@ function MoreMenu({
 }: {
   run: Run;
   disabled: boolean;
+  /** Another action (start, pause, a delete) is on its way: Delete waits for it. */
+  busy: boolean;
   onOpen: () => void;
   onCopy: () => void;
   onDelete: () => void;
   onStop?: () => void;
   providerLabel: string;
 }) {
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [confirmStop, setConfirmStop] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useArmed();
+  const [confirmStop, setConfirmStop] = useArmed();
   const live = run.status === 'running' || run.status === 'planning';
   return (
     <Menu
@@ -547,15 +559,15 @@ function MoreMenu({
         { label: 'Open result folder', icon: <FolderOpen size={15} />, disabled: run.status === 'planning', onSelect: onOpen },
         { label: 'Copy folder path', icon: <Copy size={15} />, onSelect: onCopy },
         'sep',
-        confirmDelete
+        confirmDelete && !busy
           ? { label: 'Click again to delete', icon: <Trash size={15} />, danger: true, onSelect: onDelete }
           : {
               label: 'Delete run',
               icon: <Trash size={15} />,
               danger: true,
               keepOpen: true,
-              disabled: live,
-              title: live ? 'Stop the run before deleting it.' : 'Deletes the run and its folder, including the result.',
+              disabled: live || busy,
+              title: live ? 'Stop the run before deleting it.' : busy ? 'Wait for the last action to finish.' : 'Deletes the run and its folder, including the result.',
               onSelect: () => setConfirmDelete(true),
             },
       ]}

@@ -4,8 +4,8 @@
 <time>           · Team ready for review
 <time>           ● Run started
 <time>  Builder  ● Working on T1: Build the first version
-<time>  Builder  · to everyone: T1 is ready.
-<time>  Builder  ✓ Finished T1: Finished T1.
+<time>  Builder  · to everyone: T1 is ready for review.
+<time>  Builder  ✓ Finished T1: Wrote a first draft in work/T1.md.
 <time>  Tester   ● Reviewing T1: Build the first version
 <time>  Tester   ! Asked for changes on T1 (read only): T1 needs one more pass.
 <time>  Builder  ● Fixing T1: Build the first version
@@ -13,8 +13,8 @@
 <time>  Tester   ● Reviewing T1: Build the first version
 <time>  Tester   ✓ Approved T1 (read only): T1 looks good.
 <time>  Tester   ● Working on T2: Add checks
-<time>  Tester   · to everyone: T2 is ready.
-<time>  Tester   ✓ Finished T2: Finished T2.
+<time>  Tester   · to everyone: T2 is ready for review.
+<time>  Tester   ✓ Finished T2: Wrote a first draft in work/T2.md.
 <time>  Builder  ● Reviewing T2: Add checks
 <time>  Builder  ! Asked for changes on T2 (read only): T2 needs one more pass.
 <time>  Tester   ● Fixing T2: Add checks
@@ -22,6 +22,6 @@
 <time>  Builder  ● Reviewing T2: Add checks
 <time>  Builder  ✓ Approved T2 (read only): T2 looks good.
 <time>  Tester   ● Working on T3: Final check
-<time>  Tester   · to everyone: T3 is ready.
-<time>  Tester   ✓ Finished T3 (read only): Finished T3.
+<time>  Tester   · to everyone: T3 is ready for review.
+<time>  Tester   ✓ Finished T3 (read only): Wrote a first draft in work/T3.md.
 <time>           ! Every task is done, but nobody ran the work or opened the page
