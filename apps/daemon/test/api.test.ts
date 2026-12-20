@@ -422,3 +422,40 @@ test('an agent can\'t be renamed to nothing, messages must go to someone on the 
     await t.done();
   }
 });
+
+test('start with more turns: a whole number from 1 to 1000 in a JSON object, never while running, and never past 1000', async () => {
+  const t = make();
+  try {
+    const run = await t.engine.createRun({ task: 'x', providerId: 'mock', teamSize: 2, settings: { maxTurns: 1 } });
+    const start = (init: RequestInit & { json?: unknown } = {}) => t.req(`/api/runs/${run.id}/start`, { method: 'POST', ...init });
+    for (const bad of [{ addTurns: '5' }, { addTurns: 0 }, { addTurns: 1.5 }, { addTurns: 1001 }, null, [1], 5]) {
+      const r = await start({ json: bad });
+      assert.equal(r.status, 400, JSON.stringify(bad));
+      assert.match((await r.json()).error, /whole number from 1 to 1000|JSON object/, JSON.stringify(bad));
+    }
+    assert.equal((await start({ body: '{oops', headers: { 'content-type': 'application/json' } })).status, 400);
+    assert.equal(t.store.getRun(run.id)!.status, 'draft', 'nothing started on a bad request');
+    // an empty body just starts, whatever the content type says
+    assert.equal((await start({ body: '', headers: { 'content-type': 'application/json' } })).status, 200);
+    await t.engine.waitForLoop(run.id);
+    assert.equal(t.store.getRun(run.id)!.status, 'stopped');
+    // used up: add exactly what was asked for
+    const ok = await start({ json: { addTurns: 3 } });
+    assert.equal(ok.status, 200);
+    assert.equal((await ok.json()).settings.maxTurns, 4);
+    await t.engine.waitForLoop(run.id);
+    // while running, more turns are refused rather than ignored
+    t.store.updateRun(run.id, { status: 'running' });
+    const busy = await start({ json: { addTurns: 2 } });
+    assert.equal(busy.status, 409);
+    assert.match((await busy.json()).error, /already running/);
+    // the budget never goes above 1000
+    t.store.updateRun(run.id, { status: 'stopped', turnsUsed: 1000, settings: { ...t.store.getRun(run.id)!.settings, maxTurns: 1000 } });
+    const full = await start({ json: { addTurns: 5 } });
+    assert.equal(full.status, 409);
+    assert.match((await full.json()).error, /largest budget there is \(1000 turns\)/);
+    assert.equal(t.store.getRun(run.id)!.settings.maxTurns, 1000);
+  } finally {
+    await t.done();
+  }
+});

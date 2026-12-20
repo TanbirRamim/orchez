@@ -9,14 +9,20 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  node:
+    name: Node ${{ matrix.node }} on ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: ${{ matrix.node }}
       - name: Enable pnpm
         run: corepack enable
       - name: Install
@@ -25,3 +31,18 @@ jobs:
         run: pnpm typecheck
       - name: Test
         run: pnpm test
+      # The npm package is a bundle; the tests above run the sources. Build it once and
+      # check that it starts and finishes a demo run, so a bundle-only break shows on the PR.
+      - name: Build and smoke-test the npm package
+        if: matrix.os == 'ubuntu-latest' && matrix.node == 24
+        working-directory: packages/orchez
+        run: node build.mjs && node smoke.mjs
+
+  # The one check branch protection requires: green only when every Node and OS above passed.
+  test:
+    needs: node
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: All Node versions and systems passed
+        run: test "${{ needs.node.result }}" = success

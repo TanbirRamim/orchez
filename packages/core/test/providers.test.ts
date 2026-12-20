@@ -174,3 +174,9 @@ test('codex-cli: an OpenAI API key in the environment does not reach the CLI tha
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('claude-cli: a binary path that does not exist is "not installed", not ready', async () => {
+  const av = await new ClaudeCliProvider('/nonexistent/orchez-test/claude').available();
+  assert.equal(av.ok, false);
+  assert.equal(av.state, 'not-installed');
+});

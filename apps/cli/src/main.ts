@@ -12,6 +12,7 @@ import {
   dbPath,
   defaultRegistry,
   orchezHome,
+  preferredProvider,
   SHELL_WARNING,
   sweepTempDirs,
   toJobCard,
@@ -120,6 +121,25 @@ function findAgent(ctx: Ctx, run: Run, ref: string | undefined): Agent {
   throw new CliError(`No agent "${ref}" in ${run.id}`, { hints: [...(guess ? [`Did you mean ${guess}?`] : []), `Agents: ${list}`] });
 }
 
+/**
+ * The AI a job uses when --provider isn't given: the same one the web app would pick, but in
+ * the terminal only one that isn't experimental. An experimental one (some bill per token) is
+ * used only when named. Never the demo.
+ */
+async function defaultProvider(ui: Ui, engine: Engine): Promise<string> {
+  const all = await engine.providers.describe();
+  const chosen = preferredProvider(all);
+  if (chosen && !chosen.experimental) return chosen.id;
+  const experimental = all.filter((p) => p.availability.ok && p.billing !== 'none' && p.experimental).map((p) => p.id);
+  throw new CliError(experimental.length ? 'No AI that Orchez has tested is set up on this computer' : 'No AI is set up on this computer', {
+    hints: [
+      ...(experimental.length ? [`Set up but still experimental: ${experimental.join(', ')}. To use one, name it: \`--provider ${experimental[0]}\``] : []),
+      `See how to set one up: \`${ui.bin} providers\``,
+      `Or watch a demo that uses no AI: \`${ui.bin} run "<job>" --provider mock\``,
+    ],
+  });
+}
+
 function checkProvider(ui: Ui, engine: Engine, id: string) {
   if (engine.providers.has(id)) return;
   const ids = engine.providers.list().map((p) => p.id);
@@ -141,7 +161,7 @@ async function ask(q: string): Promise<string> {
 
 function settingsFrom(values: Values): Partial<RunSettings> {
   const s: Partial<RunSettings> = {};
-  const maxTurns = intFlag(values, 'max-turns', 1);
+  const maxTurns = intFlag(values, 'max-turns', 1, 1000);
   const parallel = intFlag(values, 'parallel', 1, 8);
   const steps = intFlag(values, 'steps', 1, 200);
   if (maxTurns) s.maxTurns = maxTurns;
@@ -307,14 +327,17 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
     case 'run': {
       const task = rest.join(' ').trim();
       if (!task) throw new UsageError('Describe the job', [`For example: \`${ui.bin} ${cmd.name} "make a tic-tac-toe game in one HTML file"\``]);
-      const providerId = (values.provider as string | undefined) ?? 'mock';
-      checkProvider(ui, engine, providerId);
+      // Flags are checked before anything slow happens (finding which AI is set up).
       const teamSize = intFlag(values, 'agents', 1, 8);
       const settings = settingsFrom(values);
+      if (values.provider) checkProvider(ui, engine, values.provider as string);
+      if (values['allow-shell'] && !values.yes && !process.stdin.isTTY) {
+        throw new UsageError(`--allow-shell: ${SHELL_WARNING}`, ['Add -y to confirm when you are not at a terminal']);
+      }
+      const providerId = (values.provider as string | undefined) ?? (await defaultProvider(ui, engine));
       if (values['allow-shell']) {
         // Shell access is never a default and never implied: the person says yes to it here.
         if (!values.yes) {
-          if (!process.stdin.isTTY) throw new UsageError(`--allow-shell: ${SHELL_WARNING}`, ['Add -y to confirm when you are not at a terminal']);
           warn(ui, `--allow-shell: ${SHELL_WARNING}`);
           if ((await ask('Type "yes" to allow it: ')) !== 'yes') throw new CliError('Shell access was not allowed, so nothing was started');
         }
@@ -341,9 +364,14 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
     }
     case 'start': {
       noExtraArgs(ui, cmd, rest, 1);
+      const addTurns = intFlag(values, 'more-turns', 1, 1000);
       const run = mustRun(ctx, rest[0]);
+      const replan = canReplan(run, store.getAgents(run.id, { includeRemoved: true }).length);
+      if (replan && addTurns !== undefined) {
+        throw new UsageError('--more-turns needs a team, and this run has none yet', [`Plan it again first: \`${ui.bin} start ${run.id}\``]);
+      }
       sweepTempDirs();
-      if (canReplan(run, store.getAgents(run.id, { includeRemoved: true }).length)) {
+      if (replan) {
         // Planning failed (a bad key, a used-up limit): plan the same job again, then stop at the draft.
         warn(ui, `Planning failed last time (${run.statusNote ?? 'no reason recorded'}). Planning again.`);
         const label = engine.providers.has(run.providerId) ? engine.providers.get(run.providerId).label : run.providerId;
@@ -352,7 +380,7 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
         hint(ui, `Edit a job card: \`${ui.bin} edit ${run.id} <agent>\`   Start: \`${ui.bin} start ${run.id}\``);
         return 0;
       }
-      return runHere(ctx, run.id, { verbose, quiet });
+      return runHere(ctx, run.id, { verbose, quiet, addTurns });
     }
     case 'runs': {
       noExtraArgs(ui, cmd, rest, 0);

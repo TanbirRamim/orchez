@@ -71,7 +71,7 @@ export class ClaudeCliProvider implements Provider {
   }
 
   async available(): Promise<ProviderAvailability> {
-    const path = this.bin.includes('/') ? this.bin : which(this.bin);
+    const path = this.bin.includes('/') ? (existsSync(this.bin) ? this.bin : null) : which(this.bin);
     if (!path) return { ok: false, state: 'not-installed', detail: 'Claude Code is not installed.', setup: CLAUDE_SETUP_INSTALL };
     try {
       // Same environment as a real turn: an ANTHROPIC_API_KEY meant for the Anthropic API

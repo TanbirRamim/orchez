@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, type Provider, type ProviderAvailability } from '@orchez/core';
+import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, moreTurns, type Provider, type ProviderAvailability } from '@orchez/core';
 import { startDaemon, type DaemonHandle } from '../../daemon/src/server.ts';
 
 const CHROME =
@@ -268,6 +268,42 @@ test('Stop does not land where Start was, and needs a second click', { skip }, a
   assert.equal((await api(`/api/runs/${run.id}`)).body.run.status, 'stopped');
 });
 
+test('the turn budget: the meter changes it, and Continue asks how many more turns instead of adding a whole budget', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  const store = daemon.engine.store;
+  await page.goto(`${base()}/#/run/${run.id}`);
+  // The meter on a draft: it shows the estimate, and setting a number changes the budget.
+  await page.until(`!!document.querySelector('.meter-btn')`, 'the turn meter');
+  await page.eval(`document.querySelector('.meter-btn').click()`);
+  const note = await page.until<string>(`document.querySelector('.budget-pop .budget-note')?.textContent`, 'the budget popover');
+  assert.match(note, /The open tasks need at least \d+ more turns, about \d+ if reviews ask for fixes\./);
+  assert.equal(await page.eval(`document.querySelector('.budget-pop').getAttribute('role')`), 'dialog');
+  // Escape closes it and gives focus back to the meter
+  await page.eval(`document.querySelector('.budget-pop input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+  await page.until(`!document.querySelector('.budget-pop') && document.activeElement === document.querySelector('.meter-btn')`, 'Escape to close the popover and refocus the meter');
+  await page.eval(`document.querySelector('.meter-btn').click()`);
+  await page.until(`!!document.querySelector('.budget-pop input')`, 'the budget popover again');
+  await page.eval(setField('.budget-pop input', '2'));
+  await page.click('Set the budget to 2');
+  await page.until(`!document.querySelector('.budget-pop')`, 'the popover to close');
+  assert.equal(store.getRun(run.id)!.settings.maxTurns, 2);
+  // Run out of turns, then continue: the suggestion is what the open tasks need, and that is what is added.
+  await daemon.engine.start(run.id);
+  await daemon.engine.waitForLoop(run.id);
+  assert.equal(store.getRun(run.id)!.status, 'stopped');
+  const suggested = moreTurns(store.getTasks(run.id));
+  await page.click('Continue…');
+  const value = await page.until<string>(`document.querySelector('.budget-pop input')?.value`, 'the Continue popover');
+  assert.equal(value, String(suggested));
+  await page.eval(setField('.budget-pop input', '0'));
+  await page.until(`!![...document.querySelectorAll('.budget-note.bad')].find((n) => n.textContent.includes('A whole number from 1 to 998'))`, 'a bad number to be refused');
+  await page.eval(setField('.budget-pop input', '3'));
+  await page.click('Continue with 3 more turns');
+  await page.until(`!document.querySelector('.budget-pop')`, 'the popover to close');
+  assert.equal(store.getRun(run.id)!.settings.maxTurns, 5, '2 used + 3 more, not 2 + 24');
+  await daemon.engine.waitForLoop(run.id);
+});
+
 test('a run can be deleted from the app, after a confirmation', { skip }, async () => {
   const run = await draftRun();
   await page.goto(`${base()}/#/run/${run.id}`);
@@ -326,7 +362,8 @@ test('the app uses the Orchez mark (three arcs around a dot) in the sidebar and 
 /** Pairs of the given elements whose boxes overlap, and any that stick out of `within`. */
 const layoutCheck = (selectors: string, within: string) => `(() => {
   const outer = document.querySelector(${JSON.stringify(within)}).getBoundingClientRect();
-  const els = [...document.querySelectorAll(${JSON.stringify(selectors)})].filter((e) => e.offsetParent);
+  // Only what is on screen: a closed <details> keeps its children's boxes.
+  const els = [...document.querySelectorAll(${JSON.stringify(selectors)})].filter((e) => e.checkVisibility ? e.checkVisibility() : e.offsetParent);
   const name = (e) => e.getAttribute('aria-label') || e.className || e.tagName;
   const overlaps = [], outside = [];
   for (let i = 0; i < els.length; i++) {
@@ -375,6 +412,9 @@ for (const width of [1280, 1440]) {
       const foot2 = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.job-box-foot select, .job-box-foot input, .job-box-foot button', '.job-box'));
       assert.deepEqual([...foot2.overlaps, ...foot2.outside], [], 'composer controls with a long provider name');
 
+      // The providers that aren't ready wait under "More AI options"; open it to see them all.
+      assert.match(await page.eval<string>('document.querySelector(".more-ai summary").textContent'), /More AI options \(\d+\)/);
+      await page.eval('document.querySelector(".more-ai").open = true');
       // Status panels for the subscription CLIs, with setup steps where something is missing.
       const pills = await page.eval<string[]>('[...document.querySelectorAll(".provider-row .pill")].map((p) => p.textContent.trim())');
       for (const want of ['Signed in', 'Not signed in', 'Not installed', 'Experimental']) assert.ok(pills.includes(want), `a "${want}" pill`);

@@ -15,6 +15,10 @@ import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { doneNote, runReport } from './report.ts';
+import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
+
+/** The largest turn budget a run can have (the same limit as the settings). */
+const MAX_BUDGET = 1000;
 import { codeAccessOf, type Provider } from './providers/types.ts';
 import type { TeamAbilities } from './abilities.ts';
 
@@ -184,6 +188,7 @@ export class Engine {
       this.store.updateRun(runId, { statusNote: `Planning a team with ${provider.label}` });
       const res = await planTeam(provider, run.task, {
         teamSize,
+        maxTurns: run.settings.maxTurns,
         abilities: this.abilities(provider, run.settings),
         model: run.model,
         signal: ac.signal,
@@ -194,12 +199,15 @@ export class Engine {
       if (ac.signal.aborted) throw new Error('Planning was stopped.');
       await this.applyPlan(runId, res.plan);
       for (const w of res.warnings) this.emit(runId, 'run.warning', { message: w });
+      // Before Start, say whether the plan fits the turn budget.
+      const estimate = estimateTurns(res.plan.tasks.map((t) => ({ reviewer: t.reviewer ?? null })));
+      const fit = budgetNote(estimate, run.settings.maxTurns);
       this.store.updateRun(runId, {
         title: res.plan.title || run.title,
         status: 'draft',
-        statusNote: 'Review the team, then start the run.',
+        statusNote: fit ?? 'Review the team, then start the run.',
       });
-      this.emit(runId, 'run.planned', { agents: res.plan.agents.length, tasks: res.plan.tasks.length, fallback: res.fallback });
+      this.emit(runId, 'run.planned', { agents: res.plan.agents.length, tasks: res.plan.tasks.length, fallback: res.fallback, turns: estimate });
       this.emit(runId, 'run.status', { status: 'draft' });
     } catch (err) {
       if (!stillMine()) return;
@@ -383,6 +391,7 @@ export class Engine {
       }
     }
     this.emit(runId, 'agent.removed', { name: agent.name, moved }, { agentId });
+    this.refreshDraftNote(runId);
     // A running turn removes the folder itself once it has ended; never pull it out from under one.
     if (!working) await this.lock(runId).run(() => this.ws(this.mustRun(runId)).removeWorktree(agentId)).catch(() => undefined);
     await this.syncTeamFolder(runId, `Remove ${agent.name} from the team`);
@@ -411,6 +420,7 @@ export class Engine {
       createdBy: 'user',
     });
     this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee, by: 'user' }, { taskId: task.id });
+    this.refreshDraftNote(runId);
     this.wake(runId);
     return task;
   }
@@ -433,6 +443,7 @@ export class Engine {
     const extra: Partial<Task> = patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {};
     const nt = this.store.updateTask(runId, taskId, { ...patch, ...extra });
     this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user' }, { taskId });
+    this.refreshDraftNote(runId);
     this.wake(runId);
     return nt;
   }
@@ -455,17 +466,40 @@ export class Engine {
   updateSettings(runId: string, patch: unknown, opts: { allowShell: boolean }): Run {
     const run = this.mustRun(runId);
     const next = { ...run.settings, ...validateSettings(patch, opts) };
-    const r = this.store.updateRun(runId, { settings: next });
+    this.store.updateRun(runId, { settings: next });
+    const r = this.refreshDraftNote(runId) ?? this.store.getRun(runId)!;
     this.emit(runId, 'run.updated', { settings: next });
     this.wake(runId);
     return r;
   }
 
+  /**
+   * A draft's note says whether the plan fits the budget. Keep it true when the budget, the
+   * tasks or the team change. Returns the updated run, or null when it isn't a draft.
+   */
+  private refreshDraftNote(runId: string): Run | null {
+    const run = this.store.getRun(runId);
+    if (run?.status !== 'draft') return null;
+    const fit = budgetNote(estimateTurns(this.store.getTasks(runId)), run.settings.maxTurns);
+    return this.store.updateRun(runId, { statusNote: fit ?? 'Review the team, then start the run.' });
+  }
+
   // ---------------------------------------------------------------------------
   // Run control
 
-  start(runId: string): Promise<void> {
+  /**
+   * Start or continue a run. `addTurns` adds that many turns to the budget first. A run that
+   * used up its budget and gets no number gets as many as its open tasks are likely to need
+   * (at least 4), never a silent second budget. The budget never goes above 1000 turns.
+   */
+  start(runId: string, opts: { addTurns?: number } = {}): Promise<void> {
     const run = this.mustRun(runId);
+    if (opts.addTurns !== undefined && (!Number.isInteger(opts.addTurns) || opts.addTurns < 1 || opts.addTurns > MAX_BUDGET)) {
+      throw new Error(`More turns must be a whole number from 1 to ${MAX_BUDGET}.`);
+    }
+    if (opts.addTurns !== undefined && run.status === 'running') {
+      throw new Error('The run is already running. Stop it first, then add turns.');
+    }
     if (canReplan(run, this.store.getAgents(runId, { includeRemoved: true }).length)) {
       throw new Error('Planning failed for this run, so there is no team to start yet. Plan it again first.');
     }
@@ -476,10 +510,16 @@ export class Engine {
       throw new Error('Every task is already done. Add a task to keep going.');
     }
     if (run.status !== 'running') {
-      // a fresh budget after a stop, so "continue" means continue
-      const settings = run.status === 'stopped' && run.turnsUsed >= run.settings.maxTurns ? { ...run.settings, maxTurns: run.turnsUsed + run.settings.maxTurns } : undefined;
+      const spent = run.turnsUsed >= run.settings.maxTurns;
+      const base = Math.max(run.turnsUsed, run.settings.maxTurns);
+      const add = Math.min(opts.addTurns ?? (spent ? moreTurns(this.store.getTasks(runId)) : 0), MAX_BUDGET - base);
+      if (add <= 0 && (spent || opts.addTurns !== undefined)) throw new Error(`This run has the largest budget there is (${MAX_BUDGET} turns).`);
+      const settings = add > 0 ? { ...run.settings, maxTurns: base + add } : undefined;
+      const verb = run.status === 'draft' ? 'Starting' : 'Continuing';
+      const capped = opts.addTurns !== undefined && add < opts.addTurns ? `, all that fit under ${MAX_BUDGET}` : '';
+      const note = add > 0 ? `${verb} with ${add} more turn${add === 1 ? '' : 's'}${capped} (budget ${settings!.maxTurns}).` : null;
       this.store.updateRun(runId, { status: 'running', statusNote: null, tested: null, ...(settings ? { settings } : {}) });
-      this.emit(runId, 'run.status', { status: 'running' });
+      this.emit(runId, 'run.status', { status: 'running', ...(note ? { note, addedTurns: add } : {}) });
     }
     return this.ensureLoop(runId);
   }
@@ -714,7 +754,7 @@ export class Engine {
             if (run.turnsUsed >= run.settings.maxTurns) {
               this.store.updateRun(runId, {
                 status: 'stopped',
-                statusNote: `Used all ${run.settings.maxTurns} turns in the budget. Continue to give it more.`,
+                statusNote: `Used the whole budget of ${run.settings.maxTurns} turn${run.settings.maxTurns === 1 ? '' : 's'}. Continue to give it more.`,
               });
               this.emit(runId, 'run.status', { status: 'stopped', reason: 'budget' });
             } else {

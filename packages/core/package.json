@@ -1,6 +1,6 @@
 {
   "name": "@orchez/core",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "MIT",
   "author": "Tanbir Hossain Ramim",
   "homepage": "https://orchez.tanbirramim.com",
@@ -16,7 +16,9 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./choose": "./src/choose.ts",
     "./describe": "./src/describe.ts",
+    "./estimate": "./src/estimate.ts",
     "./prompt": "./src/prompt.ts",
     "./types": "./src/types.ts"
   },

@@ -7,6 +7,8 @@ import { plannerAbilities, type TeamAbilities } from './abilities.ts';
 
 export interface PlanOptions {
   teamSize?: number;
+  /** The run's turn budget: the planner sizes the plan to fit it. */
+  maxTurns?: number;
   /** What the agents can and can't do in this run; the planner writes duties only within it. */
   abilities?: TeamAbilities;
   model?: string | null;
@@ -22,25 +24,33 @@ export interface PlanResult {
 }
 
 const SYSTEM = `${PLANNER_MARKER} that work together through a shared task board.
-Given a job, propose the smallest team that can do it well, and write each member a plain-language job card.
+Given a job, propose the smallest team and the fewest tasks that do it well, and write each member a plain-language job card.
 You only plan. Do not do the job itself. Answer with JSON only.`;
 
-function plannerPrompt(goal: string, teamSize?: number, abilities?: TeamAbilities): string {
-  const size = teamSize ? `about ${teamSize} agents` : 'about 3 or 4 agents (never more than 6)';
+function plannerPrompt(goal: string, opts: Pick<PlanOptions, 'teamSize' | 'abilities' | 'maxTurns'> = {}): string {
+  const size = opts.teamSize
+    ? `Use about ${opts.teamSize} agent${opts.teamSize === 1 ? '' : 's'}; the person asked for that.`
+    : 'Size the team to the job. A single file, page or document needs 2 agents: one who makes it and one who checks it (a very small one can be 1). A job with separate parts that can be built at the same time (pages and their logic, code and its tests, chapters) gets one maker per part, usually 3 or 4 agents including the checker. Never more than 6.';
+  const budget = opts.maxTurns
+    ? `\nThe run has a budget of ${opts.maxTurns} turns. Each task takes 1 turn, each review 1 more, and a review that asks for changes 2 more. Plan for about two thirds of the budget, so there is room for fixes and the final check always runs.`
+    : '';
   return `The job:
 """
 ${goal.trim()}
 """
 
-Design a team of ${size}. Guidelines:
+${size}
+
+Guidelines:
 - Each agent has a clear, non-overlapping area. Split by what they produce (e.g. engine, interface, content), not by vague skills.
-- At least one agent reviews other people's work. Nobody reviews their own tasks.
-- Every task has exactly one assignee. Most tasks name a reviewer.
+- Size the tasks to the job. A single file, page or short document is one task plus the final check; don't split it into sections. A bigger job gets one task per part that takes a focused session (a page, a module with its tests), up to 6.
+- Every task has exactly one assignee. Nobody reviews their own tasks.
+- Name a reviewer only where a second look adds something: code that must work, facts or numbers that must be right, text a reader will rely on. Leave "reviewer" null for small, low-risk tasks; the final check still looks at everything.
 - Do NOT create separate "review X" or "fix X" tasks. Reviewing and fixing happen automatically: when a task names a reviewer, the coordinator sends finished work to them and routes their requested changes back to the author.
-- End with one final task that checks the whole result against the job ("check": true).
-- Write for a non-technical reader: short, concrete sentences. No jargon, no hype.
-- Keep tasks small enough for one focused work session each. 3 to 8 tasks total.
-${abilities ? `\n${plannerAbilities(abilities)}\n` : ''}
+- Agents work at the same time. Add "dependsOn" only when a task really needs another task's result; tasks that can be done side by side must not wait for each other.
+- End with one final task that checks the whole result against the job ("check": true). Give it to the agent who reviewed the work, not to the one who built most of it (with a one-agent team, that agent does it).
+- Write for a non-technical reader: short, concrete sentences. No jargon, no hype.${budget}
+${opts.abilities ? `\n${plannerAbilities(opts.abilities)}\n` : ''}
 Return exactly this JSON shape:
 {
   "title": "short name for this job, max 6 words",
@@ -144,11 +154,28 @@ export function normalizePlan(raw: unknown, goal: string): { plan: TeamPlan; war
   // "Write tests" or "Add tests" at the end produces work, so it isn't one.
   const makes = /^(write|add|build|create|make(?! sure)|set up|draft)\b/i.test(last?.title ?? '');
   if (tasks.length > 1 && last && !last.check && !last.reviewer && !makes && /\b(check|verif|test|review|qa)/i.test(last.title)) last.check = true;
+  // The final check belongs to someone who reviewed the work, not to whoever happens to be
+  // free (REVIEW-3 saw it go to the Food Guide). Hand it to the agent with the most reviews.
+  if (last?.check && tasks.length > 1) {
+    // Reviews of the work itself: the final check's own reviewer doesn't count.
+    const reviews = new Map<string, number>();
+    for (const t of tasks) if (t !== last && t.reviewer) reviews.set(t.reviewer, (reviews.get(t.reviewer) ?? 0) + 1);
+    const best = [...reviews].sort((a, b) => b[1] - a[1])[0]?.[0];
+    if (best && !reviews.has(last.assignee) && best !== last.assignee) {
+      const from = agents.find((a) => a.id === last.assignee)?.name ?? last.assignee;
+      const to = agents.find((a) => a.id === best)?.name ?? best;
+      // Nobody reviews their own work.
+      const own = last.reviewer === best;
+      warnings.push(`Gave "${last.title}" to ${to}, who reviews the work, instead of ${from}${own ? ', so it no longer has a reviewer' : ''}.`);
+      last.assignee = best;
+      if (own) last.reviewer = null;
+    }
+  }
   if (!tasks.length) {
     tasks.push({ title: 'Do the job', description: goal, assignee: agents[0].id, reviewer: agents[1]?.id ?? null });
     warnings.push('The planner returned no tasks; added one task for the whole job.');
   }
-  if (!tasks.some((t) => t.reviewer) && agents.length > 1) {
+  if (!tasks.some((t) => t.reviewer || t.check) && agents.length > 1) {
     warnings.push('No task had a reviewer, so nothing would be checked.');
   }
   return { plan: { title: String(r.title ?? '').trim().slice(0, 60) || goal.slice(0, 40), agents, tasks }, warnings };
@@ -187,7 +214,7 @@ export function fallbackPlan(goal: string): TeamPlan {
 }
 
 export async function planTeam(provider: Provider, goal: string, opts: PlanOptions = {}): Promise<PlanResult> {
-  let prompt = plannerPrompt(goal, opts.teamSize, opts.abilities);
+  let prompt = plannerPrompt(goal, opts);
   let lastError = '';
   for (let attempt = 1; attempt <= 2; attempt++) {
     opts.onActivity?.(attempt === 1 ? 'Drafting a team' : 'Asking again for a valid plan');
@@ -203,7 +230,7 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
       return { plan, warnings, fallback: false };
     } catch (err) {
       lastError = (err as Error).message;
-      prompt = `${plannerPrompt(goal, opts.teamSize, opts.abilities)}\n\nYour previous answer could not be used (${lastError}). Reply with the JSON object only.`;
+      prompt = `${plannerPrompt(goal, opts)}\n\nYour previous answer could not be used (${lastError}). Reply with the JSON object only.`;
     }
   }
   return {

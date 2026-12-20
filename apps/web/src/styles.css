@@ -568,6 +568,35 @@ a.btn {
   background: var(--text-2);
 }
 
+.meter-btn {
+  padding: 4px 6px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  cursor: pointer;
+}
+.meter-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text-2);
+}
+.meter-btn.short {
+  color: var(--amber);
+}
+.budget-pop {
+  min-width: 260px;
+  gap: 10px;
+  padding: 12px;
+  z-index: 20;
+}
+.budget-note {
+  max-width: 260px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.budget-note.bad {
+  color: var(--red);
+}
+
 /* ---------------------------------------------------------------- team */
 
 .team-grid {
@@ -1001,6 +1030,68 @@ a.btn {
 .shell-opt strong {
   color: var(--red);
   font-weight: 500;
+}
+.job-limits {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin-top: 12px;
+}
+.limit {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+.limit > span:first-child {
+  /* one column for every number field: Turn budget and the ones under More options */
+  min-width: 150px;
+}
+.limit .input {
+  width: 72px;
+  font-variant-numeric: tabular-nums;
+}
+.limit-help {
+  font-size: 12px;
+  color: var(--text-3);
+}
+.more-options,
+.more-ai {
+  margin-top: 10px;
+  font-size: 12.5px;
+}
+.more-options summary,
+.more-ai summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--text-2);
+  font-weight: 500;
+}
+.more-options summary:focus-visible,
+.more-ai summary:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-sm);
+}
+.more-options-body {
+  display: grid;
+  gap: 10px;
+  padding: 10px 0 2px;
+}
+.more-options-body .shell-opt {
+  margin-top: 0;
+}
+.more-ai {
+  margin-top: 6px;
+}
+.more-ai[open] summary {
+  margin-bottom: 4px;
+}
+.limit-error {
+  margin-top: 10px;
+  color: var(--red);
 }
 .examples {
   display: flex;

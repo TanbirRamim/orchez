@@ -15,11 +15,14 @@ export function cleanEnv(home: string, extra: Record<string, string> = {}): Node
     if (/^(npm_|NO_COLOR|FORCE_COLOR|CI$|ORCHEZ_DEBUG)/.test(k)) delete env[k];
     if (/_API_KEY$|^ORCHEZ_OPENAI_COMPAT/.test(k)) delete env[k];
   }
-  return { ...env, ...extra };
+  // No real AI is ever found, so a test can't spend anyone's subscription by accident.
+  const none = '/nonexistent/orchez-test';
+  return { ...env, ORCHEZ_CLAUDE_BIN: `${none}/claude`, ORCHEZ_CODEX_BIN: `${none}/codex`, ORCHEZ_AGY_BIN: `${none}/agy`, OLLAMA_HOST: 'http://127.0.0.1:9', ...extra };
 }
 
 export function orchez(home: string, args: string[], extra: Record<string, string> = {}) {
-  return spawnSync(process.execPath, [BIN, ...args], { env: cleanEnv(home, extra), encoding: 'utf8', timeout: 60_000, input: '' });
+  // Run from the test's home, so nothing a fake AI writes lands in the repo.
+  return spawnSync(process.execPath, [BIN, ...args], { cwd: home, env: cleanEnv(home, extra), encoding: 'utf8', timeout: 60_000, input: '' });
 }
 
 export function withHome(fn: (home: string) => void) {

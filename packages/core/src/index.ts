@@ -20,3 +20,5 @@ export * from './render.ts';
 export * from './site.ts';
 export { findChrome, launchChrome, CdpPage } from './chrome.ts';
 export { checkClaim, sandboxPolicy } from './turn.ts';
+export * from './estimate.ts';
+export * from './choose.ts';

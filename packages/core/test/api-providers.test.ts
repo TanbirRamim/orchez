@@ -679,7 +679,7 @@ describe('shared behaviour', () => {
 
   test('registry.test falls back to availability for providers without a check', async () => {
     const r = defaultRegistry();
-    assert.deepEqual(await r.test('mock'), { ok: true, detail: 'Always available. Produces placeholder work for demos and tests.' });
+    assert.deepEqual(await r.test('mock'), { ok: true, detail: 'Shows how a run works with stand-in files. No AI is used.' });
   });
 });
 

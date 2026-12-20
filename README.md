@@ -10,11 +10,31 @@ Orchez does not promise a good result. What it gives you is work you can see: wh
 
 ## Status
 
-Early and local only. Milestone 1 is done: the engine, the CLI, a background daemon and a first web UI. See "Not done yet" below before you rely on anything.
+Early and local only. 0.2 is the first version where a finished run tells you what was actually tested. See "Not done yet" below before you rely on anything.
 
 ## Quick start
 
-You need Node 22.13 or newer (it uses the built-in `node:sqlite`), git, and pnpm. No pnpm? Run `corepack enable` once: Corepack comes with Node and fetches the pnpm version this repo asks for.
+You need Node 22.13 or newer (it uses the built-in `node:sqlite`) and git.
+
+```sh
+npx orchez serve
+```
+
+It prints where Orchez is running and which AI providers are ready:
+
+```text
+  Orchez 0.2.0
+
+  Local      http://localhost:4317
+  Runs       ~/.orchez
+  Providers  ✓ claude-cli, codex-cli · 8 more can be set up: npx orchez providers
+
+  Press Ctrl-C to stop.
+```
+
+The `orchez` package on npm is the whole app in one file, with no dependencies to install. `npm install -g orchez` gives you a plain `orchez` command.
+
+To work on Orchez itself, run it from a clone instead. You also need pnpm (no pnpm? Run `corepack enable` once):
 
 ```sh
 git clone https://github.com/TanbirRamim/orchez
@@ -23,27 +43,15 @@ pnpm install
 pnpm start          # builds the web UI and starts the daemon
 ```
 
-`pnpm start` prints where Orchez is running and which AI providers are ready:
+In a clone, the commands below are `pnpm orchez …` instead of `npx orchez …`.
 
-```text
-  Orchez 0.1.0
-
-  Local      http://localhost:4317
-  Runs       ~/.orchez
-  Providers  ✓ claude-cli, codex-cli · 8 more can be set up: pnpm orchez providers
-
-  Press Ctrl-C to stop.
-```
-
-There's no npm package yet, so `npx orchez` doesn't work; install from the repo as above.
-
-Open http://localhost:4317. Pick "Mock (offline demo, no AI)" to try it without spending anything, or Claude Code if you have it installed and signed in.
+Open http://localhost:4317. Orchez picks an AI you already have, such as Claude Code if it's installed and signed in. Set the turn budget under the job box; it's the cap on how much a run can do. To see how a run works without any AI, pick "Demo (no AI)" in the AI list. Its files are stand-ins.
 
 Orchez calls `git` from the PATH. You can point it somewhere else with `ORCHEZ_GIT=/path/to/git`.
 
 ## The CLI
 
-Everything in the UI also works from a terminal:
+Everything in the UI also works from a terminal. The examples use a clone (`pnpm orchez`); with the npm package, type `npx orchez` or `orchez` instead:
 
 ```sh
 pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
@@ -58,54 +66,56 @@ pnpm orchez start last                   # continue
 pnpm orchez open last                    # serve the result's web page and open it
 ```
 
-`pnpm orchez --help` lists every command, and `pnpm orchez <command> --help` shows its flags and examples. Here is a real run with Claude Code, 2 agents and a 5-turn budget, shortened (the colours and the live status line at the bottom don't show here):
+`pnpm orchez --help` lists every command, and `pnpm orchez <command> --help` shows its flags and examples. Without `--provider`, `run` and `plan` use Claude Code, or another AI Orchez has tested; an experimental one (some charge per token) runs only when you name it. `--provider mock` runs the demo, which uses no AI. Here is a real run with Claude Code, 3 agents and a 12-turn budget, shortened (the colours and the live status line at the bottom don't show here):
 
 ```text
-$ pnpm orchez run "Write primes.py with a function first_primes(n) ..." --provider claude-cli --model sonnet --agents 2 --max-turns 5 -y
-Planned with Claude Code (your subscription) in 11s
-
-Small Prime Numbers Script
-rb0bfcd5ee3 · draft · claude-cli (sonnet) · 0 of 5 turns · created just now
-
-Team
-  Builder   builder · rev 1
-            Writes the primes.py file with the first_primes function and the script entry point.
-  Checker   checker · rev 1
-            Reviews primes.py by reading it and running it, then checks the final result against the job.
-
+$ pnpm orchez run "Build a small unit converter web page ... Put the maths in convert.js so it works both in the page and in Node, and add test.js that checks convert.js with node's assert." --model sonnet --agents 3 --max-turns 12 -y
+Planned with Claude Code (your subscription) in 14s
+...
 Tasks
-  ○ todo  T1  Write the first_primes function     Builder → Checker
-  ○ todo  T2  Add the script entry point          Builder → Checker, after T1
+  ○ todo  T1  Write the conversion maths and tests        Engine Builder → Checker
+  ○ todo  T2  Build the page, its look and its behaviour  Interface Builder → Checker
+  ○ todo  T3  Final check of the whole result             Checker, after T1, T2
+  Needs about 7 turns (at least 5); the budget is 12.
+
+15:57:25  Engine Builder ● Working on T1: Write the conversion maths and tests
+15:57:25  Interface Buil ● Working on T2: Build the page, its look and its behaviour
+...
+15:57:55  Checker        ✓ Approved T1 (ran it): I reviewed convert.js and test.js, and test.js passes in Node. ...
+15:57:55  Checker        · Orchez is opening index.html in a headless browser
+15:57:58  Checker        · Opened index.html: no console errors
+15:58:07  Checker        ! Asked for changes on T2 (ran it): T2 is not approved: app.js calls a global `Convert`
+                           with functions such as kmToMiles, but convert.js exports `Converter.convert(value,
+                           from, to)`. Every keystroke would throw a ReferenceError. ...
+15:58:17  Interface Buil ✓ Finished T2: Fixed app.js to use Converter.convert(value, from, to) ...
+15:58:34  Checker        ✓ Approved T2 (ran it): ...
+15:58:45  Checker        ✓ Finished T3 (ran it): Ran test.js (passes), reviewed all five files and the page report ...
+
+✓ Done · Every task is done, and the checks ran the work or opened the page.
+
+   Tasks  3 of 3 done
+   Turns  7 of 12
+    Time  1m 20s
+    Cost  $0.39 (API-equivalent; your plan covers it)
+  Result  ~/.orchez/runs/rac2cfc3fd6/main
+
+Checked
+  ✓ T1  Write the conversion maths and tests · ran it, by Checker: Ran `node test.js` and it printed 'All tests
+        passed' with exit 0. ...
+  ✓ T2  Build the page, its look and its behaviour · ran it, by Checker: ... I did not see the interactive typing
+        behaviour or the error message rendered.
   ...
 
-03:15:28           ● Run started
-03:15:28  Builder  ● Working on T1: Write the first_primes function
-03:15:33  Builder  ✓ Finished T1: Wrote primes.py with first_primes(n), which returns a list of the first n
-                     primes using trial division by earlier primes (standard library only). ...
-03:15:33  Checker  ● Reviewing T1: Write the first_primes function
-03:15:41  Checker  ! Asked for changes on T1: Read primes.py and it looks correct for n=0, 1, 5 and 10, but I
-                     have no way to run code in this session, so I can't approve without running it.
-...
-03:16:00           ! Stopped: turn budget used up
-
-! Stopped · Used all 5 turns in the budget. Continue to give it more.
-
-   Tasks  0 of 4 done
-   Turns  5 of 5
-    Time  32s
-    Cost  $0.08 (API-equivalent; your plan covers it)
-  Result  ~/.orchez/runs/rb0bfcd5ee3/main
-
-› Continue: pnpm orchez start rb0bfcd5ee3
+› Open the page: pnpm orchez open rac2cfc3fd6
 ```
 
-(The checker kept asking for changes because it had no shell to run the file. `--allow-shell` gives it one, after you agree to what that means.)
+The two builders worked at the same time, and the checker sent the page back for a real bug: it called functions the maths file didn't have. Checks still don't type into the page, and the checker said so. Opening it afterwards showed 10 km as 6.21 mi and a clear message for "abc". A run where nothing was run or opened ends with "! Done, not tested" instead, and a demo run says it used no AI.
 
 - In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops. `-q` prints only the summary, and `-v` adds tool steps.
 - Exit codes: 0 when every task is done, 1 when a run ends any other way or a command fails, 2 for a mistyped command or flag, and 130 after Ctrl-C.
 - `runs`, `status`, `providers` and `log` take `--json`. Piped, `runs` and `providers` print tab-separated rows without colour, so `grep`, `cut` and `jq` work.
 - Colour follows `NO_COLOR`, `FORCE_COLOR` and `--no-color`. Spinners only appear on a terminal.
-- Shell completions: `pnpm orchez completion bash|zsh|fish`. For a plain `orchez` command anywhere, add `alias orchez="node /path/to/orchez/apps/cli/bin/orchez.mjs"` to your shell config.
+- Shell completions: `pnpm orchez completion bash|zsh|fish`. For a plain `orchez` command anywhere, `npm install -g orchez`, or in a clone add `alias orchez="node /path/to/orchez/apps/cli/bin/orchez.mjs"` to your shell config.
 - How the CLI looks and behaves, and why, is written down in [docs/CLI-STYLE.md](docs/CLI-STYLE.md).
 
 The CLI and the daemon share one SQLite database in `~/.orchez` (set `ORCHEZ_HOME` to move it), so a run started in the terminal shows up live in the browser, and the other way round. Only one process drives a run at a time. If that process dies, the next one to look at the run takes it over.
@@ -134,7 +144,7 @@ The run's git history shows every agent's commits and every merge.
 | OpenRouter (`openrouter`) | your API key | same |
 | Nebius Token Factory (`nebius`) | your API key | same |
 | Any OpenAI-compatible server (`openai-compatible`) | your key, or none for local servers | same |
-| Mock | nothing | deterministic fake team, used by the tests and for demos |
+| Demo (no AI) | nothing | a fake team that makes stand-in files, used by the tests and for demos (`--provider mock`) |
 
 ### API keys
 
@@ -142,7 +152,7 @@ Set the key in the environment Orchez runs in, then start it:
 
 ```sh
 export ANTHROPIC_API_KEY=...   # or OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, NEBIUS_API_KEY
-pnpm start
+npx orchez serve               # or pnpm start in a clone
 ```
 
 | Provider | Key | Default model | Change the model |
@@ -193,7 +203,7 @@ The provider list shows each subscription CLI as "Signed in", "Not signed in" or
 Shell access is off by default. With it off, Claude Code agents can only read and write files in their own worktree. Turning it on gives them the `Bash` tool, and that is not confined: **agents can run any command on your computer, with your permissions.** That includes deleting files, using your network and reading anything your account can read. Turn it on only for jobs you would let a stranger run in your terminal.
 
 - In the CLI, `--allow-shell` asks you to type "yes" (or pass `-y` too).
-- The daemon refuses shell access over its API unless you started it with `pnpm start --allow-shell`. A web page or a script can't turn it on by itself.
+- The daemon refuses shell access over its API unless you started it with `npx orchez serve --allow-shell` (or `pnpm start --allow-shell`). A web page or a script can't turn it on by itself.
 - Codex and Antigravity (both experimental) follow the same setting. With it off, Codex's shell tool is switched off and Antigravity runs in a mode that refuses commands. With it on, their commands run inside the vendor's own sandbox (for Codex: writes only in the agent's folder, no network), which is tighter than Claude Code's Bash.
 
 ### Checks that run the work
@@ -213,12 +223,12 @@ Only Claude Code gets this sandbox. Codex and Antigravity checks run code only w
 
 ## How a run works
 
-1. **Plan.** The planner asks the AI for a team and 3 to 8 tasks as JSON. If the reply can't be used after two tries, Orchez falls back to a simple builder and reviewer plan and tells you.
+1. **Plan.** The planner asks the AI for the smallest team that does the job well, as JSON: usually a maker and a checker, one maker per part for bigger jobs, reviews only where a second look adds something, and a final check. It is told what agents can and can't do and the turn budget. Before you start, the plan shows how many turns it is likely to need, and says so when that's more than the budget. If the reply can't be used after two tries, Orchez falls back to a simple maker and checker plan and tells you.
 2. **Pick work.** Each round the scheduler hands out reviews first, then fixes, then new tasks whose dependencies are done, up to the parallel limit.
 3. **Turn.** The agent gets its job card as the system prompt and a briefing with its task, the board, its unread messages and the files. It ends with a short JSON report: what it did, messages to send, and a verdict if it was reviewing.
 4. **Merge.** Its worktree is committed and merged into `main`. If the merge conflicts, the merge is aborted and the task goes back to the agent, who resolves it from its own worktree.
 5. **Review.** A finished task with a reviewer goes to review. "Changes" sends it back with the notes. After too many rounds (2 by default) it goes to "Needs you" on the board.
-6. **Stop.** The run ends when every task is done, the turn budget runs out (you can give it more), or you pause or stop it.
+6. **Stop.** The run ends when every task is done, the turn budget runs out, or you pause or stop it. "Continue" on a run that used its budget asks how many more turns to add (it suggests what the open tasks are likely to need); `orchez start --more-turns <n>` does the same, and also adds turns to a paused, stopped or draft run. A budget can't go above 1000 turns.
 
 When an AI call fails, crashes or times out, the task is put back and the run pauses with a note saying what happened. The API-key providers retry a rate limit or a server error up to 3 times, and the feed shows each retry. Nothing else is retried behind your back.
 
@@ -227,7 +237,7 @@ If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), 
 ## Tests
 
 ```sh
-pnpm test         # 307 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm test         # 354 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
 pnpm typecheck
 ```
 
@@ -238,6 +248,8 @@ Codex and Antigravity run against fake `codex` and `agy` scripts that are put on
 They cover the failure paths, not just the happy path: a provider that crashes, hangs past its timeout or returns broken output; the daemon killed with `kill -9` mid-run and restarted (the run picks up and finishes); two agents editing the same file at once; a job card edited while that agent is working; pause from a second process; stop in the middle of a turn; budget, blocked tasks and removing an agent with open work.
 
 The app's tests build the web app and drive it in headless Chrome. They are skipped if Chrome isn't installed; set `ORCHEZ_CHROME` to its path if it's somewhere unusual.
+
+The sandbox gets a real check too, but it uses your Claude usage, so it only runs when you ask: `ORCHEZ_REAL_CLAUDE=1 pnpm --filter @orchez/core test`. It drives the signed-in `claude` through Orchez's own settings with a probe script and checks that reading your home folder, credentials and other runs, writing outside the agent's folder, the network and secret environment variables are all blocked, while `node` and `python3` still run.
 
 ### Real smoke test
 
@@ -265,8 +277,7 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
 - Checks open a page and look at it, but they don't click through it yet. Agents can't use the internet, so research jobs rely on what the model already knows.
 - The sandboxed checks were tried on macOS (Claude Code 2.1). On Linux they rely on Claude Code's bubblewrap sandbox, which hasn't been tried with Orchez yet.
 - Nothing is packaged yet. There's no desktop app (Tauri is planned) and no one-click install.
-- Tested on Node 22 and 23. Node 24 hasn't been tried.
-- Tested on macOS and Linux (the CI runs on Ubuntu). Windows hasn't been tried.
+- Tested on Node 22 and 24, on macOS and Linux (CI runs all four). An older Node stops with a message saying which version is needed. Windows hasn't been tried.
 
 Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 

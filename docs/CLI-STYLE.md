@@ -32,7 +32,7 @@ Examples:
 Learn more: orchez <command> --help · https://orchez.tanbirramim.com
 ```
 
-- Commands in help, hints and examples use the name the person typed: `pnpm orchez` when run through pnpm, `orchez` otherwise, so every line can be copied.
+- Commands in help, hints and examples use the name the person typed: `pnpm orchez` in a clone, `npx orchez` under npx, `pnpm dlx orchez` under pnpm dlx, and `orchez` otherwise (a global install), so every line can be copied.
 
 - Commands are grouped by task: **Run a team**, **Watch**, **Steer**, **Set up**.
 - Placeholder syntax follows gh: `<value>` must be replaced, `[optional]` may be left out, `{a|b}` is a required choice, and `...` means it can repeat.
@@ -200,7 +200,7 @@ The team asks you
 
 - The web app is rebuilt only when one of its files (or the core code it imports) is newer than the build. A spinner shows while it builds, and the block then says `web app built in 1s`.
 - No Vite build log, unless the build fails: then its output and an `error:` follow.
-- The offline demo provider is left out of the providers line, because it is always there.
+- The demo provider (no AI) is left out of the providers line, because it is always there.
 - `pnpm orchez …` runs the CLI's bin directly (the CLI is a root devDependency), so pnpm echoes nothing and `ELIFECYCLE` never appears.
 - Warnings, such as shell access being allowed or runs being resumed, go below the block as `!` lines.
 - On Ctrl-C it prints one line (`Stopping… running teams resume next time.`) and exits with 0.

@@ -4,7 +4,9 @@
 import {
   Workspace,
   describeEvent,
+  estimateTurns,
   findEntryPage,
+  moreTurns,
   runReport,
   toJobCard,
   type Agent,
@@ -132,6 +134,12 @@ export function printBoard(ctx: Ctx, runId: string) {
     return cells;
   });
   table(p, null, rows, { flex: 2, indent: 2, aligned: true });
+  const run = store.getRun(runId);
+  if (run?.status === 'draft') {
+    // Before Start: what the plan is likely to cost in turns, next to the budget.
+    const e = estimateTurns(tasks);
+    p.line(p.c.dim(`  Needs about ${e.likely} turns (at least ${e.min}); the budget is ${run.settings.maxTurns}.`));
+  }
   for (const t of tasks) {
     if (t.note && (t.status === 'blocked' || t.status === 'changes')) {
       p.line(p.c.dim(`  ${t.id}: ${wrap(t.note.slice(0, 300), p.width - 1, t.id.length + 4)}`));
@@ -223,7 +231,7 @@ export function eventJson(e: RunEvent, agents: Agent[]) {
  * Run the loop in this process and print activity until it pauses, stops or finishes.
  * Returns the exit code: 0 when every task is done, 130 after Ctrl-C, 1 otherwise.
  */
-export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean; quiet: boolean }): Promise<number> {
+export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean; quiet: boolean; addTurns?: number }): Promise<number> {
   const { ui, engine } = ctx;
   const startedAt = Date.now();
   const { status, print } = follow(ctx, runId, { ...opts, startedAt });
@@ -253,7 +261,7 @@ export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean;
   process.on('SIGHUP', onTerm);
   status.start();
   try {
-    await engine.start(runId);
+    await engine.start(runId, { addTurns: opts.addTurns });
   } finally {
     status.stop();
     process.off('SIGINT', onSigint);
@@ -344,15 +352,17 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   const tasks = engine.store.getTasks(run.id);
   const done = tasks.filter((t) => t.status === 'done').length;
   const blocked = tasks.filter((t) => t.status === 'blocked').length;
+  const billing = engine.providers.has(run.providerId) ? engine.providers.get(run.providerId).billing : 'none';
   p.line();
   p.line(`${h.mark(p)} ${p.c.bold(h.word)}${note ? ` ${p.c.dim(p.sym.dot)} ${note}` : ''}`);
+  // A demo run must never pass for real work.
+  if (billing === 'none') p.line(`${p.c.yellow(p.sym.warn)} ${p.c.bold('Demo run:')} no AI was used, and the files are stand-ins.`);
   p.line();
   const rows: [string, string][] = [];
   rows.push(['Tasks', `${done} of ${tasks.length} done${blocked ? `, ${blocked} blocked` : ''}`]);
   rows.push(['Turns', `${run.turnsUsed} of ${run.settings.maxTurns}`]);
   if (opts.elapsedMs !== null) rows.push(['Time', formatDuration(opts.elapsedMs)]);
   const cost = costOf(ctx, run.id);
-  const billing = engine.providers.has(run.providerId) ? engine.providers.get(run.providerId).billing : 'none';
   if (cost !== null && billing !== 'none') rows.push(['Cost', `$${cost.toFixed(2)}${billing === 'subscription-cli' ? ' (API-equivalent; your plan covers it)' : ''}`]);
   rows.push(['Result', tildify(`${run.workspace}/main`)]);
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
@@ -419,5 +429,9 @@ function nextStep(ctx: Ctx, run: Run, blocked: boolean): string | null {
   if (run.status === 'failed') return `See what happened: \`${bin} log ${run.id}\``;
   if (blocked) return `See why tasks are blocked: \`${bin} status ${run.id}\`, then continue: \`${bin} start ${run.id}\``;
   if (run.status === 'running') return null;
+  if (run.turnsUsed >= run.settings.maxTurns) {
+    const n = moreTurns(ctx.engine.store.getTasks(run.id));
+    return `Continue with ${n} more turns: \`${bin} start ${run.id}\` (or \`--more-turns <n>\`)`;
+  }
   return `Continue: \`${bin} start ${run.id}\``;
 }

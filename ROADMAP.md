@@ -4,20 +4,20 @@ Where Orchez is going, roughly in order. Nothing here has a date. Plans change w
 
 Items with an issue link are ready to work on: comment `/claim` there. Items without one aren't broken down yet. If you want to take one, start a thread in Ideas and we'll write the issue together.
 
-## Now: v0.1 (released)
+## Now: v0.2 (released)
 
-Engine, CLI, daemon and web app. Claude Code works end to end; the other providers are experimental. See the [changelog](CHANGELOG.md) and [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+Checks that run the work in a sandbox, Orchez's own look at the result's web page, an honest finish ("Done, not tested" when nothing was run or opened), "Open the page", plans sized to the job and the turn budget, the turn budget in the web app, and Node 22 and 24 on macOS and Linux. See the [changelog](CHANGELOG.md) and [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 
-## Next: v0.2, ready for other people
+## Next: v0.2.x, work on your own things
 
-Milestone: [v0.2](https://github.com/TanbirRamim/orchez/milestone/1)
-
-- Reliability fixes from the second code review (process cleanup on shutdown, keys in error messages, a few edge cases). In progress by the maintainer.
+- **Start from an existing folder or repo**, and hand the result back as a branch. Today a run always starts from an empty folder.
+- **Web access for research jobs**, off by default and clearly labelled, so trip and research plans can use current facts.
+- **Checks that click through a page**: fill a form, press the buttons, and report what happened.
 - Keyboard focus stays inside the agent drawer: [#1](https://github.com/TanbirRamim/orchez/issues/1)
-- Narrow windows, step one: the sidebar becomes a menu: [#2](https://github.com/TanbirRamim/orchez/issues/2)
 - Editing the summary updates the card's `description`: [#3](https://github.com/TanbirRamim/orchez/issues/3)
 - Renaming an agent updates the other cards: [#6](https://github.com/TanbirRamim/orchez/issues/6)
 - A troubleshooting page: [#4](https://github.com/TanbirRamim/orchez/issues/4)
+- A usable phone layout for the board and the feed.
 - Translatable UI: move the app's strings into one place, so translations can follow. Issue to come.
 
 ## v0.3: spend you can see and cap

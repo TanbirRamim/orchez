@@ -43,7 +43,7 @@ function shortTitle(goal: string): string {
  */
 export class MockProvider implements Provider {
   id = 'mock';
-  label = 'Mock (offline demo, no AI)';
+  label = 'Demo (no AI)';
   kind = 'chat' as const;
   billing = 'none' as const;
   defaultModel = 'mock-1';
@@ -55,7 +55,7 @@ export class MockProvider implements Provider {
   }
 
   async available(): Promise<ProviderAvailability> {
-    return { ok: true, detail: 'Always available. Produces placeholder work for demos and tests.' };
+    return { ok: true, detail: 'Shows how a run works with stand-in files. No AI is used.' };
   }
 
   async run(req: ProviderRequest): Promise<ProviderResult> {

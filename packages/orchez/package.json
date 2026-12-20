@@ -1,0 +1,46 @@
+{
+  "name": "orchez",
+  "version": "0.2.0",
+  "description": "Describe the job, meet your team: a local app that runs a small team of AI agents on a shared task board.",
+  "keywords": [
+    "ai",
+    "agents",
+    "multi-agent",
+    "orchestration",
+    "claude-code",
+    "codex",
+    "cli",
+    "local"
+  ],
+  "license": "MIT",
+  "author": "Tanbir Hossain Ramim",
+  "homepage": "https://orchez.tanbirramim.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TanbirRamim/orchez.git",
+    "directory": "packages/orchez"
+  },
+  "bugs": {
+    "url": "https://github.com/TanbirRamim/orchez/issues"
+  },
+  "type": "module",
+  "bin": {
+    "orchez": "bin/orchez.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "web/",
+    "THIRD-PARTY-NOTICES.md"
+  ],
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "prepack": "node build.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}
