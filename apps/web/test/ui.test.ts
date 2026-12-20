@@ -1143,3 +1143,29 @@ test('"The team asks you" on the Result screen lists only open questions, and an
   await page.click('Result');
   await page.until(`!document.querySelector('.asks')`, 'the question to be gone');
 });
+
+test('⌘S saves the job card wherever focus is in the sheet, even after a click on its empty space', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  const store = daemon.engine.store;
+  const agent = store.getAgents(run.id)[0];
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  await page.eval(setField('#card-name', 'Saved By Keyboard'));
+  // A click on a hint (nothing focusable) leaves focus on the dialog itself, outside the
+  // sheet's inner box: that is where ⌘S used to fall through to the browser's "Save page".
+  const hint = await page.eval<{ x: number; y: number }>(`(() => { const r = document.querySelector('dialog.drawer .hint').getBoundingClientRect(); return { x: r.x + 4, y: r.y + r.height / 2 }; })()`);
+  await page.clickAt(hint.x, hint.y);
+  assert.equal(await page.eval(`document.activeElement.tagName`), 'DIALOG');
+  await page.press('s', process.platform === 'darwin' ? 4 : 2);
+  await until(() => store.getAgent(run.id, agent.id)!.name === 'Saved By Keyboard', 'the card to be saved');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close after saving');
+  // With a field focused it saves too, and an upper-case S (Caps Lock, Shift) counts.
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet again');
+  await page.eval(setField('#card-name', 'Saved Again'));
+  await page.eval(`document.querySelector('#card-name').focus()`);
+  await page.press('S', (process.platform === 'darwin' ? 4 : 2) | 8);
+  await until(() => store.getAgent(run.id, agent.id)!.name === 'Saved Again', 'the second save');
+});

@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - A question to you stays open until you answer it. An agent that asks you something and reports its task done in the same turn no longer closes the question: the task waits under "Needs you". Your answer is recorded on the task and every later turn in the run sees it, so the reviewer and the final check no longer reject work because "the answer isn't written down". Agents can also ask with a `question` field in their report.
 - The Result screen's "The team asks you" lists only questions that are still open, not old "I'm blocked" messages you already answered.
+- ⌘S (Ctrl+S) in a job card saves wherever focus is. After a click on empty space in the sheet it used to fall through to the browser's "Save page" and nothing was saved.
 - When git can't run, planning says what to do instead of failing with git's output: on a Mac, "Git needs the Xcode licence accepted. Run "sudo xcodebuild -license"…" or "Run "xcode-select --install"…" for missing Command Line Tools, and how to install git where it's missing. `orchez serve` warns about it at startup.
 
 ## [0.2.0] - 2026-12-20

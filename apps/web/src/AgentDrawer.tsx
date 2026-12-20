@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Info } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
 import { bulletsToList, CARD_SECTIONS, setSection, toJobCard, type CardSectionKey } from '@orchez/core/prompt';
@@ -95,6 +95,22 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
     }
   };
 
+  // ⌘S / Ctrl+S saves wherever focus is while the sheet is open. A click on empty space in the
+  // sheet focuses the <dialog> itself, outside any inner element, so the key is caught on the
+  // document instead; it never falls through to the browser's "Save page".
+  const saveRef = useRef(save);
+  saveRef.current = save;
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing) return;
+      if (e.key.toLowerCase() !== 's' && e.code !== 'KeyS') return;
+      e.preventDefault();
+      saveRef.current();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, []);
+
   const card = toJobCard(draft);
   // Never lose edits silently: with unsaved changes, closing (button, Escape or a click
   // outside) takes a second, explicit step.
@@ -105,15 +121,7 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
 
   return (
     <Modal labelledBy="drawer-title" onClose={close} className="drawer" initialFocus="#drawer-title-btn">
-      <div
-        className="drawer-inner"
-        onKeyDown={(e) => {
-          if (e.key === 's' && (e.metaKey || e.ctrlKey)) {
-            e.preventDefault();
-            save();
-          }
-        }}
-      >
+      <div className="drawer-inner">
         <div className="drawer-head">
           <Avatar agent={agent} size="lg" />
           <div className="drawer-titles">
