@@ -7,7 +7,7 @@ import type { ProviderRegistry } from './providers/index.ts';
 import { Store, newRunId } from './store.ts';
 import { Workspace, dirtyMainNote } from './git.ts';
 import { planTeam } from './planner.ts';
-import { cutAtWord, renderPrompt, slugify, toCardFile } from './prompt.ts';
+import { cutAtWord, renameSelfInPrompt, renderPrompt, slugify, toCardFile, updateTeammateInPrompt } from './prompt.ts';
 import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
 import { pickWork, stallReason } from './scheduler.ts';
 import { runTurn } from './turn.ts';
@@ -307,6 +307,13 @@ export class Engine {
       if (!patch.name) throw new Error('Give the agent a name.');
     }
     if (patch.model !== undefined) patch.model = checkModel(patch.model);
+    const renamed = patch.name !== undefined && patch.name !== before.name;
+    const roleChanged = patch.role !== undefined && patch.role !== before.role;
+    if (renamed) {
+      const basePrompt = patch.prompt ?? before.prompt;
+      const nextSelfPrompt = renameSelfInPrompt(basePrompt, agentId, before.name, patch.name!);
+      if (nextSelfPrompt !== before.prompt) patch.prompt = nextSelfPrompt;
+    }
     const changed = Object.entries(patch).filter(([k, v]) => v !== undefined && (before as unknown as Record<string, unknown>)[k] !== v);
     if (!changed.length) return before;
     const agent = this.store.updateAgent(runId, agentId, { ...patch, rev: before.rev + 1 });
@@ -316,7 +323,29 @@ export class Engine {
       { fields: changed.map(([k]) => k), rev: agent.rev, appliesAt: agent.status === 'working' ? 'next turn' : 'now' },
       { agentId },
     );
-    await this.syncTeamFolder(runId, `Edit ${agent.name}'s job card (rev ${agent.rev})`);
+    if (renamed || roleChanged) {
+      for (const other of this.store.getAgents(runId)) {
+        if (other.id === agentId) continue;
+        const nextPrompt = updateTeammateInPrompt(
+          other.prompt,
+          agentId,
+          before.name,
+          agent.name,
+          roleChanged ? agent.role : undefined,
+        );
+        if (nextPrompt !== other.prompt) {
+          const updated = this.store.updateAgent(runId, other.id, { prompt: nextPrompt, rev: other.rev + 1 });
+          this.emit(
+            runId,
+            'agent.updated',
+            { fields: ['prompt'], rev: updated.rev, appliesAt: updated.status === 'working' ? 'next turn' : 'now' },
+            { agentId: other.id },
+          );
+        }
+      }
+    }
+    const commitMsg = renamed ? `Rename ${before.name} to ${agent.name}` : `Edit ${agent.name}'s job card (rev ${agent.rev})`;
+    await this.syncTeamFolder(runId, commitMsg);
     this.wake(runId);
     return agent;
   }

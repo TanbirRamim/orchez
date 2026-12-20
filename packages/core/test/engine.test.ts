@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Engine, MockProvider, ProviderError, type Provider, type ProviderRequest, type RunEvent } from '../src/index.ts';
@@ -298,6 +299,100 @@ test('a finished run picks up a task added afterwards when started again', async
     await t.engine.start(run.id);
     assert.equal(t.store.getTask(run.id, added.id)!.status, 'done');
     assert.equal(t.store.getRun(run.id)!.status, 'done');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('renaming an agent updates its own card, active teammates cards, .team files in one commit, and protects concurrent edits', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a game', providerId: 'mock', teamSize: 3 });
+    const testerBefore = t.store.getAgent(run.id, 'tester')!;
+    const reviewerBefore = t.store.getAgent(run.id, 'reviewer')!;
+
+    // Seed Hand-offs and Rules to verify only Hand-offs gets whole-word name replacement.
+    await t.engine.updateAgent(run.id, 'tester', {
+      prompt: testerBefore.prompt.replace(
+        /## Hand-offs[\s\S]*?(?=## Done when)/,
+        '## Hand-offs\n- Send completed work to Builder for review.\n\n',
+      ),
+    });
+    const testerSeeded = t.store.getAgent(run.id, 'tester')!;
+
+    const renamed = await t.engine.updateAgent(run.id, 'builder', { name: 'Game Dev' });
+    assert.equal(renamed.name, 'Game Dev');
+    assert.equal(renamed.rev, 2);
+    assert.match(renamed.prompt, /^You are \*\*Game Dev\*\* \(`builder`\)/);
+
+    const testerAfter = t.store.getAgent(run.id, 'tester')!;
+    const reviewerAfter = t.store.getAgent(run.id, 'reviewer')!;
+    assert.equal(testerAfter.rev, testerSeeded.rev + 1);
+    assert.equal(reviewerAfter.rev, reviewerBefore.rev + 1);
+    assert.match(testerAfter.prompt, /- \*\*Game Dev\*\* \(`builder`\):/);
+    assert.match(testerAfter.prompt, /Send completed work to Game Dev for review\./);
+    assert.match(reviewerAfter.prompt, /- \*\*Game Dev\*\* \(`builder`\):/);
+
+    // Files in main/.team/agents/ match and landed in one commit.
+    const builderFile = readFileSync(join(run.workspace, 'main', '.team', 'agents', 'builder.md'), 'utf8');
+    const testerFile = readFileSync(join(run.workspace, 'main', '.team', 'agents', 'tester.md'), 'utf8');
+    assert.match(builderFile, /You are \*\*Game Dev\*\* \(`builder`\)/);
+    assert.match(testerFile, /- \*\*Game Dev\*\* \(`builder`\):/);
+    const lastCommit = execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: join(run.workspace, 'main'), encoding: 'utf8' }).trim();
+    assert.equal(lastCommit, 'Rename Builder to Game Dev');
+
+    // A stale expectRev from before the rename is rejected.
+    await assert.rejects(
+      t.engine.updateAgent(run.id, 'tester', { prompt: testerSeeded.prompt + '\nExtra\n' }, { expectRev: testerSeeded.rev }),
+      /changed elsewhere/,
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('renaming respects whole-word boundaries in Hand-offs and skips removed agents', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a game', providerId: 'mock', teamSize: 3 });
+    await t.engine.updateAgent(run.id, 'builder', { name: 'Dev' });
+
+    const tester = t.store.getAgent(run.id, 'tester')!;
+    await t.engine.updateAgent(run.id, 'tester', {
+      prompt: tester.prompt
+        .replace(/## Rules[\s\S]*?(?=## Hand-offs)/, '## Rules\n- Keep Dev in mind here.\n\n')
+        .replace(/## Hand-offs[\s\S]*?(?=## Done when)/, '## Hand-offs\n- Hand off to Dev, not Developer.\n\n'),
+    });
+
+    await t.engine.removeAgent(run.id, 'reviewer');
+    const removedBefore = t.store.getAgent(run.id, 'reviewer')!;
+
+    await t.engine.updateAgent(run.id, 'builder', { name: 'Engineer' });
+
+    const testerAfter = t.store.getAgent(run.id, 'tester')!;
+    assert.match(testerAfter.prompt, /## Rules\n- Keep Dev in mind here\./);
+    assert.match(testerAfter.prompt, /## Hand-offs\n- Hand off to Engineer, not Developer\./);
+
+    const removedAfter = t.store.getAgent(run.id, 'reviewer')!;
+    assert.equal(removedAfter.rev, removedBefore.rev);
+    assert.equal(removedAfter.prompt, removedBefore.prompt);
+    assert.equal(existsSync(join(run.workspace, 'main', '.team', 'agents', 'reviewer.md')), false);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('an agent can be renamed again after a name with an asterisk', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a game', providerId: 'mock', teamSize: 3 });
+    await t.engine.updateAgent(run.id, 'builder', { name: 'C* Dev' });
+    await t.engine.updateAgent(run.id, 'builder', { name: 'Game Dev' });
+
+    assert.match(t.store.getAgent(run.id, 'builder')!.prompt, /^You are \*\*Game Dev\*\* \(`builder`\)/);
+    const tester = t.store.getAgent(run.id, 'tester')!.prompt;
+    assert.match(tester, /- \*\*Game Dev\*\* \(`builder`\):/);
+    assert.doesNotMatch(tester, /C\* Dev/);
   } finally {
     await t.cleanup();
   }
