@@ -504,6 +504,12 @@ export class Engine {
       ...(back ? { status: 'todo' as const, attempts: 0 } : {}),
       ...(t.note?.startsWith('Waiting for your answer') ? { note: `The person answered: ${text}` } : {}),
     });
+    // A paused run said it was waiting for this answer; once nothing else is blocked, say what's
+    // next. Before the events, so a window that reloads on them sees the new note.
+    const run = this.store.getRun(runId);
+    if (run?.status === 'paused' && run.statusNote?.startsWith('Waiting for you') && !this.store.getTasks(runId).some((x) => x.status === 'blocked')) {
+      this.store.updateRun(runId, { statusNote: 'You answered. Resume the run to continue.' });
+    }
     this.emit(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { taskId });
     this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user', answered: true }, { taskId });
     this.refreshDraftNote(runId);

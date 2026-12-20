@@ -91,6 +91,8 @@ test('a question stays open until the person answers it, and the answer reaches 
     t.engine.answerTask(run.id, 'T1', 'Medium: win or block, otherwise a random free square.');
     t1 = t.store.getTask(run.id, 'T1')!;
     assert.equal(t1.status, 'todo');
+    // The paused run no longer says it is waiting for something the person just gave.
+    assert.doesNotMatch(t.store.getRun(run.id)!.statusNote ?? '', /T1 is blocked/);
     assert.equal(t1.question, null);
     assert.deepEqual(
       t1.answers.map((a) => [a.question, a.answer]),
