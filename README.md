@@ -49,6 +49,8 @@ Open http://localhost:4317. Orchez picks an AI you already have, such as Claude 
 
 Orchez calls `git` from the PATH. You can point it somewhere else with `ORCHEZ_GIT=/path/to/git`.
 
+Stuck during setup? See [Troubleshooting](docs/troubleshooting.md).
+
 ## The CLI
 
 Everything in the UI also works from a terminal. The examples use a clone (`pnpm orchez`); with the npm package, type `npx orchez` or `orchez` instead:
