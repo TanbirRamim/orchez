@@ -8,6 +8,7 @@ import {
   findEntryPage,
   moreTurns,
   runReport,
+  openQuestions,
   toJobCard,
   type Agent,
   type DescribedEvent,
@@ -379,10 +380,7 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
 const METHOD: Record<string, string> = { executed: 'ran it', rendered: 'looked at the page', read: 'read only', none: 'nobody checked it' };
 
 function requestsOf(ctx: Ctx, run: Run) {
-  return ctx.engine.store
-    .getMessages(run.id)
-    .filter((m) => m.to === 'user' && m.from !== 'user')
-    .map((m) => ({ from: m.from, taskId: m.taskId, body: m.body, at: m.createdAt }));
+  return openQuestions(ctx.engine.store.getTasks(run.id));
 }
 
 /** What was checked and how, what wasn't, and what the team asks of the person. */

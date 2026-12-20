@@ -468,10 +468,44 @@ export class Engine {
     if (patch.status === 'review' && (!reviewer || !this.store.getAgent(runId, reviewer))) {
       throw new Error(`${taskId} has no reviewer. Pick a reviewer first, or mark it done.`);
     }
-    // Retrying a blocked task resets its review counter.
-    const extra: Partial<Task> = patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {};
+    // Retrying a blocked task resets its review counter. A question stays open on a retry; the
+    // person marking the task done themselves closes it.
+    const extra: Partial<Task> = {
+      ...(patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {}),
+      ...(patch.status === 'done' && t.question ? { question: null } : {}),
+    };
     const nt = this.store.updateTask(runId, taskId, { ...patch, ...extra });
     this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user' }, { taskId });
+    this.refreshDraftNote(runId);
+    this.wake(runId);
+    return nt;
+  }
+
+  /**
+   * The person answers the question on a task. The answer is recorded on the task, where every
+   * later briefing in the run shows it (the owner's, the reviewer's and the final check's), and
+   * it goes to the owner as a message. A blocked task goes back to its owner's queue.
+   */
+  answerTask(runId: string, taskId: string, answer: string) {
+    this.mustRun(runId);
+    const t = this.store.getTask(runId, taskId);
+    if (!t) throw new Error(`No task ${taskId}`);
+    const text = answer.trim();
+    if (!text) throw new Error('The answer is empty.');
+    // A task blocked for another reason (no reviewer, too many review rounds) has no recorded
+    // question; its note is what the person was looking at when they answered.
+    const question = t.question ?? (t.status === 'blocked' ? (t.note ?? '') : '');
+    const back = t.status === 'blocked';
+    const owner = t.assignee && this.store.getAgent(runId, t.assignee)?.status !== 'removed' ? t.assignee : 'all';
+    const msg = this.store.addMessage({ runId, from: 'user', to: owner, body: `About ${taskId}: ${text}`, taskId });
+    const nt = this.store.updateTask(runId, taskId, {
+      question: null,
+      answers: [...t.answers, { question, answer: text, at: Date.now() }],
+      ...(back ? { status: 'todo' as const, attempts: 0 } : {}),
+      ...(t.note?.startsWith('Waiting for your answer') ? { note: `The person answered: ${text}` } : {}),
+    });
+    this.emit(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { taskId });
+    this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user', answered: true }, { taskId });
     this.refreshDraftNote(runId);
     this.wake(runId);
     return nt;

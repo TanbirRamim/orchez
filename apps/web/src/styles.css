@@ -2181,6 +2181,14 @@ details[open] > summary .chev {
   color: var(--text);
   font-size: var(--fs-body);
 }
+.ask-row .ask-question {
+  white-space: pre-line;
+}
+/* The agent's context under its question reads quieter than the question itself. */
+.ask-row .ask-question + .task-note {
+  color: var(--text-2);
+  font-size: var(--fs-small);
+}
 .ask-actions {
   display: flex;
   flex-wrap: wrap;

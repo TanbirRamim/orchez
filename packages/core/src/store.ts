@@ -12,6 +12,7 @@ import type {
   RunSnapshot,
   RunStatus,
   Task,
+  TaskAnswer,
 } from './types.ts';
 import { DEFAULT_SETTINGS } from './types.ts';
 
@@ -77,6 +78,8 @@ CREATE TABLE IF NOT EXISTS tasks (
   created_by TEXT NOT NULL,
   position INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  question TEXT,
+  answers TEXT NOT NULL DEFAULT '[]',
   PRIMARY KEY (run_id, id)
 );
 CREATE TABLE IF NOT EXISTS messages (
@@ -166,6 +169,15 @@ function rowToAgent(r: Row): Agent {
   };
 }
 
+function parseAnswers(v: unknown): TaskAnswer[] {
+  try {
+    const list = JSON.parse(typeof v === 'string' ? v : '[]');
+    return Array.isArray(list) ? list : [];
+  } catch {
+    return [];
+  }
+}
+
 function rowToTask(r: Row): Task {
   return {
     id: String(r.id),
@@ -179,6 +191,8 @@ function rowToTask(r: Row): Task {
     dependsOn: JSON.parse(String(r.depends_on)),
     attempts: num(r.attempts),
     note: str(r.note),
+    question: str(r.question),
+    answers: parseAnswers(r.answers),
     createdBy: String(r.created_by),
     position: num(r.position),
     updatedAt: num(r.updated_at),
@@ -240,6 +254,9 @@ export class Store {
     if (!cols('tasks').has('kind')) this.db.exec("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'");
     // 0.2.0: whether a finished run's checks ran the work or opened the page.
     if (!cols('runs').has('tested')) this.db.exec('ALTER TABLE runs ADD COLUMN tested INTEGER');
+    // After 0.2.0: a task's open question to the person, and the person's answers.
+    if (!cols('tasks').has('question')) this.db.exec('ALTER TABLE tasks ADD COLUMN question TEXT');
+    if (!cols('tasks').has('answers')) this.db.exec("ALTER TABLE tasks ADD COLUMN answers TEXT NOT NULL DEFAULT '[]'");
   }
 
   close() {
@@ -500,7 +517,7 @@ export class Store {
   updateTask(
     runId: string,
     id: string,
-    patch: Partial<Pick<Task, 'title' | 'description' | 'kind' | 'assignee' | 'reviewer' | 'status' | 'dependsOn' | 'attempts' | 'note'>>,
+    patch: Partial<Pick<Task, 'title' | 'description' | 'kind' | 'assignee' | 'reviewer' | 'status' | 'dependsOn' | 'attempts' | 'note' | 'question' | 'answers'>>,
   ): Task {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -508,7 +525,7 @@ export class Store {
       if (v === undefined) continue;
       const col = k === 'dependsOn' ? 'depends_on' : k;
       cols.push(`${col} = ?`);
-      vals.push(k === 'dependsOn' ? JSON.stringify(v) : (v as string | number | null));
+      vals.push(k === 'dependsOn' || k === 'answers' ? JSON.stringify(v) : (v as string | number | null));
     }
     cols.push('updated_at = ?');
     vals.push(Date.now());

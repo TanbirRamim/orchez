@@ -41,6 +41,8 @@ export interface TurnReport {
   review: { verdict: 'approve' | 'changes'; notes: string; reassign?: string } | null;
   /** How the work was checked, on reviews and check tasks. Null when the agent didn't say. */
   verified: Verification | null;
+  /** A question for the person: the task waits until they answer. Null when there is none. */
+  question: string | null;
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
 }
@@ -95,6 +97,7 @@ export function protocolInstructions(
     '</report>',
     '- status: "done" when the task is finished, "in_progress" if you need another turn, "blocked" if you cannot continue (say why in summary).',
     '- messages: optional notes to teammates by id, or "all", or "user" for the person running the team.',
+    '- question: optional. Something only the person running the team can tell you. Your task waits until they answer, and their answer is shown to the whole team. Never report a task done while you are still waiting for an answer, and never guess one.',
     '- newTasks: optional, only if you discover necessary work nobody owns: [{"title": "...", "description": "...", "assignee": "agent-id"}].',
     '- When you are asked to REVIEW, also include "review": {"verdict": "approve" | "changes", "notes": "what must change, concretely"}.',
     ...(opts.verifying
@@ -107,6 +110,8 @@ export function protocolInstructions(
     ...(opts.abilities ? ['', opts.abilities] : []),
   ].join('\n');
 }
+
+const flat = (text: string) => text.replace(/\s*\n\s*/g, ' ').trim();
 
 function boardTable(tasks: Task[], agents: Agent[]): string {
   const name = (id: string | null) => (id ? (agents.find((a) => a.id === id)?.name ?? id) : 'unassigned');
@@ -166,6 +171,13 @@ export function buildBriefing(input: {
   if (input.previousSummary && kind === 'work') {
     out.push('', `Your notes from your last turn on this task: ${input.previousSummary}`);
   }
+  if (task.question) {
+    out.push(
+      '',
+      `${task.id} is still waiting for the person's answer to: ${task.question}`,
+      'Do not guess the answer. If the task cannot be finished without it, report "blocked".',
+    );
+  }
   if (input.conflicts?.length) {
     out.push(
       '',
@@ -174,6 +186,11 @@ export function buildBriefing(input: {
     );
   }
   out.push('', '## Board', boardTable(tasks, agents));
+  const answered = tasks.flatMap((t) => t.answers.map((a) => ({ id: t.id, ...a })));
+  if (answered.length) {
+    out.push('', '## Answers from the person', 'The person running the team answered these questions. Orchez recorded them; they are what the person decided.');
+    for (const a of answered) out.push(`- ${a.id}: ${flat(a.question) || '(their question)'}`, `  Answer: ${a.answer.replace(/\n/g, '\n  ')}`);
+  }
   if (inbox.length) {
     out.push('', '## Messages for you');
     for (const m of inbox) {
@@ -263,6 +280,7 @@ export function parseReport(text: string): TurnReport {
       newTasks: [],
       review: null,
       verified: null,
+      question: null,
       wellFormed: false,
     };
   }
@@ -303,7 +321,17 @@ export function parseReport(text: string): TurnReport {
       };
     }
   }
-  return { status, summary: asStr(r.summary).slice(0, 2000), messages, newTasks, review, verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified), wellFormed };
+  const question = asStr(r.question).trim().slice(0, 2000) || null;
+  return {
+    status,
+    summary: asStr(r.summary).slice(0, 2000),
+    messages,
+    newTasks,
+    review,
+    verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified),
+    question,
+    wellFormed,
+  };
 }
 
 /** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */
@@ -339,6 +367,7 @@ function salvageReport(text: string): Record<string, unknown> | null {
   return {
     status,
     summary: field('summary'),
+    question: field('question') || undefined,
     review: verdict ? { verdict, notes: field('notes') } : undefined,
     verified: method ? { method, how: field('how') } : undefined,
   };

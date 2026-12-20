@@ -377,6 +377,26 @@ function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: T
   }
 }
 
+/**
+ * What the agent asked the person on this turn: its report's "question", and any message to
+ * the person that asks something. A plain note to the person ("try it on your phone") isn't
+ * a question and doesn't hold the task.
+ */
+export function questionsAsked(report: TurnReport): string | null {
+  const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && m.body.includes('?')).map((m) => m.body)]
+    .map((q) => q?.trim())
+    .filter((q): q is string => !!q);
+  return asked.length ? [...new Set(asked)].join('\n\n') : null;
+}
+
+/** An open question plus what was asked now, without saying the same thing twice. */
+function addQuestion(open: string | null, asked: string | null): string | null {
+  if (!asked) return open;
+  if (!open || asked.includes(open)) return asked.slice(0, 4000);
+  if (open.includes(asked)) return open;
+  return `${open}\n\n${asked}`.slice(0, 4000);
+}
+
 /** Move the task on the board according to what kind of turn it was and what the agent reported. */
 export function applyOutcome(
   store: Store,
@@ -388,12 +408,26 @@ export function applyOutcome(
   merge: { conflicts: string[]; markers: string[] },
 ) {
   const runId = run.id;
+  const asked = questionsAsked(report);
+  // A question stays open until the person answers it; nothing done on a turn closes it.
+  const question = addQuestion(task.question, asked);
   const set = (status: TaskStatus, extra: Partial<Task> = {}) => {
-    const nt = store.updateTask(runId, task.id, { status, ...extra });
-    store.addEvent(runId, 'task.updated', { status, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
+    const nt = store.updateTask(runId, task.id, { status, ...(question !== task.question ? { question } : {}), ...extra });
+    store.addEvent(runId, 'task.updated', { status, assignee: nt.assignee, note: nt.note, ...(nt.question ? { question: nt.question } : {}) }, { taskId: task.id, agentId: agent.id });
   };
+  // A question nobody saw as a message (the report's "question" field) goes to the person too.
+  const tellPerson = (body: string) => {
+    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId: task.id });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
+  };
+  if (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!))) tellPerson(report.question);
+  const waiting = (q: string) => `Waiting for your answer before ${task.id} can be done: ${q}`;
 
   if (kind === 'review') {
+    // Work can't be approved while the person still has a question on it to answer.
+    if (question && (asked || report.review?.verdict === 'approve')) {
+      return set('blocked', { note: report.review?.notes || (report.review?.verdict === 'approve' ? waiting(question) : report.summary) });
+    }
     if (!report.review) {
       // No readable verdict is never approval. The reviewer is asked once more (its briefing
       // says why); a second review without a verdict hands the task to the user.
@@ -435,15 +469,20 @@ export function applyOutcome(
   if (merge.conflicts.length) {
     return set('changes', { note: `Your work conflicts with work already merged (${merge.conflicts.join(', ')}). Bring it in line with the current files.` });
   }
+  if (report.status === 'blocked') {
+    // Being blocked is a question for the person: it stays open until they answer it.
+    const nt = store.updateTask(runId, task.id, { status: 'blocked', note: report.summary, question: question ?? (report.summary || `${agent.name} is blocked.`) });
+    store.addEvent(runId, 'task.updated', { status: 'blocked', assignee: nt.assignee, note: nt.note, question: nt.question }, { taskId: task.id, agentId: agent.id });
+    if (!asked) tellPerson(`I'm blocked on ${task.id}: ${report.summary}`);
+    return;
+  }
+  if (question) {
+    // Done, or another turn, while the person hasn't answered yet: it waits for them instead.
+    return set('blocked', { note: report.status === 'done' ? waiting(question) : report.summary });
+  }
   if (report.status === 'done') {
     const reviewer = task.reviewer && task.reviewer !== agent.id ? resolveAgent(store, runId, task.reviewer) : null;
     return set(reviewer ? 'review' : 'done', { note: report.summary });
-  }
-  if (report.status === 'blocked') {
-    set('blocked', { note: report.summary });
-    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body: `I'm blocked on ${task.id}: ${report.summary}`, taskId: task.id });
-    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
-    return;
   }
   // In progress: a fix turn keeps the reviewer's notes; a work turn keeps the agent's own notes for next time.
   if (kind === 'fix') return set('changes');

@@ -80,15 +80,16 @@ export function BoardView({
                   assignee={byId(t.assignee)}
                   reviewer={byId(t.reviewer)}
                   onAnswer={async (text) => {
+                    // One call: the answer is recorded on the task (so the reviewer and the final
+                    // check see it too), sent to the owner, and the task goes back in their queue.
                     try {
-                      await api.message(run.id, { to: t.assignee ?? 'all', body: `About ${t.id}: ${text}` });
+                      await api.answer(run.id, t.id, text);
                     } catch (e) {
                       toast((e as Error).message, 'error');
                       return false;
                     }
-                    // The answer is sent either way; if the requeue fails, say so plainly, and
-                    // Try again does only the requeue (no second message).
-                    await move(t, 'todo', `Answer sent. ${t.id} is back with ${byId(t.assignee)?.name ?? 'the team'}.${resumeHint}`, `Answer sent, but ${t.id} couldn't go back in the queue. Use Try again.`);
+                    refresh();
+                    toast(`Answer recorded. ${t.id} is back with ${byId(t.assignee)?.name ?? 'the team'}.${resumeHint}`, 'success');
                     return true;
                   }}
                   onRetry={() => move(t, 'todo', `${t.id} is back in the queue.${resumeHint}`)}
@@ -211,7 +212,9 @@ function AskRow({
         <h4 className="task-title">{task.title}</h4>
         <People assignee={assignee} reviewer={reviewer} />
       </div>
-      {task.note && <p className="task-note">{task.note}</p>}
+      {/* The open question is the ask; the note adds the agent's context when it says something else. */}
+      {task.question && <p className="task-note ask-question">{task.question}</p>}
+      {task.note && !(task.question && task.note.includes(task.question)) && <p className="task-note">{task.note}</p>}
       <div className="ask-actions">
         <form
           className="ask-form"

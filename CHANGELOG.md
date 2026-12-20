@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- A question to you stays open until you answer it. An agent that asks you something and reports its task done in the same turn no longer closes the question: the task waits under "Needs you". Your answer is recorded on the task and every later turn in the run sees it, so the reviewer and the final check no longer reject work because "the answer isn't written down". Agents can also ask with a `question` field in their report.
+- The Result screen's "The team asks you" lists only questions that are still open, not old "I'm blocked" messages you already answered.
+
 ## [0.2.0] - 2026-12-20
 
 Checks that run the work, an honest finish, and plans sized to the job.

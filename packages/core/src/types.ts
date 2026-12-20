@@ -105,9 +105,22 @@ export interface Task {
   attempts: number;
   /** Latest note from a reviewer, a blocker reason or the agent's own summary. */
   note: string | null;
+  /**
+   * A question to the person that is still open. While it is open the task can't be done:
+   * it waits under "Needs you" until the person answers it.
+   */
+  question: string | null;
+  /** The person's answers on this task, oldest first. Every later briefing in the run shows them. */
+  answers: TaskAnswer[];
   createdBy: string; // 'planner' | 'user' | agent id
   position: number;
   updatedAt: number;
+}
+
+export interface TaskAnswer {
+  question: string;
+  answer: string;
+  at: number;
 }
 
 export interface Message {

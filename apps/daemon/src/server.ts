@@ -333,6 +333,14 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
     );
   });
 
+  /** The person answers a task's question: recorded on the task, sent to its owner, task requeued. */
+  app.post('/api/runs/:id/tasks/:taskId/answer', async (c) => {
+    const b = await body(c);
+    const text = str(b.body, 'body', { max: 10_000 })!.trim();
+    if (!text) throw new HttpError(400, 'The answer is empty.');
+    return c.json(engine.answerTask(run(c).id, c.req.param('taskId')!, text));
+  });
+
   app.post('/api/runs/:id/messages', async (c) => {
     const b = await body(c);
     const text = str(b.body, 'body', { max: 10_000 })!.trim();

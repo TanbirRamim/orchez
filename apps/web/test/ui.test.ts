@@ -982,7 +982,7 @@ test('when an answer, a delete or a budget change fails, the app says why and ke
   await page.eval(`document.querySelector('#tab-board').click()`);
   await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
   // Answer
-  await fault([{ method: 'POST', path: '/messages$', status: 500, error: 'The inbox is locked.' }]);
+  await fault([{ method: 'POST', path: '/answer$', status: 500, error: 'The inbox is locked.' }]);
   await page.eval(setField('#ask-T1', 'Ninth grade'));
   await page.click('Answer');
   await page.until(toastSays('The inbox is locked.'), 'the answer error');
@@ -1107,4 +1107,39 @@ test('review fixes: a menu keeps focus when its confirmation times out, a half-w
   await until(() => store.getMessages(run.id).length === 1, 'the first message');
   await page.until(`document.querySelector('.composer-input').value === 'Second note'`, 'the new text to stay');
   assert.equal(store.getMessages(run.id)[0].body, 'First note');
+});
+
+test('"The team asks you" on the Result screen lists only open questions, and an answer from the board closes one', { skip }, async () => {
+  const store = daemon.engine.store;
+  // A finished run whose old "I'm blocked" message was answered long ago: nothing to ask.
+  const finished = await draftRun('mock', 2);
+  await daemon.engine.start(finished.id);
+  assert.equal(store.getRun(finished.id)!.status, 'done');
+  store.addMessage({ runId: finished.id, from: store.getTasks(finished.id)[0].assignee!, to: 'user', body: "I'm blocked on T1: which grade level?", taskId: 'T1' });
+  store.updateTask(finished.id, 'T1', { answers: [{ question: "I'm blocked on T1: which grade level?", answer: 'Ninth grade', at: 1 }] });
+  await page.goto(`${base()}/#/run/${finished.id}`);
+  await page.click('Result');
+  await page.until(`!!document.querySelector('.checks')`, 'the finish card');
+  assert.equal(await page.eval(`document.querySelectorAll('.asks li').length`), 0, 'an answered question is not shown');
+
+  // A paused run with an open question shows it, until the person answers it on the board.
+  const run = await draftRun('mock', 2);
+  store.updateTask(run.id, 'T1', { status: 'blocked', note: 'Which grade level is this for?', question: 'Which grade level is this for?' });
+  store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`document.querySelector('.asks li p')?.textContent === 'Which grade level is this for?'`, 'the open question');
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
+  // The question is shown once, not again as the note.
+  assert.equal(await page.eval(`[...document.querySelectorAll('.ask-row .task-note')].map((p) => p.textContent).join('|')`), 'Which grade level is this for?');
+  await page.eval(setField('#ask-T1', 'Ninth grade'));
+  await page.click('Answer');
+  await until(() => store.getTask(run.id, 'T1')!.status === 'todo', 'the task back in the queue');
+  const t1 = store.getTask(run.id, 'T1')!;
+  assert.equal(t1.question, null);
+  assert.deepEqual(t1.answers.map((a) => a.answer), ['Ninth grade']);
+  assert.equal(store.getMessages(run.id).filter((m) => m.from === 'user').length, 1, 'one message to the owner');
+  await page.click('Result');
+  await page.until(`!document.querySelector('.asks')`, 'the question to be gone');
 });
