@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:net';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,6 +13,7 @@ import { isFree } from '../src/port.ts';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const MAIN = join(HERE, '../src/main.ts');
 const TSX = ['--disable-warning=ExperimentalWarning', '--import', 'tsx'];
+const FAKE_CLAUDE = join(HERE, '../../../../packages/core/test/fixtures/fake-claude.mjs');
 
 interface Started {
   child: ChildProcess;
@@ -97,6 +98,46 @@ test('starts the daemon, serves the bundled web folder and version, and stops cl
     assert.equal(await isFree(port), true, 'port released');
     assert.deepEqual(readdirSync(s.tmp).filter((n) => n.startsWith('orchez')), [], 'no temp folders left');
   } finally {
+    s.done();
+  }
+});
+
+test('the app crashing closes stdout and stderr too: the host still shuts the daemon down and its agents with it', async () => {
+  const s = sandbox();
+  const log = join(s.root, 'fake.log');
+  const calls = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l) as { pid: number }) : []);
+  try {
+    const port = await freePort();
+    const base = `http://127.0.0.1:${port}`;
+    const h = await startHost(['--port', String(port), '--fallback-ports', '', '--no-path-fix', '--web', s.web], {
+      ORCHEZ_HOME: s.home,
+      TMPDIR: s.tmp,
+      ORCHEZ_CLAUDE_BIN: FAKE_CLAUDE,
+      FAKE_CLAUDE_MODE: 'hang',
+      FAKE_CLAUDE_LOG: log,
+    });
+    assert.equal(h.msg.type, 'ready');
+    const post = (path: string, body?: unknown) =>
+      fetch(base + path, { method: body === undefined ? 'POST' : path.includes('/agents/') ? 'PATCH' : 'POST', headers: { 'x-orchez': '1', 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const run = await (await post('/api/runs', { task: 'tiny', providerId: 'mock', teamSize: 2, settings: { parallel: 1 } })).json();
+    await until(async () => (await (await fetch(`${base}/api/runs/${run.id}`)).json()).run.status === 'draft');
+    for (const a of ['builder', 'tester']) await post(`/api/runs/${run.id}/agents/${a}`, { providerId: 'claude-cli' });
+    await post(`/api/runs/${run.id}/start`);
+    await until(() => calls().length === 1, 20_000);
+    const agent = calls()[0].pid;
+    assert.ok(alive(agent));
+
+    // What the OS does when the app dies: every pipe to the host is closed, so its stop
+    // message on stderr has nowhere to go.
+    h.child.stdout!.destroy();
+    h.child.stderr!.destroy();
+    h.child.stdin!.destroy();
+    assert.equal(await h.exited, 0, 'a clean stop, not a crash on EPIPE');
+    await until(() => !alive(agent), 8000).catch(() => undefined);
+    assert.ok(!alive(agent), 'the agent process was stopped with the daemon');
+    assert.equal(await isFree(port), true, 'port released');
+  } finally {
+    for (const c of calls()) if (alive(c.pid)) process.kill(c.pid, 'SIGKILL');
     s.done();
   }
 });

@@ -132,6 +132,12 @@ export async function runHost(io: HostIo): Promise<void> {
 
 /** Wire runHost to this process. */
 export function main(argv = process.argv.slice(2)): Promise<void> {
+  // When the app crashes, the OS closes our stdout and stderr along with stdin. Writing to
+  // them then fails with EPIPE, and an unhandled stream 'error' would kill this process in
+  // the middle of the shutdown that stdin closing just started, leaving agents running.
+  // Nobody is left to read those lines anyway: drop them and finish stopping.
+  process.stdout.on('error', () => {});
+  process.stderr.on('error', () => {});
   return runHost({
     argv,
     env: process.env,
