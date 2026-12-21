@@ -12,6 +12,7 @@ import {
   expandPath,
   fileTree,
   git,
+  handBackName,
   handBackProject,
   inspectProject,
   linkEnvs,
@@ -406,6 +407,14 @@ test('environments are linked into a worktree, read-only for the sandbox, and ne
   } finally {
     r.done();
   }
+});
+
+test('branch names: the whole title in words, cut at a word, never empty', () => {
+  assert.equal(handBackName({ id: 'r1', title: 'Fix lost text in CJK wrapping' }), 'fix-lost-text-in-cjk-wrapping');
+  assert.equal(handBackName({ id: 'r1', title: 'Make `Text.from_ansi()` keep a trailing newline, as documented in the issue' }), 'make-text-from-ansi-keep-a-trailing-newline-as');
+  assert.equal(handBackName({ id: 'r1', title: 'Ünïcödé — café!' }), 'unicode-cafe');
+  assert.equal(handBackName({ id: 'r1', title: '修复换行' }), 'r1');
+  assert.equal(handBackName({ id: 'r1', title: 'a'.repeat(60) }), 'a'.repeat(48));
 });
 
 test('test commands are found from the project’s own files', () => {

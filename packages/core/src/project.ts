@@ -3,7 +3,6 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HandBack, ProjectEnv, ProjectRef, Run, Task } from './types.ts';
 import { GitError, git } from './git.ts';
-import { slugify } from './prompt.ts';
 
 /**
  * Working in the person's own project. A run never works in their checkout: Orchez clones the
@@ -532,10 +531,22 @@ export function handBackSteps(project: ProjectRef): string[] {
   ];
 }
 
-/** The branch name for a run's hand-back: orchez/<title>. */
+/** The branch name for a run's hand-back: orchez/<title>, cut at a whole word. */
 export function handBackName(run: Pick<Run, 'id' | 'title'>): string {
-  const slug = slugify(run.title).replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '');
-  return slug || run.id;
+  const words = run.title
+    .toLowerCase()
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/[\s-]+/)
+    .filter(Boolean);
+  let slug = '';
+  for (const w of words) {
+    const next = slug ? `${slug}-${w}` : w;
+    if (next.length > 48) break;
+    slug = next;
+  }
+  return slug || words[0]?.slice(0, 48) || run.id;
 }
 
 async function refAt(root: string, ref: string): Promise<string | null> {
