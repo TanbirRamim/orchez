@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
+import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { Engine, MockProvider, PLANNER_MARKER, ProviderRegistry, Store, git, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
+import { Engine, MockProvider, PLANNER_MARKER, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
 import type { SuiteRunRequest, SuiteRunResult, SuiteRunner, ToolStep } from '../src/suite.ts';
 
 /**
@@ -464,6 +465,59 @@ test('files git ignores in the maker’s folder: its own run isn’t evidence fo
     assert.deepEqual(seen, [false, false], 'neither of Orchez’s runs had the build folder');
     const said = t.store.eventsOfType(run.id, 'turn.activity').map((e) => String(e.data.summary));
     assert.ok(said.some((x) => /Fixer’s run of `python3 -m pytest` isn’t counted for the commit: its folder has files git ignores \(build\/\)/.test(x)), said.join('\n'));
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('Orchez’s test processes are recorded while they run, so a restarted Orchez or a deleted run stops them', async () => {
+  const seen: { agentId: string; pid: number }[][] = [];
+  let store: Store | null = null;
+  const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
+  const run0 = runner.run.bind(runner);
+  runner.run = async (req) => {
+    const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    try {
+      req.onSpawn?.(child.pid!);
+      const runId = store!.listRuns()[0].id;
+      seen.push(store!.processes(runId).map((p) => ({ agentId: p.agentId, pid: p.pid })));
+      return await run0(req);
+    } finally {
+      child.kill('SIGKILL');
+    }
+  };
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })] });
+  const t = await setupLean(p, runner);
+  store = t.store;
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    assert.equal(seen.length, 2);
+    assert.deepEqual(seen.map((s) => s.map((x) => x.agentId)), [['orchez:baseline'], ['orchez:suite:fixer']]);
+    assert.deepEqual(t.store.processes(run.id), [], 'and forgotten once they end');
+
+    // One left by an Orchez that died: stopped when the run is picked up again, and the feed says whose it was.
+    // (Not a child of this process, like a real orphan: its parent shell has exited.)
+    const orphan = Number(spawnSync('sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim());
+    const alive = () => {
+      try {
+        process.kill(orphan, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    try {
+      t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan, host: hostname(), owner: 'gone:1', startedAt: processStartedAt(orphan)! });
+      t.store.updateRun(run.id, { status: 'running' });
+      t.engine.recover();
+      await t.engine.waitForLoop(run.id);
+      assert.equal(alive(), false);
+    } finally {
+      if (alive()) process.kill(orphan, 'SIGKILL');
+    }
+    const warned = t.store.eventsOfType(run.id, 'run.warning').map((e) => String(e.data.message));
+    assert.ok(warned.some((m) => /Stopped Orchez’s test run left over from before/.test(m)), warned.join('\n'));
   } finally {
     await t.cleanup();
   }

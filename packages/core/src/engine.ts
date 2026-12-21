@@ -67,6 +67,9 @@ export interface EngineOptions {
   protectedPorts?: () => number[];
 }
 
+/** How the baseline's test process is recorded in the process list (it belongs to no agent). */
+const BASELINE_PROCESS = 'orchez:baseline';
+
 /** How long the suite may take on the starting commit. */
 const BASELINE_TIMEOUT_MS = 10 * 60_000;
 
@@ -345,6 +348,7 @@ export class Engine {
           return ws.head(`${project.base}^{tree}`);
         });
         linkEnvs(dir, project.envs);
+        let pid: number | null = null;
         const res = await runner.run({
           command,
           cwd: dir,
@@ -355,6 +359,14 @@ export class Engine {
           denyPorts: this.closedPorts(),
           timeoutMs: BASELINE_TIMEOUT_MS,
           signal: ac.signal,
+          // Recorded like an agent's process: a restarted Orchez, or deleting the run, stops it.
+          onSpawn: (p) => {
+            if (!this.store.getRun(runId)) return;
+            pid = p;
+            this.store.setProcess({ runId, agentId: BASELINE_PROCESS, pid: p, host: hostname(), owner: this.ownerId, startedAt: Date.now() });
+          },
+        }).finally(() => {
+          if (pid !== null && this.store.getRun(runId)) this.store.clearProcess(runId, BASELINE_PROCESS, pid);
         });
         if (ac.signal.aborted) return stopped();
         const rec: SuiteRecord = { command, tree, commit: project.base, by: 'orchez', taskId: null, ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
@@ -849,12 +861,15 @@ export class Engine {
    */
   private adopt(runId: string): string[] {
     for (const p of this.store.processes(runId)) {
+      // Our own baseline, still running from before the run started: not a leftover.
+      if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
       if (isRecordedProcess(p)) {
-        const name = this.store.getAgent(runId, p.agentId)?.name ?? p.agentId;
+        const ours = p.agentId.startsWith('orchez:');
+        const what = ours ? 'Orchez’s test run' : `${this.store.getAgent(runId, p.agentId)?.name ?? p.agentId}'s agent process`;
         if (!killGroupSync(p.pid)) {
-          throw new Error(`${name}'s agent process from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
+          throw new Error(`${what} from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
         }
-        this.emit(runId, 'run.warning', { message: `Stopped ${name}'s agent process left over from before (pid ${p.pid}).` }, { agentId: p.agentId });
+        this.emit(runId, 'run.warning', { message: `Stopped ${what} left over from before (pid ${p.pid}).` }, ours ? {} : { agentId: p.agentId });
       }
       this.store.clearProcess(runId, p.agentId, p.pid);
     }

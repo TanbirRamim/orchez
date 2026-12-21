@@ -466,6 +466,9 @@ const TEST_LEFTOVERS = ['coverage/', 'htmlcov/', '.nyc_output/'];
 async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId: string, commit: string, command: string, baseline: SuiteRecord, signal: AbortSignal): Promise<Omit<SuiteRecord, 'tree' | 'commit' | 'taskId'> | null> {
   const dir = join(run.workspace, 'suite', agentId);
   const tmp = join(run.workspace, 'suite-tmp', agentId);
+  // Recorded like an agent's process, so a restarted Orchez or deleting the run stops it.
+  const procId = `orchez:suite:${agentId}`;
+  let pid: number | null = null;
   try {
     await ctx.gitLock.run(() => ws.addDetached(dir, commit));
     linkEnvs(dir, run.project?.envs ?? []);
@@ -480,6 +483,10 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
       // A few times what the starting commit took, at least a minute, at most ten.
       timeoutMs: Math.min(600_000, Math.max(60_000, (baseline.ms ?? 0) * 3)),
       signal,
+      onSpawn: (p) => {
+        pid = p;
+        ctx.store.setProcess({ runId: run.id, agentId: procId, pid: p, host: hostname(), owner: ctx.owner, startedAt: Date.now() });
+      },
     });
     if (signal.aborted) return null;
     return { command, by: 'orchez', ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
@@ -487,6 +494,7 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
     if (signal.aborted) return null;
     return { command, by: 'orchez', outcome: 'error', counts: null, failing: [], complete: false, why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, at: Date.now() };
   } finally {
+    if (pid !== null) ctx.store.clearProcess(run.id, procId, pid);
     rmSync(tmp, { recursive: true, force: true });
     await ctx.gitLock.run(() => ws.removeDetached(dir)).catch(() => undefined);
   }
