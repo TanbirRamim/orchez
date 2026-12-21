@@ -388,8 +388,16 @@ export async function cloneProject(project: ProjectRef, repo: string): Promise<v
   }
   const parent = dirname(repo);
   // Local clones are the "file" protocol, which Orchez's git otherwise never allows.
-  const r = await git(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--', project.root, basename(repo)], { allowFail: true });
+  // Only the branch checked out there, and no tags: the team has no use for the rest.
+  const r = await git(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--single-branch', '--no-tags', '--', project.root, basename(repo)], { allowFail: true });
   if (r.code !== 0) throw new ProjectError(`Couldn't copy ${tilde(project.root)}: ${r.stderr.trim().split('\n').pop() ?? 'git clone failed'}`);
+  // The person may have switched branch since picking the project: fetch the run's commit itself.
+  if (!(await refAt(repo, project.base))) {
+    const f = await git(repo, ['-c', 'protocol.file.allow=always', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--', project.root, project.base], { allowFail: true });
+    if (f.code !== 0 || !(await refAt(repo, project.base))) {
+      throw new ProjectError(`Couldn't copy ${tilde(project.root)}: it no longer has the commit the run starts from (${project.base.slice(0, 7)}).`);
+    }
+  }
   await git(repo, ['checkout', '-q', '-B', 'main', project.base]);
   await git(repo, ['remote', 'remove', 'origin'], { allowFail: true });
   // Only `main` and the agents' branches belong here; the clone's other local branch goes.

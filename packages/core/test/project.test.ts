@@ -690,3 +690,36 @@ test('hooks and a file-system monitor in the person’s repository never run: no
     rmSync(marker, { force: true });
   }
 });
+
+test('the copy has only the commit the run starts from: no tags, no other branches, and it works after the person switches branch', async () => {
+  const r = await repo();
+  try {
+    await git(r.dir, ['tag', 'v1']);
+    await git(r.dir, ['tag', '-a', '-m', 'release', 'v1-annotated']);
+    await git(r.dir, ['checkout', '-q', '-b', 'secret']);
+    writeFileSync(join(r.dir, 'secret.txt'), 'hidden\n');
+    await git(r.dir, ['add', '-A']);
+    await git(r.dir, ['commit', '-q', '-m', 'secret work']);
+    const secret = (await git(r.dir, ['rev-parse', 'HEAD'])).stdout.trim();
+    await git(r.dir, ['checkout', '-q', 'trunk']);
+    const info = await inspectProject(r.dir, { roots });
+    let run = await runFor(info, () => undefined);
+    let main = join(run.workspace, 'main');
+    // No ref of any kind but main: no tags, no other branch, no remote.
+    assert.equal((await git(main, ['for-each-ref', '--format=%(refname)'])).stdout.trim(), 'refs/heads/main');
+    assert.notEqual((await git(main, ['rev-parse', '-q', '--verify', 'v1-annotated'], { allowFail: true })).code, 0);
+    assert.ok(secret);
+    rmSync(run.workspace, { recursive: true, force: true });
+    // Switched to a branch with none of the run's history after picking the project: the copy
+    // still starts where the run does.
+    await git(r.dir, ['checkout', '-q', '--orphan', 'unrelated']);
+    await git(r.dir, ['commit', '-q', '-m', 'unrelated']);
+    run = await runFor(info, () => undefined);
+    main = join(run.workspace, 'main');
+    assert.equal((await git(main, ['rev-parse', 'main~1'])).stdout.trim(), info.head);
+    assert.equal((await git(main, ['for-each-ref', 'refs/tags/'])).stdout, '');
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
