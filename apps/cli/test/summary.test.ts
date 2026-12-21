@@ -50,11 +50,17 @@ test('a run done with notes is "Done, with notes", lists each note, and says wha
     // Say the run worked in a project whose suite had one failing test before it started.
     t.store.updateRun(run.id, { tested: true, notes: 1, project: { root: '/p', name: 'p', subdir: null, base: 'abc1234def', branch: 'main', testCommand: 'python3 -m pytest', envs: [], submodules: [], handback: null } });
     t.store.addEvent(run.id, 'suite.baseline', { command: 'python3 -m pytest', tree: 't0', commit: 'abc1234def', by: 'orchez', taskId: null, outcome: 'failed', counts: { passed: 9, failed: 1, errors: 0, skipped: 0 }, failing: ['tests/test_app.py::test_old'], complete: true, at: 1 });
-    const out = new Sink();
-    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
-    assert.match(out.data, /! Done, with notes/);
-    assert.match(out.data, /Notes\n {2}! T1 {2}At width 1 a wide character becomes a space\. · .+, while approving/);
-    assert.match(out.data, /Tests {2}`python3 -m pytest`: already failing before this run: 1 \(tests\/test_app\.py::test_old\)/);
+    const summary = (platform: NodeJS.Platform) => {
+      const out = new Sink();
+      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {}, platform }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+      return out.data;
+    };
+    const text = summary('linux');
+    assert.match(text, /! Done, with notes/);
+    assert.match(text, /Notes\n {2}! T1 {2}At width 1 a wide character becomes a space\. · .+, while approving/);
+    assert.match(text, /Tests {2}`python3 -m pytest`: already failing before this run: 1 \(tests\/test_app\.py::test_old\)/);
+    // A Windows console without Unicode gets the same notes in ASCII.
+    assert.match(summary('win32'), /Notes\n {2}! T1 {2}At width 1 a wide character becomes a space\. - .+, while approving/);
   } finally {
     await t.cleanup();
   }
