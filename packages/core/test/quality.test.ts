@@ -497,6 +497,18 @@ test('diffHygiene: imports the change left unused or split, and files still on t
     assert.match(brief, /Ask for each of these to be fixed/);
     assert.match(brief, /a sentence in the docs, README, docstrings or comments that the change makes false/);
     assert.match(secondLookBriefing([], 'check'), /found no unused or doubled imports/);
+    // An import a later one replaces before any use is dead too (the change removed its only use).
+    const m = await repoWith({ 'm.py': 'import sys\n\nif sys.version_info >= (3, 8):\n    X = 1\n\nif __name__ == "__main__":\n    import sys\n\n    print(sys.argv)\n', 'f.py': 'import os\n\ndef f():\n    return os.sep\n\nif __name__ == "__main__":\n    import os\n' });
+    try {
+      await m.change({ 'm.py': 'import sys\n\nX = 1\n\nif __name__ == "__main__":\n    import sys\n\n    print(sys.argv)\n', 'f.py': 'import os\n\ndef f():\n    return os.sep\n\nif __name__ == "__main__":\n    import os\n    print(1)\n' });
+      assert.deepEqual(
+        (await diffHygiene(m.dir, m.base, 'HEAD')).map((f) => f.text),
+        ['m.py:1 imports `sys`, but line 6 imports it again before it is used, so the first import is dead.'],
+        'a use inside a function keeps the first import alive',
+      );
+    } finally {
+      rmSync(m.dir, { recursive: true, force: true });
+    }
     // Without Python, the import checks are skipped; the pattern check still runs.
     assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.kind), ['leftover']);
   } finally {

@@ -97,6 +97,43 @@ for path, src in json.load(sys.stdin).items():
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 scope_imports(node.body, node)
     scope_imports(tree.body, None)
+    # An import that a later module-level import of the same name replaces before any use (the
+    # first one is dead): \`import sys\` at the top, used only under \`if __name__ == "__main__": import sys\`.
+    deferred = set()
+    def loads(node, in_fn, out):
+        for child in ast.iter_child_nodes(node):
+            fn = in_fn or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                out.append((child.id, child.lineno, fn))
+            loads(child, fn, out)
+    found = []
+    loads(tree, False, found)
+    for name, _, fn in found:
+        if fn:
+            deferred.add(name)
+    binds = []
+    def module_binds(body):
+        for node in body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)) and not (isinstance(node, ast.ImportFrom) and node.module == "__future__"):
+                for alias in node.names:
+                    if alias.name != "*":
+                        binds.append((alias.asname or alias.name.split(".")[0], node.lineno))
+            elif isinstance(node, (ast.If, ast.Try)):
+                for part in ("body", "orelse", "finalbody"):
+                    module_binds(getattr(node, part, []))
+                for h in getattr(node, "handlers", []):
+                    module_binds(h.body)
+    module_binds(tree.body)
+    for i, (name, line) in enumerate(binds):
+        if name in deferred or name in exported:
+            continue
+        later = [l for n, l in binds[i + 1:] if n == name and l > line]
+        if not later:
+            continue
+        if not any(n == name and line < l <= later[0] for n, l, fn in found if not fn):
+            src = lines[line - 1] if line - 1 < len(lines) else ""
+            if "noqa" not in src:
+                res.append({"kind": "unused-import", "line": line, "name": name, "replacedAt": later[0]})
     first = {}
     for node in tree.body:
         if isinstance(node, ast.ImportFrom) and node.module and node.module != "__future__" and node.level == 0:
@@ -108,7 +145,7 @@ for path, src in json.load(sys.stdin).items():
 json.dump(out, sys.stdout)
 `;
 
-async function pythonFindings(files: Record<string, string>, python: string | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number }[]>> {
+async function pythonFindings(files: Record<string, string>, python: string | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number }[]>> {
   if (!python || !Object.keys(files).length) return {};
   const r = await runProcess({ cmd: python, args: ['-I', '-S', '-c', PY_SCRIPT], stdin: JSON.stringify(files), timeoutMs: 60_000, env: { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' } });
   try {
@@ -160,7 +197,9 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
         line: f.line,
         text:
           f.kind === 'unused-import'
-            ? `${path}:${f.line} imports \`${f.name}\` but never uses it.`
+            ? f.replacedAt
+              ? `${path}:${f.line} imports \`${f.name}\`, but line ${f.replacedAt} imports it again before it is used, so the first import is dead.`
+              : `${path}:${f.line} imports \`${f.name}\` but never uses it.`
             : f.name.startsWith('from ')
               ? `${path}:${f.line} imports \`${f.name}\` again; line ${f.first} already does, so they can be one import.`
               : `${path}:${f.line} imports \`${f.name}\` a second time.`,
