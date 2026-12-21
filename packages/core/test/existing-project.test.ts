@@ -248,3 +248,29 @@ test('sandbox settings: a project’s linked dependencies are readable, never wr
     rmSync(deps, { recursive: true, force: true });
   }
 });
+
+test('what the planner used is counted even when planning fails', async () => {
+  class Flaky extends Agentic {
+    id = 'flaky';
+    calls = 0;
+    async run(req: ProviderRequest) {
+      this.calls++;
+      // An answer that isn't a plan, then a failure on the second try.
+      if (this.calls === 1) return { text: 'not a plan', usage: { inputTokens: 500, outputTokens: 40, costUsd: 0.03 } };
+      throw new Error(`limit reached (${req.prompt.length})`);
+    }
+  }
+  const flaky = new Flaky();
+  const t = setup({ extra: [flaky] });
+  try {
+    await assert.rejects(t.engine.createRun({ task: 'Write a haiku', providerId: 'flaky' }), /limit reached/);
+    const run = t.store.listRuns()[0];
+    assert.equal(run.status, 'failed');
+    const u = runUsage(t.store, run.id);
+    assert.equal(u.planning.costUsd, 0.03);
+    assert.equal(u.planning.inputTokens, 500);
+    assert.equal(u.costUsd, 0.03);
+  } finally {
+    await t.cleanup();
+  }
+});

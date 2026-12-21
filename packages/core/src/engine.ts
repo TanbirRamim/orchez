@@ -6,7 +6,7 @@ import type { Agent, Run, RunSettings, Task, TeamPlan } from './types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
 import { Store, newRunId } from './store.ts';
 import { Workspace, dirtyMainNote } from './git.ts';
-import { planTeam } from './planner.ts';
+import { planTeam, planUsageOf } from './planner.ts';
 import { cutAtWord, renameSelfInPrompt, renderPrompt, slugify, toCardFile, updateTeammateInPrompt } from './prompt.ts';
 import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
 import { pickWork, stallReason } from './scheduler.ts';
@@ -33,7 +33,7 @@ import {
 
 /** The largest turn budget a run can have (the same limit as the settings). */
 const MAX_BUDGET = 1000;
-import { codeAccessOf, type Provider } from './providers/types.ts';
+import { codeAccessOf, type Provider, type ProviderUsage } from './providers/types.ts';
 import type { TeamAbilities } from './abilities.ts';
 
 const PAUSING_NOTE = 'Pausing. Agents finish their current step first.';
@@ -221,6 +221,8 @@ export class Engine {
       const r = this.store.getRun(runId);
       return r?.status === 'planning' && r.owner === this.ownerId;
     };
+    // What the planner used, kept for the cost line even when planning fails after it answered.
+    let planUsage: ProviderUsage | null = null;
     try {
       const ws = this.ws(run);
       let overview: string | null = null;
@@ -243,6 +245,7 @@ export class Engine {
         signal: ac.signal,
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
       });
+      planUsage = res.usage;
       if (!stillMine()) return;
       // Stopped while the planner was answering (shutdown): don't build a team now.
       if (ac.signal.aborted) throw new Error('Planning was stopped.');
@@ -266,7 +269,8 @@ export class Engine {
         ? 'Orchez shut down before the team was planned. Plan it again, or start a new run.'
         : `Planning failed: ${scrubSecrets((err as Error).message)}`;
       this.store.updateRun(runId, { status: 'failed', statusNote: msg });
-      this.emit(runId, 'run.status', { status: 'failed', note: msg });
+      const usage = planUsage ?? planUsageOf(err);
+      this.emit(runId, 'run.status', { status: 'failed', note: msg, ...(usage ? { usage } : {}) });
       throw err;
     } finally {
       clearInterval(hb);

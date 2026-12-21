@@ -41,7 +41,9 @@ export function runUsage(store: Store, runId: string): RunUsage {
     for (const e of batch) {
       after = e.seq;
       if (e.type === 'run.created' || (e.type === 'run.status' && e.data.status === 'planning')) planStart = e.createdAt;
-      if (e.type === 'run.planned') {
+      // Planning that failed after the planner answered: what it used is in the failed status.
+      const failedPlanning = e.type === 'run.status' && e.data.status === 'failed' && planStart !== null && !!e.data.usage;
+      if (e.type === 'run.planned' || failedPlanning) {
         const u = e.data.usage as Usage;
         out.planning.costUsd = add(out.planning.costUsd, num(u?.costUsd));
         out.planning.inputTokens = add(out.planning.inputTokens, num(u?.inputTokens));

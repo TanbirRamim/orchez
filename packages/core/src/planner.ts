@@ -30,6 +30,12 @@ export interface PlanResult {
   usage: ProviderUsage | null;
 }
 
+/** What planning used before it failed, when a call had answered first (see planTeam). */
+export function planUsageOf(err: unknown): ProviderUsage | null {
+  const u = (err as { planUsage?: ProviderUsage } | null)?.planUsage;
+  return u && typeof u === 'object' ? u : null;
+}
+
 /** Add up usage from several calls; a figure stays unknown only if no call reported it. */
 export function addUsage(a: ProviderUsage | null, b: ProviderUsage | null | undefined): ProviderUsage | null {
   if (!b) return a;
@@ -249,13 +255,20 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
   let usage: ProviderUsage | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     opts.onActivity?.(attempt === 1 ? 'Drafting a team' : 'Asking again for a valid plan');
-    const res = await provider.run({
-      system: SYSTEM,
-      prompt,
-      textOnly: true,
-      model: opts.model,
-      signal: opts.signal,
-    });
+    let res;
+    try {
+      res = await provider.run({
+        system: SYSTEM,
+        prompt,
+        textOnly: true,
+        model: opts.model,
+        signal: opts.signal,
+      });
+    } catch (err) {
+      // A first answer that wasn't usable still cost something: the caller can count it.
+      if (usage && err instanceof Error) Object.assign(err, { planUsage: usage });
+      throw err;
+    }
     usage = addUsage(usage, res.usage);
     try {
       const { plan, warnings } = normalizePlan(parseLooseJson(res.text), goal);
