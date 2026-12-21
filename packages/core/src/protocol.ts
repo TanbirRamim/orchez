@@ -1,4 +1,4 @@
-import type { Agent, Message, Task } from './types.ts';
+import type { Agent, Criterion, Message, Task } from './types.ts';
 import type { ProviderKind } from './providers/types.ts';
 
 /**
@@ -48,8 +48,17 @@ export interface TurnReport {
    * behaviour, an edge case that still fails, something it couldn't confirm. Empty when none.
    */
   concerns: string[];
+  /** A check's ticks of the job's acceptance criteria, each with what it ran or saw. Empty when none. */
+  acceptance: AcceptanceTick[];
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
+}
+
+/** A check's verdict on one acceptance criterion. Met without evidence doesn't count as met. */
+export interface AcceptanceTick {
+  id: string;
+  met: boolean;
+  evidence: string;
 }
 
 export interface FileWrite {
@@ -65,6 +74,8 @@ export function protocolInstructions(
     abilities?: string;
     /** A review or a check task: the report must say how the work was checked. */
     verifying?: boolean;
+    /** The run has acceptance criteria, which checks tick in their report. */
+    acceptance?: boolean;
   } = {},
 ): string {
   const files =
@@ -109,6 +120,11 @@ export function protocolInstructions(
       ? [
           '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
           '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
+          ...(opts.acceptance
+            ? [
+                '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
+              ]
+            : []),
           '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
         ]
       : []),
@@ -145,6 +161,8 @@ export function buildBriefing(input: {
   pageCheck?: string | null;
   /** The project's test suite: before the run, and a recorded run a check may rely on (suite.ts). */
   tests?: string | null;
+  /** The job's acceptance criteria. */
+  acceptance?: Criterion[];
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -193,6 +211,7 @@ export function buildBriefing(input: {
       'They come from merging the latest shared work. Resolve them first, keeping both sides\' intent. Work with markers left in is never merged.',
     );
   }
+  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make'));
   out.push('', '## Board', boardTable(tasks, agents));
   // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
   const answered = tasks
@@ -216,6 +235,23 @@ export function buildBriefing(input: {
   if (input.pageCheck) out.push('', input.pageCheck);
   out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);
   return out.join('\n');
+}
+
+/** The job's acceptance criteria, and what this turn does with them. */
+export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check'): string {
+  const lines = ['## Acceptance criteria for the whole job', ...criteria.map((c) => `- ${c.id}: ${c.text}`)];
+  if (role === 'make') {
+    lines.push('Your work counts as done only when the criteria your task covers are met. A check will try each one, so test them yourself first, and add a test for each one your change makes true.');
+  } else if (role === 'review') {
+    lines.push(
+      'Try each criterion this task covers, by running it where you can, and tick it in your report ("acceptance"). Approve only when every criterion this task covers is met; for one that is not, ask for changes and say which criterion fails and how.',
+    );
+  } else {
+    lines.push(
+      'This is the final check: try every criterion and tick each one in your report ("acceptance"), with what you ran and saw. If one is not met and the fix is small, fix it, test it and tick it; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
+    );
+  }
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +331,7 @@ export function parseReport(text: string): TurnReport {
       verified: null,
       question: null,
       concerns: [],
+      acceptance: [],
       wellFormed: false,
     };
   }
@@ -345,8 +382,32 @@ export function parseReport(text: string): TurnReport {
     verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified),
     question,
     concerns: parseConcerns(r.concerns ?? r.reservations ?? (r.review as Record<string, unknown> | undefined)?.concerns),
+    acceptance: parseAcceptance(r.acceptance ?? r.acceptanceCriteria ?? (r.review as Record<string, unknown> | undefined)?.acceptance),
     wellFormed,
   };
+}
+
+/**
+ * Ticks as a list of `{id, met, evidence}`, or as an object keyed by id. "met" may be a boolean or
+ * a word ("yes", "met", "pass"); anything else is not met. A tick without evidence is not met.
+ */
+export function parseAcceptance(v: unknown): AcceptanceTick[] {
+  const entries: [unknown, unknown][] = Array.isArray(v)
+    ? v.map((x) => [x && typeof x === 'object' ? (x as Record<string, unknown>).id : null, x])
+    : v && typeof v === 'object'
+      ? Object.entries(v as Record<string, unknown>)
+      : [];
+  const out = new Map<string, AcceptanceTick>();
+  for (const [rawId, val] of entries) {
+    const id = asStr(rawId).trim().toUpperCase();
+    if (!/^A\d{1,2}$/.test(id)) continue;
+    const o = (val && typeof val === 'object' ? val : { met: val }) as Record<string, unknown>;
+    const m = o.met ?? o.status ?? o.ok ?? o.passed;
+    const yes = m === true || (typeof m === 'string' && /^(true|yes|met|pass(ed)?|ok|done)$/i.test(m.trim()));
+    const evidence = asStr(o.evidence ?? o.how ?? o.notes ?? o.why).trim().slice(0, 600);
+    out.set(id, { id, met: yes && !!evidence, evidence });
+  }
+  return [...out.values()];
 }
 
 function parseConcerns(v: unknown): string[] {

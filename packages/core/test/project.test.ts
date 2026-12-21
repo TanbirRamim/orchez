@@ -85,6 +85,7 @@ async function runFor(info: ProjectInfo, change: (main: string) => void | Promis
     tested: null,
     notes: null,
     project,
+    acceptance: [],
   };
 }
 

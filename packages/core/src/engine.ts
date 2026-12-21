@@ -484,6 +484,7 @@ export class Engine {
       ids.push(task.id);
       this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee }, { taskId: task.id });
     }
+    this.store.updateRun(runId, { acceptance: (plan.acceptance ?? []).map((text, i) => ({ id: `A${i + 1}`, text })) });
     await this.syncTeamFolder(runId, 'Team proposed by the planner');
   }
 
@@ -1145,7 +1146,7 @@ export class Engine {
    * reviewer itself: the check would run the same again. Old failures keep the check.
    * Orchez marks it done without a turn and says why. Anything else (more tasks, no test command,
    * a review that only relied on the maker's own run or ran some other command, a change since the
-   * review, a check the person added) keeps the check.
+   * review, a check the person added, an acceptance criterion the review didn't see met) keeps the check.
    */
   private async coverFinalCheck(runId: string) {
     const tasks = this.store.getTasks(runId);
@@ -1161,6 +1162,10 @@ export class Engine {
     if (!last || last.data.kind !== 'review' || last.data.verdict !== 'approve' || last.data.merged || typeof last.data.reviewedTree !== 'string') return;
     if (v?.method !== 'executed') return;
     const run = this.mustRun(runId);
+    // The final check is where every acceptance criterion gets tried: it is skipped only when the
+    // approving review already saw each one met.
+    const ticked = new Set((Array.isArray(last.data.acceptance) ? (last.data.acceptance as { id?: string; met?: boolean }[]) : []).filter((t) => t.met === true).map((t) => t.id));
+    if (run.acceptance.some((c) => !ticked.has(c.id))) return;
     const command = run.project?.testCommand;
     if (!command) return;
     const tree = last.data.reviewedTree;

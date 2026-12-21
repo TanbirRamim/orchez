@@ -375,7 +375,7 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
-  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null });
+  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null, acceptance: [] });
   if (hb && run.project) {
     p.line();
     p.line(p.c.bold('Review it and merge it yourself'));

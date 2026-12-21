@@ -28,7 +28,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance';
   taskId?: string;
   by?: string;
   text: string;
@@ -49,6 +49,18 @@ export interface SuiteSummary {
   finalTree?: string;
 }
 
+/** One acceptance criterion and the latest check's tick of it. */
+export interface AcceptanceItem {
+  id: string;
+  text: string;
+  /** met: a check saw it work; not-met: a check saw it fail; open: no check ticked it. */
+  state: 'met' | 'not-met' | 'open';
+  evidence: string;
+  /** Who ticked it, and on which task's check. */
+  by: string | null;
+  taskId: string | null;
+}
+
 export interface RunReport {
   /** At least one check ran the work or looked at the page. */
   tested: boolean;
@@ -62,6 +74,8 @@ export interface RunReport {
   notes: RunNote[];
   /** Test-suite runs, for runs in a project with a test command. */
   suite: SuiteSummary | null;
+  /** The job's acceptance criteria and how the checks ticked them. Empty when the run has none. */
+  acceptance: AcceptanceItem[];
 }
 
 const STRONG = new Set<VerifyMethod>(['executed', 'rendered']);
@@ -127,8 +141,36 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     // that ran nothing at all is "not tested" already.)
     notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
   }
+  const acceptance = acceptanceOf(store, runId, events);
+  for (const a of acceptance) {
+    if (a.state === 'met') continue;
+    notes.push(
+      a.state === 'not-met'
+        ? { kind: 'acceptance', ...(a.taskId ? { taskId: a.taskId } : {}), ...(a.by ? { by: a.by } : {}), text: `${a.id} is not met: ${a.text}${a.evidence ? ` (${a.evidence})` : ''}` }
+        : { kind: 'acceptance', text: `No check confirmed ${a.id}: ${a.text}` },
+    );
+  }
   const requests = openQuestions(tasks);
-  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite };
+  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance };
+}
+
+/** Each criterion with the latest tick a review or check gave it. */
+export function acceptanceOf(store: Store, runId: string, turnEnds: RunEvent[] = store.eventsOfType(runId, 'turn.end')): AcceptanceItem[] {
+  const criteria = store.getRun(runId)?.acceptance ?? [];
+  if (!criteria.length) return [];
+  const latest = new Map<string, { met: boolean; evidence: string; by: string | null; taskId: string | null }>();
+  for (const e of turnEnds) {
+    const ticks = e.data.acceptance;
+    if (!Array.isArray(ticks)) continue;
+    for (const t of ticks as { id?: unknown; met?: unknown; evidence?: unknown }[]) {
+      if (typeof t?.id !== 'string') continue;
+      latest.set(t.id, { met: t.met === true, evidence: typeof t.evidence === 'string' ? t.evidence : '', by: e.agentId, taskId: e.taskId });
+    }
+  }
+  return criteria.map((c) => {
+    const t = latest.get(c.id);
+    return { id: c.id, text: c.text, state: !t ? 'open' : t.met ? 'met' : 'not-met', evidence: t?.evidence ?? '', by: t?.by ?? null, taskId: t?.taskId ?? null };
+  });
 }
 
 const listOf = (items: string[], max = 5) => (items.length <= max ? items.join(', ') : `${items.slice(0, max).join(', ')} and ${items.length - max} more`);

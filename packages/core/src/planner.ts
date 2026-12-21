@@ -87,6 +87,10 @@ Guidelines:
 - End with one final task that checks the whole result against the job ("check": true). Give it to the agent who reviewed the work, not to the one who built most of it (with a one-agent team, that agent does it).
 - Write for a non-technical reader: short, concrete sentences. No jargon, no hype.
 - Keep job cards short: at most 3 items in each list, one short sentence each. The agents read the job and the code themselves; the card only says who does what and when it is done.${budget}
+- Write the job's acceptance criteria: 3 to 8 short, checkable statements of what the finished result must do, taken from the job's own words. The final check ticks each one with evidence, so make each one something a person could try.
+  - When the job asks for something "like", "the same way as" or "as for" something that exists, write one criterion per behaviour of that thing that must carry over, including the less obvious ones (labels, flags, edge cases, what shows when something is empty or missing).
+  - When the job shows several cases, examples or shapes, write one criterion per case, and one for the variants an obvious fix would miss (other names, settings or orderings that lead to the same place).
+  - Add what must keep working unchanged, and the docs or text that must stay true after the change.
 ${opts.abilities ? `\n${plannerAbilities(opts.abilities, { project: !!opts.project })}\n` : ''}
 Return exactly this JSON shape:
 {
@@ -105,7 +109,8 @@ Return exactly this JSON shape:
   ],
   "tasks": [
     {"title": "...", "description": "what to produce and where", "assignee": "agent-id", "reviewer": "agent-id or null", "dependsOn": [1], "check": false}
-  ]
+  ],
+  "acceptance": ["one checkable statement", "..."]
 }
 "dependsOn" lists earlier task numbers (1-based) that must be done first. "check" is true for a task that tests or checks work instead of producing it.`;
 }
@@ -215,7 +220,17 @@ export function normalizePlan(raw: unknown, goal: string): { plan: TeamPlan; war
   if (!tasks.some((t) => t.reviewer || t.check) && agents.length > 1) {
     warnings.push('No task had a reviewer, so nothing would be checked.');
   }
-  return { plan: { title: String(r.title ?? '').trim().slice(0, 60) || goal.slice(0, 40), agents, tasks }, warnings };
+  const acceptance = [...new Set((Array.isArray(r.acceptance ?? r.acceptanceCriteria) ? ((r.acceptance ?? r.acceptanceCriteria) as unknown[]) : []).map(criterionText).filter(Boolean))].slice(0, MAX_CRITERIA);
+  return { plan: { title: String(r.title ?? '').trim().slice(0, 60) || goal.slice(0, 40), agents, tasks, ...(acceptance.length ? { acceptance } : {}) }, warnings };
+}
+
+/** At most this many acceptance criteria: more is a spec, not a checklist. */
+export const MAX_CRITERIA = 10;
+
+/** A criterion as one line: a string, or an object with its text under a usual name. */
+function criterionText(v: unknown): string {
+  const raw = typeof v === 'string' ? v : v && typeof v === 'object' ? String((v as Record<string, unknown>).text ?? (v as Record<string, unknown>).criterion ?? (v as Record<string, unknown>).description ?? '') : '';
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
 export function fallbackPlan(goal: string): TeamPlan {

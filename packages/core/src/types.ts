@@ -68,6 +68,18 @@ export interface Run {
   notes: number | null;
   /** The person's own project the run works in, or null for a run that starts from an empty folder. */
   project: ProjectRef | null;
+  /**
+   * What the finished job must do, as the planner read it from the job's own wording (each case
+   * it shows, each behaviour it asks to match). Checks tick each one with evidence; an unticked
+   * one makes a finished run "Done, with notes". Empty for runs planned without them.
+   */
+  acceptance: Criterion[];
+}
+
+/** One acceptance criterion: A1, A2… */
+export interface Criterion {
+  id: string;
+  text: string;
 }
 
 /** A Python virtual environment or a node_modules folder in the person's project, linked read-only into each agent's folder. */
@@ -250,4 +262,6 @@ export interface TeamPlan {
   title: string;
   agents: AgentBlueprint[];
   tasks: TaskBlueprint[];
+  /** Acceptance criteria for the whole job, in the planner's words. */
+  acceptance?: string[];
 }

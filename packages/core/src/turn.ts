@@ -262,6 +262,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
       pageCheck,
       tests,
+      acceptance: run.acceptance,
     });
     let result;
     try {
@@ -269,6 +270,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind, {
           filesInBriefing,
           verifying,
+          acceptance: verifying && run.acceptance.length > 0,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
         })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}`,
         prompt: briefing,
@@ -423,6 +425,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
               },
               check: task.kind === 'check',
               ...(report.concerns.length ? { concerns: report.concerns } : {}),
+              ...(acceptanceTicks(run, report).length ? { acceptance: acceptanceTicks(run, report) } : {}),
             }
           : {}),
         ...(pick.kind === 'review' ? { reviewedTree: startTree, merged: merge.merged } : {}),
@@ -503,6 +506,11 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
     rmSync(tmp, { recursive: true, force: true });
     await ctx.gitLock.run(() => ws.removeDetached(dir)).catch(() => undefined);
   }
+}
+
+/** A check's ticks of criteria the run really has, in the run's order. */
+function acceptanceTicks(run: Run, report: TurnReport) {
+  return run.acceptance.flatMap((c) => report.acceptance.filter((t) => t.id === c.id));
 }
 
 /** True if the last review turn on this task ended without a verdict. */
