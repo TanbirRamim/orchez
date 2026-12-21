@@ -146,7 +146,8 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
   const branchOut = await git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFail: true });
   const branch = branchOut.code === 0 ? branchOut.stdout.trim() || null : null;
 
-  const status = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=normal']);
+  // --no-optional-locks: looking must not rewrite their index or take its lock.
+  const status = await git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=normal']);
   const changed: string[] = [];
   let untracked = 0;
   const entries = status.stdout.split('\0');
@@ -350,7 +351,7 @@ export const CACHE_EXCLUDES = [
   '*.egg-info/',
   '.coverage',
   '.coverage.*',
-  'node_modules/',
+  '/node_modules/',
   '.next/',
   '.turbo/',
   '.parcel-cache/',
@@ -371,7 +372,11 @@ export function envExcludes(project: ProjectRef): string[] {
  * points back at their repository.
  */
 export async function cloneProject(project: ProjectRef, repo: string): Promise<void> {
-  if (existsSync(join(repo, '.git'))) return;
+  if (existsSync(join(repo, '.git'))) {
+    // A copy that got as far as its main branch is done; one cut short is made again.
+    if ((await git(repo, ['rev-parse', '-q', '--verify', 'refs/heads/main'], { allowFail: true })).code === 0) return;
+    rmSync(repo, { recursive: true, force: true });
+  }
   const parent = dirname(repo);
   // Local clones are the "file" protocol, which Orchez's git otherwise never allows.
   const r = await git(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--', project.root, basename(repo)], { allowFail: true });
@@ -388,6 +393,17 @@ export async function cloneProject(project: ProjectRef, repo: string): Promise<v
  * person installed. Links that are already right stay; anything else at that name (the agent
  * made its own folder there) is left alone. Returns the names it linked.
  */
+export function unlinkEnvs(dir: string, envs: ProjectEnv[]): void {
+  for (const e of envs) {
+    const at = join(dir, e.name);
+    try {
+      if (lstatSync(at).isSymbolicLink() && readlinkSync(at) === e.path) rmSync(at);
+    } catch {
+      // not there
+    }
+  }
+}
+
 export function linkEnvs(dir: string, envs: ProjectEnv[]): string[] {
   const made: string[] = [];
   for (const e of envs) {
@@ -466,7 +482,7 @@ export async function projectOverview(project: ProjectRef, repo: string): Promis
       : 'Orchez found no test command. The README or the build files may say how tests run.',
   );
   if (project.envs.length) {
-    lines.push(`Installed dependencies are linked into every agent's folder, read-only: ${project.envs.map((e) => `${e.name} (${e.kind === 'python' ? 'Python' : 'Node'})`).join(', ')}.`);
+    lines.push(`Installed dependencies are linked, read-only, into the folder of every agent that runs code in the sandbox: ${project.envs.map((e) => `${e.name} (${e.kind === 'python' ? 'Python' : 'Node'})`).join(', ')}.`);
   }
   if (project.submodules.length) lines.push(`Submodules are empty in the copy: ${listOf(project.submodules, 6)}.`);
   lines.push('', '### Files', fileTree(files));
@@ -485,7 +501,7 @@ export async function projectOverview(project: ProjectRef, repo: string): Promis
 }
 
 /** The part of every agent's system prompt that is about working in someone's project. */
-export function projectRules(project: ProjectRef): string {
+export function projectRules(project: ProjectRef, opts: { linked?: boolean } = { linked: true }): string {
   const lines = [
     '## Working in an existing project',
     `Your folder is a copy of the person's project ${project.name}. Read the code around a change before you make it, and follow the project's own style.`,
@@ -497,7 +513,7 @@ export function projectRules(project: ProjectRef): string {
     '- Don’t commit build output, caches or installed dependencies.',
   ];
   if (project.subdir) lines.push(`- The person pointed at ${project.subdir}/; stay there unless the task needs more.`);
-  if (project.envs.length) lines.push(`- ${project.envs.map((e) => e.name).join(' and ')} ${project.envs.length === 1 ? 'is' : 'are'} the person's installed dependencies, linked in read-only. Don’t change or reinstall them.`);
+  if (project.envs.length && opts.linked) lines.push(`- ${project.envs.map((e) => e.name).join(' and ')} ${project.envs.length === 1 ? 'is' : 'are'} the person's installed dependencies, linked in read-only. Don’t change or reinstall them.`);
   return lines.join('\n');
 }
 
@@ -644,44 +660,71 @@ export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): 
     ...(tasks.length ? ['', ...tasks.map((t) => `- ${t.title}`)] : []),
     '',
   ].join('\n');
-  const commit = (
-    await git(repo, ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'commit-tree', tree, '-p', project.base, '-m', message])
-  ).stdout.trim();
-  await git(repo, ['update-ref', 'refs/orchez/handback', commit]);
-
   // Pick the branch: the one this run made before if the person left it alone, else a new name.
   const busy = await checkedOut(root);
   const prefix = (await refAt(root, 'refs/heads/orchez')) ? 'orchez-' : 'orchez/';
+  const free = async (candidate: string) => {
+    if ((await git(root, ['check-ref-format', '--branch', candidate], { allowFail: true })).code !== 0) return false;
+    if (busy.has(`refs/heads/${candidate}`) || (await refAt(root, `refs/heads/${candidate}`))) return false;
+    // A branch named like a folder of this one (orchez/fix/x vs orchez/fix), or the other way round, can't be made.
+    if ((await git(root, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/heads/${candidate}/`])).stdout.trim()) return false;
+    const parts = candidate.split('/');
+    for (let i = 1; i < parts.length; i++) if (await refAt(root, `refs/heads/${parts.slice(0, i).join('/')}`)) return false;
+    return true;
+  };
   const prev = project.handback;
   let branch: string | null = null;
-  let force = false;
+  // A branch still where this run left it grows by one commit on top, so a person who already
+  // merged the earlier hand-back gets only what's new, and the branch only moves forward.
+  let parent = project.base;
   if (prev && !busy.has(`refs/heads/${prev.branch}`)) {
     const at = await refAt(root, `refs/heads/${prev.branch}`);
-    if (at === prev.sha || at === null) {
+    if (at === prev.sha && (await refAt(repo, prev.sha))) {
       branch = prev.branch;
-      force = at !== null;
+      parent = prev.sha;
+      if ((await git(repo, ['rev-parse', `${prev.sha}^{tree}`])).stdout.trim() === tree) {
+        return { handback: prev, steps: handBackSteps(project) };
+      }
+    } else if (at === null && (await free(prev.branch))) {
+      branch = prev.branch;
     }
   }
   if (!branch) {
     const stem = `${prefix}${handBackName(run)}`;
     for (let i = 1; i < 100 && !branch; i++) {
       const candidate = i === 1 ? stem : `${stem}-${i}`;
-      const ok = (await git(root, ['check-ref-format', '--branch', candidate], { allowFail: true })).code === 0;
-      if (!ok) continue;
-      if (busy.has(`refs/heads/${candidate}`) || (await refAt(root, `refs/heads/${candidate}`))) continue;
-      // A branch named like a folder of this one (orchez/fix/x vs orchez/fix) can't be made either.
-      const clash = (await git(root, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/heads/${candidate}/`])).stdout.trim();
-      if (!clash) branch = candidate;
+      if (await free(candidate)) branch = candidate;
     }
     if (!branch) throw new ProjectError('Couldn’t find a free branch name in your repository.');
   }
 
+  const commit = (
+    await git(repo, ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'commit-tree', tree, '-p', parent, '-m', message])
+  ).stdout.trim();
+  await git(repo, ['update-ref', 'refs/orchez/handback', commit]);
+
+  // Only the one ref: no forced update (the branch is new or moves forward), no upkeep, no submodules.
   const f = await git(
     root,
-    ['-c', 'protocol.file.allow=always', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--', repo, `${force ? '+' : ''}refs/orchez/handback:refs/heads/${branch}`],
+    [
+      '-c',
+      'protocol.file.allow=always',
+      '-c',
+      'gc.auto=0',
+      '-c',
+      'maintenance.auto=false',
+      'fetch',
+      '-q',
+      '--no-tags',
+      '--no-write-fetch-head',
+      '--recurse-submodules=no',
+      '--',
+      repo,
+      `refs/orchez/handback:refs/heads/${branch}`,
+    ],
     { allowFail: true },
   );
-  if (f.code !== 0) {
+  if (f.code !== 0 && (await refAt(root, `refs/heads/${branch}`)) !== commit) {
     throw new ProjectError(`Couldn't create the branch ${branch} in ${tilde(root)}: ${f.stderr.trim().split('\n').pop() ?? 'git fetch failed'}. The work is still in ${tilde(repo)}.`);
   }
   if ((await refAt(root, `refs/heads/${branch}`)) !== commit) throw new GitError(`the branch ${branch} doesn't point at the work after the hand-back`, '', null);

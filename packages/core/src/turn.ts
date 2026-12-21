@@ -16,7 +16,7 @@ import { turnAbilities } from './abilities.ts';
 import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
-import { linkEnvs, projectRules } from './project.ts';
+import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
 
 export interface TurnContext {
   store: Store;
@@ -39,7 +39,7 @@ export function sandboxPolicy(home: string, ws: Workspace, agentId: string, read
   const root = ws.worktree(agentId);
   // main/ holds the run's repository; the worktree's own `.git` file points git at it. Both are
   // read by Orchez's unsandboxed git after the turn, so an agent must not be able to change them.
-  return { root, denyRead: [home], denyWrite: [ws.repo, join(root, '.git')], ...(readOnly.length ? { allowRead: readOnly } : {}) };
+  return { root, denyRead: [home], denyWrite: [ws.repo, join(root, '.git'), ...readOnly], ...(readOnly.length ? { allowRead: readOnly } : {}) };
 }
 
 /**
@@ -139,8 +139,6 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return ws.syncFromMain(agent.id);
     });
     const wt = ws.worktree(agent.id);
-    // A project's installed dependencies aren't in git, so each worktree gets links to them.
-    if (run.project?.envs.length) linkEnvs(wt, run.project.envs);
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
     // the files' text in the briefing. A CLI agent's context is large, so it gets more of it.
     const filesInBriefing = !canReadFiles(provider, run.settings.allowShell);
@@ -152,6 +150,13 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: run.settings.verify });
     const readOnly = [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))];
     const sandbox = run.settings.verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id, readOnly) : undefined;
+    // A project's installed dependencies aren't in git, so a sandboxed worktree gets links to
+    // them, which the sandbox lets it read but not change. Without that sandbox an install
+    // would follow the link into the person's own project, so there are no links then.
+    if (run.project?.envs.length) {
+      if (sandbox) linkEnvs(wt, run.project.envs);
+      else unlinkEnvs(wt, run.project.envs);
+    }
     let pageCheck: string | null = null;
     let pageState: 'given' | 'none' | 'failed' = 'none';
     if (verify && ctx.renderer) {
@@ -218,7 +223,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           filesInBriefing,
           verifying,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}${run.project ? `\n\n${projectRules(run.project)}` : ''}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox })}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,

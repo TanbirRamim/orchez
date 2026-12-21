@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -354,6 +354,11 @@ test('branch names never clash: a taken name, a checked-out branch and an "orche
     const second = (await handBackProject(run)).handback!;
     assert.equal(second.branch, first.branch);
     assert.notEqual(second.sha, first.sha);
+    // One more commit on top of the first, so the branch only moves forward.
+    assert.equal((await git(r.dir, ['rev-parse', `${second.branch}~1`])).stdout.trim(), first.sha);
+    // Nothing new since: the branch stays as it is.
+    run.project = { ...run.project!, handback: second };
+    assert.deepEqual((await handBackProject(run)).handback, second);
 
     // Once they check it out, it is theirs: the next hand-back gets a new name.
     await git(r.dir, ['checkout', '-q', second.branch]);
@@ -373,6 +378,68 @@ test('branch names never clash: a taken name, a checked-out branch and an "orche
     const fourth = (await handBackProject(run)).handback!;
     assert.equal(fourth.branch, 'orchez-fix-the-greeting');
     rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
+
+test('a person who merged an early hand-back gets only the new work next time, with no conflicts', async () => {
+  const r = await repo();
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
+    const first = (await handBackProject(run)).handback!;
+    run.project = { ...run.project!, handback: first };
+    await git(r.dir, ['merge', '-q', '--no-edit', first.branch]);
+    writeFileSync(join(run.workspace, 'main', 'a.txt'), '1\n2\n');
+    await git(join(run.workspace, 'main'), ['commit', '-qam', 'more']);
+    const second = (await handBackProject(run)).handback!;
+    assert.equal(second.branch, first.branch);
+    const m = await git(r.dir, ['merge', '-q', '--no-edit', second.branch], { allowFail: true });
+    assert.equal(m.code, 0, m.stderr);
+    assert.equal(readFileSync(join(r.dir, 'a.txt'), 'utf8'), '1\n2\n');
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
+
+test('a deleted branch whose name is now taken by a folder-like branch gets a new name', async () => {
+  const r = await repo();
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
+    const first = (await handBackProject(run)).handback!;
+    run.project = { ...run.project!, handback: first };
+    await git(r.dir, ['branch', '-D', first.branch]);
+    await git(r.dir, ['branch', `${first.branch}/mine`]);
+    const again = (await handBackProject(run)).handback!;
+    assert.equal(again.branch, `${first.branch}-2`);
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
+
+test('looking at a project never writes its index; a copy cut short is made again', async () => {
+  const r = await repo();
+  try {
+    // Same content, new time: git status would normally refresh the index.
+    const f = join(r.dir, 'README.md');
+    writeFileSync(f, readFileSync(f));
+    const later = new Date(Date.now() + 5000);
+    utimesSync(f, later, later);
+    const idx = join(r.dir, '.git', 'index');
+    const before = statSync(idx).mtimeMs;
+    const info = await inspectProject(r.dir, { roots });
+    assert.equal(statSync(idx).mtimeMs, before);
+
+    const dest = realpathSync(mkdtempSync(join(TMP, 'oz-half-')));
+    const repoDir = join(dest, 'main');
+    mkdirSync(join(repoDir, '.git'), { recursive: true });
+    await cloneProject(projectRef(info), repoDir);
+    assert.equal((await git(repoDir, ['rev-parse', 'main'])).stdout.trim(), info.head);
+    rmSync(dest, { recursive: true, force: true });
   } finally {
     r.done();
   }

@@ -18,8 +18,8 @@ These are known problems that are not fixed yet. Everything here has been looked
 ## Existing projects
 
 - **Untracked files and submodules aren't copied.** The team starts from your last commit. Orchez warns before the run when either applies.
-- **Linked dependencies are read-only.** A project's `node_modules` or venv is linked into each agent's folder so tests run, but agents can't write into it. Tools that write caches there, an editable install (`pip install -e`, which points at your checkout, not the team's copy) and pnpm workspace links don't work in the sandbox. Rust, Go and anything else that fetches packages or needs caches in your home folder won't build there either.
-- **Huge repositories are refused.** Over 100,000 files is too many; a big one gets a warning, and the planner sees only the top of its file tree.
+- **Linked dependencies are read-only.** A project's `node_modules` or venv is linked into each agent's folder so tests run, but agents can't write into it. Tools that write caches there, an editable install (`pip install -e`, which points at your checkout, not the team's copy) and workspace links (pnpm, npm or yarn), which lead to your checkout rather than the team's copy, don't work in the sandbox. Without the sandbox (`--no-verify`, `--allow-shell`, providers other than Claude Code) nothing is linked at all. Rust, Go and anything else that fetches packages or needs caches in your home folder won't build there either.
+- **Huge repositories are refused.** Over 100,000 files is too many; a big one gets a warning, and the planner sees only the top of its file tree. A repository so big that git's file list passes 32 MB fails with git's own error instead of that message.
 - **Only inside your home folder by default.** Set `ORCHEZ_PROJECT_ROOTS` to allow other places.
 - **A clone per run.** Each run clones the repository into its own folder. Git shares the objects through hard links where it can, but the checked-out files take their own disk space.
 

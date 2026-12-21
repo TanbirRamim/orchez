@@ -179,7 +179,8 @@ export class Workspace {
    * (see project.ts). `clone` makes the copy; this sets up the rest like `init` does.
    */
   async initFrom(clone: (repo: string) => Promise<void>, excludes: string[] = []) {
-    if (existsSync(join(this.repo, '.git'))) return;
+    // Done only once the copy has its main branch; a copy cut short is made again by `clone`.
+    if (existsSync(join(this.repo, '.git')) && (await git(this.repo, ['rev-parse', '-q', '--verify', 'refs/heads/main'], { allowFail: true })).code === 0) return;
     mkdirSync(this.root, { recursive: true });
     await clone(this.repo);
     await git(this.repo, ['config', 'user.name', 'Coordinator']);

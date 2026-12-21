@@ -115,6 +115,8 @@ test('a run in an existing project: planned against the code, built in a copy, h
     assert.ok(fix.sandbox, 'the maker gets the sandbox');
     assert.equal(fix.sandbox!.root, join(run.workspace, 'worktrees', 'fixer'));
     assert.deepEqual(fix.sandbox!.allowRead, [realpathSync(join(p.dir, 'node_modules'))]);
+    assert.ok(fix.sandbox!.denyWrite.includes(realpathSync(join(p.dir, 'node_modules'))), 'and never writable');
+    assert.match(fix.system, /node_modules is the person's installed dependencies, linked in read-only/);
     assert.match(fix.system, /## Working in an existing project/);
     assert.match(fix.system, /Run code: yes, with your Bash tool, inside a sandbox/);
     assert.ok(lstatSync(join(run.workspace, 'worktrees', 'fixer', 'node_modules')).isSymbolicLink());
@@ -180,6 +182,26 @@ test('makers run code in the sandbox in every run, and nobody does with checks t
       await assert.rejects(t.engine.handBack(run.id), /doesn’t work in a project of yours/);
     } finally {
       await t.cleanup();
+    }
+  }
+});
+
+test('without the sandbox, the project’s dependencies aren’t linked, so nothing can install into them', async () => {
+  for (const settings of [{ verify: false }, { allowShell: true }]) {
+    const agentic = new Agentic();
+    const t = setup({ extra: [agentic] });
+    const p = await project();
+    try {
+      const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'agentic', project: p.dir, settings });
+      await t.engine.start(run.id);
+      await t.engine.waitForLoop(run.id);
+      const fix = agentic.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
+      assert.equal(fix.sandbox, undefined, JSON.stringify(settings));
+      assert.equal(existsSync(join(run.workspace, 'worktrees', 'fixer', 'node_modules')), false, JSON.stringify(settings));
+      assert.doesNotMatch(fix.system, /linked in read-only/);
+    } finally {
+      await t.cleanup();
+      p.done();
     }
   }
 });

@@ -111,7 +111,7 @@ export function ProjectResult({ run, lastSeq, toast }: { run: Run; lastSeq: numb
               </>
             )}
           </div>
-          {run.status !== 'planning' && run.status !== 'draft' && (!hb || run.status !== 'done') && files && files.length > 0 && (
+          {run.status !== 'planning' && run.status !== 'draft' && files && files.length > 0 && (
             <button className="btn" onClick={makeBranch} disabled={making} title="Make or update the branch with what the team has merged so far">
               {making ? <Spinner label="Making the branch" /> : null}
               {hb ? 'Update the branch' : 'Make the branch now'}
@@ -162,9 +162,10 @@ export function ProjectResult({ run, lastSeq, toast }: { run: Run; lastSeq: numb
               {files.map((f) => (
                 <li key={f.path}>
                   <button className={f.path === selected ? 'on' : ''} aria-pressed={f.path === selected} onClick={() => setSelected(f.path)} title={`${STATUS[f.status]}: ${f.path}`}>
-                    <span className={`change-mark ${f.status}`} aria-label={STATUS[f.status]}>
+                    <span className={`change-mark ${f.status}`} aria-hidden>
                       {f.status}
                     </span>
+                    <span className="visually-hidden">{STATUS[f.status]}: </span>
                     <span className="file-name">{f.path}</span>
                     <span className="diff-count">
                       {f.additions === null ? (
@@ -263,7 +264,10 @@ export function DiffView({ text, path }: { text: string; path: string }) {
 
 const money = (n: number) => (n < 0.01 && n > 0 ? '<$0.01' : `$${n.toFixed(2)}`);
 const tokens = (n: number) => (n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n));
-const minutes = (ms: number) => (ms < 60_000 ? `${Math.round(ms / 1000)}s` : `${Math.floor(ms / 60_000)}m ${Math.round((ms % 60_000) / 1000)}s`);
+const minutes = (ms: number) => {
+  const s = Math.round(ms / 1000);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+};
 
 /** What the run used: total cost (planning included), turns, tokens and the cost per agent. */
 export function UsageLine({ run, agents, lastSeq }: { run: Run; agents: Agent[]; lastSeq: number }) {
