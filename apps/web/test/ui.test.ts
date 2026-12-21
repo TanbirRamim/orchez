@@ -12,12 +12,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, moreTurns, type Provider, type ProviderAvailability } from '@orchez/core';
+import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, findChrome, moreTurns, type Provider, type ProviderAvailability } from '@orchez/core';
 import { startDaemon, type DaemonHandle } from '../../daemon/src/server.ts';
 
-const CHROME =
-  process.env.ORCHEZ_CHROME ??
-  ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find(existsSync);
+// The same lookup the page check uses, so Windows (Chrome or Edge) runs these too.
+const CHROME = process.env.ORCHEZ_CHROME ?? findChrome() ?? undefined;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 

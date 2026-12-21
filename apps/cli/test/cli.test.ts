@@ -16,7 +16,7 @@ test('orchez run with the mock provider plans, runs and reports the result', () 
     // the mock only reads the work, so the run is not called tested
     assert.match(r.stdout, /! Done, not tested · Every task is done, but nobody ran the work or opened the page\./);
     assert.match(r.stdout, /^Not run or opened\n {2}○ T1 {2}Build the first version · read only, by \w+: Read work\/T1\.md\./m);
-    assert.match(r.stdout, /› Open the result folder: `(open|xdg-open|start) .*\/main`/);
+    assert.match(r.stdout, /› Open the result folder: `(open|xdg-open|start|explorer) .*[\\/]main`/);
     assert.match(r.stdout, /Tasks {2}3 of 3 done/);
     assert.match(r.stdout, /Turns {2}\d+ of 24/);
     assert.match(r.stdout, /Result {2}.*\/main/);

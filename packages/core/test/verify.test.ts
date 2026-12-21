@@ -598,7 +598,7 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
   }
 });
 
-test('Orchez keeps its temp files in one private folder, which sandboxed checks cannot read', () => {
+test('Orchez keeps its temp files in one private folder, which sandboxed checks cannot read', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   const root = orchezTempRoot();
   const st = statSync(root);
   if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o700); // no file modes on Windows
@@ -610,7 +610,7 @@ test('Orchez keeps its temp files in one private folder, which sandboxed checks 
   assert.deepEqual(settings.sandbox.filesystem.denyWrite, ['/runs/r1/main', '/runs/r1/worktrees/tester/.git']);
 });
 
-test('the private temp folder: ours, 0700 and never a link, checked every time, with a fallback that is ours too', () => {
+test('the private temp folder: ours, 0700 and never a link, checked every time, with a fallback that is ours too', { skip: process.platform === 'win32' && 'POSIX file modes and user ids' }, () => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'orchez-tmpcheck-')));
   const saved = { TMPDIR: process.env.TMPDIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, HOME: process.env.HOME };
   try {

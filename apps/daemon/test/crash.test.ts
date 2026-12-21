@@ -141,8 +141,14 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     daemon.kill('SIGKILL');
     await new Promise((r) => daemon.once('exit', r));
     await new Promise((r) => setTimeout(r, 300));
-    // the agent process outlives a kill -9 of the daemon; the restart must deal with it
-    assert.ok(alive(first.pid), 'the orphaned agent is still running before the restart');
+    if (process.platform === 'win32') {
+      // Node puts a child in a job object that is closed with the parent, so on Windows the
+      // agent goes with the daemon and there is no orphan to find.
+      await until(() => !alive(first.pid), 'the agent to stop with the killed daemon', 5000);
+    } else {
+      // the agent process outlives a kill -9 of the daemon; the restart must deal with it
+      assert.ok(alive(first.pid), 'the orphaned agent is still running before the restart');
+    }
 
     daemon = await startDaemon(home, port, env);
     await until(() => calls().length === 2, 'the restarted turn');

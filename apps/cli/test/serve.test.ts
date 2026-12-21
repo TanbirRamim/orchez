@@ -10,11 +10,15 @@ import { webIsStale } from '../src/serve.ts';
 test('orchez serve prints one calm block, serves, and stops cleanly on Ctrl-C', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-serve-'));
   try {
-    const child = spawn(process.execPath, [BIN, 'serve', '--port', '0', '--no-build'], { env: cleanEnv(home), stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [BIN, 'serve', '--port', '0', '--no-build'], {
+      env: cleanEnv(home),
+      // Windows has no Ctrl-C to send to another process: a desktop host stops it over IPC
+      stdio: ['ignore', 'pipe', 'pipe', ...(process.platform === 'win32' ? (['ipc'] as const) : [])],
+    });
     let out = '';
     let err = '';
-    child.stdout.on('data', (b: Buffer) => (out += b.toString()));
-    child.stderr.on('data', (b: Buffer) => (err += b.toString()));
+    child.stdout!.on('data', (b: Buffer) => (out += b.toString()));
+    child.stderr!.on('data', (b: Buffer) => (err += b.toString()));
     const deadline = Date.now() + 30_000;
     while (!out.includes('Press Ctrl-C to stop.') && Date.now() < deadline && child.exitCode === null) await new Promise((r) => setTimeout(r, 50));
     assert.match(out, /^ {2}Orchez \d+\.\d+\.\d+$/m, out + err);
@@ -25,7 +29,8 @@ test('orchez serve prints one calm block, serves, and stops cleanly on Ctrl-C', 
     assert.doesNotMatch(out + err, ESC, 'plain text when not a terminal');
     assert.equal((await fetch(`${url}/api/runs`)).status, 200);
     const exited = new Promise<number | null>((r) => child.on('exit', (code) => r(code)));
-    child.kill('SIGINT');
+    if (process.platform === 'win32') child.send({ type: 'shutdown' });
+    else child.kill('SIGINT');
     assert.equal(await exited, 0, err);
     assert.match(out, /Stopping\. Running teams resume the next time Orchez starts\./);
   } finally {

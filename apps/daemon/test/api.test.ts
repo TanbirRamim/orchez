@@ -20,7 +20,8 @@ function make(opts: Parameters<typeof createApp>[1] = {}) {
   return { home, store, engine, req, done: async () => { await engine.shutdown(); store.close(); rmSync(home, { recursive: true, force: true }); } };
 }
 
-const until = async (fn: () => boolean, ms = 5000) => {
+// Generous: git is several times slower on the Windows runners. Only a failure waits this long.
+const until = async (fn: () => boolean, ms = 20_000) => {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error('timed out');
