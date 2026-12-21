@@ -107,7 +107,7 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
   // behind is removed with it instead of piling up in the real temp folder.
   const tmp = join(home, 'tmp');
   mkdirSync(tmp);
-  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log, TMPDIR: tmp };
+  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log, TMPDIR: tmp, TEMP: tmp, TMP: tmp };
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {

@@ -115,6 +115,7 @@ test('a rewritten .git pointer in a worktree cannot redirect commits into anothe
   try {
     const before = victim.log();
     // What an agent with its own file tools could do: point the worktree at another repo.
+    rmSync(join(wt, '.git')); // Git for Windows marks it hidden, which can't be written over
     writeFileSync(join(wt, '.git'), `gitdir: ${join(victim.dir, '.git')}\n`);
     writeFileSync(join(wt, 'evil.txt'), 'from agent\n');
     await ws.commitAll('a', 'agent turn', 'Agent <a@agents.local>');

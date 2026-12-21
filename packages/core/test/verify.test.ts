@@ -47,7 +47,7 @@ const FAKE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url
 
 // ---------------------------------------------------------------------------------- sandbox rules
 
-test('sandbox settings: the worktree is the only place a check can read or write; no network, no secrets', () => {
+test('sandbox settings: the worktree is the only place a check can read or write; no network, no secrets', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-home-'));
   try {
     const h = realpathSync(home);
@@ -111,7 +111,7 @@ test('sandbox settings: no permission rule covers the worktree, even when the Or
   }
 });
 
-test('secretEnvNames and toolchainReadPaths', () => {
+test('secretEnvNames and toolchainReadPaths', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   assert.deepEqual(
     secretEnvNames({
       AWS_SECRET_ACCESS_KEY: '1',
@@ -316,7 +316,7 @@ test('reviews get Orchez’s own look at the page; claims that did not happen ar
     assert.equal(done.status, 'done', done.statusNote ?? '');
     // the review and the final check each got the page opened, from their own worktree
     assert.equal(checked.length, 2);
-    assert.ok(checked.every((c) => c.endsWith('|index.html') && c.includes('/worktrees/checker')));
+    assert.ok(checked.every((c) => c.endsWith('|index.html') && c.replace(/\\/g, '/').includes('/worktrees/checker')));
     const review = scripted.requests.find((r) => /## Your turn: REVIEW T1/.test(r.prompt))!;
     assert.match(review.prompt, /## Orchez opened index.html for you/);
     assert.match(review.prompt, /console.error: boom/);
@@ -601,7 +601,7 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
 test('Orchez keeps its temp files in one private folder, which sandboxed checks cannot read', () => {
   const root = orchezTempRoot();
   const st = statSync(root);
-  assert.equal(st.mode & 0o777, 0o700);
+  if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o700); // no file modes on Windows
   assert.ok(st.isDirectory());
   const ws = new Workspace('/runs/r1');
   const settings = claudeSandboxSettings(sandboxPolicy('/home/o', ws, 'tester'), { env: {}, home: '/home/u' });
