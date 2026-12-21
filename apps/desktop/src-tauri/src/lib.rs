@@ -131,11 +131,28 @@ fn open_daemon_page(app: &AppHandle) {
 }
 
 fn start_options(app: &AppHandle) -> StartOptions {
-    let res = app.path().resource_dir().unwrap_or_default();
+    let log_ref = state(app).log.clone();
+    let web_dir = match app.path().resource_dir() {
+        Ok(res) => res.join("web"),
+        Err(e) => {
+            let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+            let dir = exe.as_deref().and_then(web_dir_beside_exe).unwrap_or_else(|| PathBuf::from("web"));
+            log_ref.write(&format!("resource folder not found ({e}); using {}", dir.display()));
+            dir
+        }
+    };
     let version = app.package_info().version.to_string();
     let env = keychain_env(app);
-    let log_ref = state(app).log.clone();
-    StartOptions { web_dir: res.join("web"), version, env, log: Box::new(move |l| log_ref.write(l)) }
+    StartOptions { web_dir, version, env, log: Box::new(move |l| log_ref.write(l)) }
+}
+
+/// Where the bundled pages are, worked out from the app's own executable. Tauri won't give the
+/// resource folder when the app was started through a symbolic link (`/tmp` on macOS is one);
+/// a bare relative "web" would then be looked up in the folder the app was started from.
+fn web_dir_beside_exe(exe: &std::path::Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    let web = if cfg!(target_os = "macos") { dir.parent()?.join("Resources").join("web") } else { dir.join("web") };
+    web.join("index.html").is_file().then_some(web)
 }
 
 /// Start (or find) the engine, then show it. A running engine of ours is stopped first; the
@@ -927,6 +944,23 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_dir_beside_exe_finds_the_bundled_pages() {
+        let root = std::env::temp_dir().join(format!("oz-webdir-{}", std::process::id()));
+        let (exe_dir, web) = if cfg!(target_os = "macos") {
+            (root.join("Orchez.app/Contents/MacOS"), root.join("Orchez.app/Contents/Resources/web"))
+        } else {
+            (root.clone(), root.join("web"))
+        };
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("orchez-desktop");
+        assert_eq!(super::web_dir_beside_exe(&exe), None, "no pages, no folder");
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+        assert_eq!(super::web_dir_beside_exe(&exe), Some(web));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     #[test]
