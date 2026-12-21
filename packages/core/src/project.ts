@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type { HandBack, ProjectEnv, ProjectRef, Run, Task } from './types.ts';
 import { GitError, git } from './git.ts';
 
@@ -78,6 +79,24 @@ const tilde = (p: string, home = homedir()) => (inside(p, home) ? `~${p.slice(ho
 
 const listOf = (items: string[], max = 3) => items.slice(0, max).join(', ') + (items.length > max ? ` and ${items.length - max} more` : '');
 
+/**
+ * Whether a project may be at `p`: inside one of the allowed places but not one of them itself,
+ * not in Orchez's own data, and not holding that data either. `shown` is how the message names it.
+ */
+function checkPlace(p: string, shown: string, roots: string[], forbidden: string[], home: string): void {
+  if (!roots.some((r) => inside(p, r))) {
+    throw new ProjectError(
+      roots.length === 1 && roots[0] === home
+        ? `Orchez only opens projects inside your home folder, and ${shown} is outside it.`
+        : `Orchez only opens projects inside ${roots.map((r) => tilde(r)).join(' or ')}, and ${shown} is outside.`,
+    );
+  }
+  if (roots.includes(p)) throw new ProjectError(`Pick the project's own folder, not ${p === home ? 'your whole home folder' : tilde(p)}.`);
+  if (forbidden.some((f) => inside(p, f))) throw new ProjectError(`${shown} is part of Orchez's own data. Pick your project's folder.`);
+  const held = forbidden.find((f) => inside(f, p));
+  if (held) throw new ProjectError(`Orchez's own data is inside ${shown} (${tilde(held)}). Pick a project that doesn't hold it, or move Orchez's data elsewhere with ORCHEZ_HOME.`);
+}
+
 /** Expand `~`, then make the path absolute. A relative path needs a base (the CLI's working folder). */
 export function expandPath(input: string, base?: string): string {
   const p = input.trim();
@@ -105,17 +124,7 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
   // Links are followed once, here: from now on everything uses the real folder.
   const dir = real(picked);
   if (!statSync(dir).isDirectory()) throw new ProjectError(`${tilde(picked)} is a file. Pick the project's folder.`);
-  const allowedPlace = (p: string, shown: string) => {
-    if (!roots.some((r) => inside(p, r))) {
-      throw new ProjectError(
-        roots.length === 1 && roots[0] === home
-          ? `Orchez only opens projects inside your home folder, and ${shown} is outside it.`
-          : `Orchez only opens projects inside ${roots.map((r) => tilde(r)).join(' or ')}, and ${shown} is outside.`,
-      );
-    }
-    if (roots.includes(p)) throw new ProjectError(`Pick the project's own folder, not ${p === home ? 'your whole home folder' : tilde(p)}.`);
-    if (forbidden.some((f) => inside(p, f))) throw new ProjectError(`${shown} is part of Orchez's own data. Pick your project's folder.`);
-  };
+  const allowedPlace = (p: string, shown: string) => checkPlace(p, shown, roots, forbidden, home);
   allowedPlace(dir, tilde(picked));
 
   const top = await git(dir, ['rev-parse', '--show-toplevel'], { allowFail: true });
@@ -529,35 +538,56 @@ export interface ChangedFile {
   status: 'A' | 'M' | 'D' | 'T';
   additions: number | null;
   deletions: number | null;
+  /** When the result is a symbolic link: where it points, as written in the link. */
+  link?: string;
 }
 
 const exclude = OWN_PATHS.map((p) => `:(exclude)${p}`);
 
-/** What the team changed since the run started: the files, with lines added and removed. */
+/**
+ * Diff options for anything Orchez shows or counts: no text conversion and no outside diff
+ * program, which a .gitattributes file in the team's copy could otherwise pick from the
+ * person's git config and so make run.
+ */
+const DIFF = ['diff', '--no-renames', '--no-textconv', '--no-ext-diff'];
+
+/** What the team changed since the run started: the files, with lines added and removed. `ref` may be a commit or a tree. */
 export async function projectChanges(repo: string, base: string, ref = 'main'): Promise<ChangedFile[]> {
-  const names = (await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
-  const stats = (await git(repo, ['diff', '--no-renames', '--numstat', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
+  const raw = (await git(repo, [...DIFF, '--raw', '--no-abbrev', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
+  const stats = (await git(repo, [...DIFF, '--numstat', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
   const counts = new Map<string, [number | null, number | null]>();
   for (const s of stats) {
     const m = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(s);
     if (m) counts.set(m[3], [m[1] === '-' ? null : Number(m[1]), m[2] === '-' ? null : Number(m[2])]);
   }
   const out: ChangedFile[] = [];
-  for (let i = 0; i + 1 < names.length; i += 2) {
-    const status = names[i].trim()[0] as ChangedFile['status'];
-    const path = names[i + 1];
-    if (!path) continue;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    // :<old mode> <new mode> <old object> <new object> <status>
+    const m = /^:(\d+) (\d+) ([0-9a-f]+) ([0-9a-f]+) ([A-Z])/.exec(raw[i]);
+    const path = raw[i + 1];
+    if (!m || !path) continue;
+    const status = m[5];
     const [additions, deletions] = counts.get(path) ?? [null, null];
-    out.push({ path, status: (['A', 'M', 'D', 'T'] as const).includes(status as never) ? status : 'M', additions, deletions });
+    const file: ChangedFile = { path, status: (['A', 'M', 'D', 'T'] as const).includes(status as never) ? (status as ChangedFile['status']) : 'M', additions, deletions };
+    if (m[2] === '120000' && status !== 'D') file.link = (await git(repo, ['cat-file', 'blob', m[4]])).stdout;
+    out.push(file);
   }
   return out;
+}
+
+/** Whether a link at `path` (in the repository) points outside it: an absolute target, or one that climbs above the top. */
+export function linkLeavesProject(path: string, target: string): boolean {
+  const t = target.replace(/\\/g, '/');
+  if (!t || t.startsWith('/') || /^[A-Za-z]:/.test(t)) return true;
+  const resolved = posix.normalize(posix.join(posix.dirname(path), t));
+  return resolved === '..' || resolved.startsWith('../');
 }
 
 /** The diff of one changed file, as text. Only files in the change list can be asked for. */
 export async function projectFileDiff(repo: string, base: string, path: string, maxBytes = 512 * 1024): Promise<{ path: string; diff: string | null; reason?: string }> {
   const changes = await projectChanges(repo, base);
   if (!changes.some((c) => c.path === path)) throw new ProjectError(`${path} has no changes.`);
-  const d = (await git(repo, ['diff', '--no-renames', '--no-color', '--no-ext-diff', base, 'main', '--', `:(literal)${path}`])).stdout;
+  const d = (await git(repo, [...DIFF, '--no-color', base, 'main', '--', `:(literal)${path}`])).stdout;
   if (d.length > maxBytes) return { path, diff: null, reason: 'too large to show here' };
   return { path, diff: d };
 }
@@ -615,37 +645,59 @@ export interface HandBackResult {
  * repository. Only `refs/heads/<branch>` is written there; the branch they have checked out,
  * their files and their index stay as they were. A later hand-back of the same run moves the
  * same branch, unless the person moved it, checked it out or deleted it, in which case it
- * gets a new name (or the same name again, if it was deleted).
+ * gets a new name (or the same name again, if it was deleted). Links that lead out of the
+ * project are never handed back.
  */
-export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): Promise<HandBackResult> {
+export async function handBackProject(run: Run, opts: { tasks?: Task[]; roots?: string[]; forbidden?: string[] } = {}): Promise<HandBackResult> {
   const project = run.project;
   if (!project) throw new ProjectError('This run doesn’t work in a project of yours.');
   const repo = join(run.workspace, 'main');
   if (!existsSync(join(repo, '.git'))) throw new ProjectError('The team hasn’t started on a copy of your project yet.');
   if (!(await refAt(repo, project.base))) throw new ProjectError('The run’s copy doesn’t have the commit it started from any more.');
+  const still = `The work is still in ${tilde(repo)}.`;
 
   // The result's tree, minus Orchez's own folder (put back the way the project had it, if it had one).
-  const index = join(run.workspace, 'handback.index');
-  rmSync(index, { force: true });
+  // Scratch names are new each time, so two hand-backs can't share them.
+  const scratch = randomBytes(6).toString('hex');
+  const index = join(run.workspace, `handback-${scratch}.index`);
   const env = { GIT_INDEX_FILE: index };
-  await git(repo, ['read-tree', 'main'], { env });
-  await git(repo, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...OWN_PATHS], { env });
-  const theirs = (await git(repo, ['ls-tree', '-r', '-z', project.base, '--', ...OWN_PATHS])).stdout.split('\0').filter(Boolean);
-  for (const line of theirs) {
-    const m = /^(\d+) \w+ ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
-    if (m) await git(repo, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[2]},${m[3]}`], { env });
+  let tree: string;
+  try {
+    await git(repo, ['read-tree', 'main'], { env });
+    await git(repo, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...OWN_PATHS], { env });
+    const theirs = (await git(repo, ['ls-tree', '-r', '-z', project.base, '--', ...OWN_PATHS])).stdout.split('\0').filter(Boolean);
+    for (const line of theirs) {
+      const m = /^(\d+) \w+ ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
+      if (m) await git(repo, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[2]},${m[3]}`], { env });
+    }
+    tree = (await git(repo, ['write-tree'], { env })).stdout.trim();
+  } finally {
+    rmSync(index, { force: true });
   }
-  const tree = (await git(repo, ['write-tree'], { env })).stdout.trim();
-  rmSync(index, { force: true });
   const baseTree = (await git(repo, ['rev-parse', `${project.base}^{tree}`])).stdout.trim();
   if (tree === baseTree) return { handback: null, steps: [] };
 
-  const root = project.root;
-  if (!existsSync(root) || (await git(root, ['rev-parse', '--git-dir'], { allowFail: true })).code !== 0) {
-    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} is gone or isn't a git repository any more. The work is still in ${tilde(repo)}.`);
+  // A link the team made that leads out of the project (to ~/.aws/credentials, say) would be
+  // there, pointing at the person's files, once they check the branch out.
+  const changes = await projectChanges(repo, project.base, tree);
+  const outward = changes.filter((c) => c.link !== undefined && linkLeavesProject(c.path, c.link));
+  if (outward.length) {
+    const [first] = outward;
+    throw new ProjectError(
+      `Couldn't hand the work back: ${first.path} is a link to ${first.link}, outside the project${outward.length > 1 ? ` (and ${outward.length - 1} more like it)` : ''}. Orchez never hands back links that lead out of your project. ${still}`,
+    );
   }
+
+  // The project must still be its own repository, in a place Orchez may write to. Without its
+  // .git, git would find a repository around it (a dotfiles repository in the home folder).
+  const root = project.root;
+  const top = existsSync(root) ? await git(root, ['rev-parse', '--show-toplevel'], { allowFail: true }) : null;
+  if (!top || top.code !== 0 || real(top.stdout.trim()) !== real(root)) {
+    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} is gone or isn't a git repository any more. ${still}`);
+  }
+  checkPlace(real(root), tilde(root), (opts.roots ?? defaultProjectRoots()).map(real), (opts.forbidden ?? []).map(real), real(homedir()));
   if ((await git(root, ['rev-parse', '--is-shallow-repository'], { allowFail: true })).stdout.trim() === 'true' && !(await refAt(root, project.base))) {
-    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} no longer has the commit the run started from. The work is still in ${tilde(repo)}.`);
+    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} no longer has the commit the run started from. ${still}`);
   }
 
   // The person's own name on the commit, as for anything they make with a tool on their computer.
@@ -674,6 +726,8 @@ export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): 
   };
   const prev = project.handback;
   let branch: string | null = null;
+  // What the branch must still point at when it is written: nothing for a new one.
+  let expected = '';
   // A branch still where this run left it grows by one commit on top, so a person who already
   // merged the earlier hand-back gets only what's new, and the branch only moves forward.
   let parent = project.base;
@@ -682,6 +736,7 @@ export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): 
     if (at === prev.sha && (await refAt(repo, prev.sha))) {
       branch = prev.branch;
       parent = prev.sha;
+      expected = prev.sha;
       if ((await git(repo, ['rev-parse', `${prev.sha}^{tree}`])).stdout.trim() === tree) {
         return { handback: prev, steps: handBackSteps(project) };
       }
@@ -701,34 +756,49 @@ export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): 
   const commit = (
     await git(repo, ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'commit-tree', tree, '-p', parent, '-m', message])
   ).stdout.trim();
-  await git(repo, ['update-ref', 'refs/orchez/handback', commit]);
-
-  // Only the one ref: no forced update (the branch is new or moves forward), no upkeep, no submodules.
-  const f = await git(
-    root,
-    [
-      '-c',
-      'protocol.file.allow=always',
-      '-c',
-      'gc.auto=0',
-      '-c',
-      'maintenance.auto=false',
-      'fetch',
-      '-q',
-      '--no-tags',
-      '--no-write-fetch-head',
-      '--recurse-submodules=no',
-      '--',
-      repo,
-      `refs/orchez/handback:refs/heads/${branch}`,
-    ],
-    { allowFail: true },
-  );
-  if (f.code !== 0 && (await refAt(root, `refs/heads/${branch}`)) !== commit) {
-    throw new ProjectError(`Couldn't create the branch ${branch} in ${tilde(root)}: ${f.stderr.trim().split('\n').pop() ?? 'git fetch failed'}. The work is still in ${tilde(repo)}.`);
+  const scratchRef = `refs/orchez/handback-${scratch}`;
+  await git(repo, ['update-ref', scratchRef, commit]);
+  try {
+    // Only the objects: no ref is written by the fetch, no upkeep, no submodules, and every
+    // object checked on the way in.
+    const f = await git(
+      root,
+      [
+        '-c',
+        'protocol.file.allow=always',
+        '-c',
+        'fetch.fsckObjects=true',
+        '-c',
+        'gc.auto=0',
+        '-c',
+        'maintenance.auto=false',
+        'fetch',
+        '-q',
+        '--no-tags',
+        '--no-write-fetch-head',
+        '--recurse-submodules=no',
+        '--',
+        repo,
+        scratchRef,
+      ],
+      { allowFail: true },
+    );
+    if (f.code !== 0 || (await git(root, ['cat-file', '-e', `${commit}^{commit}`], { allowFail: true })).code !== 0) {
+      throw new ProjectError(`Couldn't copy the work into ${tilde(root)}: ${f.stderr.trim().split('\n').pop() || 'git fetch failed'}. ${still}`);
+    }
+  } finally {
+    await git(repo, ['update-ref', '-d', scratchRef], { allowFail: true });
+  }
+  // Then the branch, in one step that fails if anyone made or moved it meanwhile. Checked out
+  // since the name was picked: left alone, the next try picks another name.
+  if ((await checkedOut(root)).has(`refs/heads/${branch}`)) {
+    throw new ProjectError(`Couldn't hand the work back: ${branch} was checked out meanwhile. Try again. ${still}`);
+  }
+  const u = await git(root, ['update-ref', '-m', `orchez: hand back run ${run.id}`, `refs/heads/${branch}`, commit, expected], { allowFail: true });
+  if (u.code !== 0) {
+    throw new ProjectError(`Couldn't create the branch ${branch} in ${tilde(root)}: it changed while Orchez was writing it. Try again. ${still}`);
   }
   if ((await refAt(root, `refs/heads/${branch}`)) !== commit) throw new GitError(`the branch ${branch} doesn't point at the work after the hand-back`, '', null);
-  const files = (await projectChanges(repo, project.base, commit)).length;
-  const handback: HandBack = { branch, sha: commit, files, at: Date.now() };
+  const handback: HandBack = { branch, sha: commit, files: changes.length, at: Date.now() };
   return { handback, steps: handBackSteps({ ...project, handback }) };
 }

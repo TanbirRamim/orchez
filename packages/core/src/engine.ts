@@ -931,7 +931,7 @@ export class Engine {
   async handBack(runId: string): Promise<HandBackResult> {
     const run = this.mustRun(runId);
     if (!run.project) throw new ProjectError('This run doesn’t work in a project of yours, so there is no branch to make. Its result is in its folder.');
-    const res = await this.lock(runId).run(() => handBackProject(this.mustRun(runId), { tasks: this.store.getTasks(runId) }));
+    const res = await this.lock(runId).run(() => handBackProject(this.mustRun(runId), { tasks: this.store.getTasks(runId), roots: this.projectRoots, forbidden: [this.home] }));
     if (res.handback) {
       const latest = this.mustRun(runId).project!;
       this.store.updateRun(runId, { project: { ...latest, handback: res.handback } });

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -261,7 +261,7 @@ test('the hand-back is a new branch with the changes, minus .team/, and touches 
     await rejects(projectFileDiff(join(run.workspace, 'main'), info.head, 'README.md'), /has no changes/);
     await rejects(projectFileDiff(join(run.workspace, 'main'), info.head, '.team/team.md'), /has no changes/);
 
-    const { handback, steps } = await handBackProject(run);
+    const { handback, steps } = await handBackProject(run, { roots });
     assert.ok(handback);
     assert.equal(handback.branch, 'orchez/fix-the-greeting');
     assert.equal(handback.files, 3);
@@ -310,7 +310,7 @@ test('a project’s own .team/ folder goes back the way it was', async () => {
       writeFileSync(join(main, '.team/notes.md'), 'overwritten by Orchez\n');
       writeFileSync(join(main, 'README.md'), '# y\n');
     });
-    const { handback } = await handBackProject(run);
+    const { handback } = await handBackProject(run, { roots });
     assert.equal((await git(r.dir, ['show', `${handback!.branch}:.team/notes.md`])).stdout, 'ours\n');
     assert.equal(handback!.files, 1);
     rmSync(run.workspace, { recursive: true, force: true });
@@ -327,7 +327,7 @@ test('no changes, no branch', async () => {
       mkdirSync(join(main, '.team'), { recursive: true });
       writeFileSync(join(main, '.team/team.md'), '# Team\n');
     });
-    const res = await handBackProject(run);
+    const res = await handBackProject(run, { roots });
     assert.equal(res.handback, null);
     assert.equal((await git(r.dir, ['branch', '--list', 'orchez/*'])).stdout.trim(), '');
     rmSync(run.workspace, { recursive: true, force: true });
@@ -342,7 +342,7 @@ test('branch names never clash: a taken name, a checked-out branch and an "orche
     const info = await inspectProject(r.dir, { roots });
     await git(r.dir, ['branch', 'orchez/fix-the-greeting']);
     const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
-    const first = (await handBackProject(run)).handback!;
+    const first = (await handBackProject(run, { roots })).handback!;
     assert.equal(first.branch, 'orchez/fix-the-greeting-2');
     // The person's own branch of that name is untouched.
     assert.equal((await git(r.dir, ['rev-parse', 'orchez/fix-the-greeting'])).stdout.trim(), info.head);
@@ -351,21 +351,21 @@ test('branch names never clash: a taken name, a checked-out branch and an "orche
     run.project = { ...run.project!, handback: first };
     writeFileSync(join(run.workspace, 'main', 'a.txt'), '2\n');
     await git(join(run.workspace, 'main'), ['commit', '-qam', 'more']);
-    const second = (await handBackProject(run)).handback!;
+    const second = (await handBackProject(run, { roots })).handback!;
     assert.equal(second.branch, first.branch);
     assert.notEqual(second.sha, first.sha);
     // One more commit on top of the first, so the branch only moves forward.
     assert.equal((await git(r.dir, ['rev-parse', `${second.branch}~1`])).stdout.trim(), first.sha);
     // Nothing new since: the branch stays as it is.
     run.project = { ...run.project!, handback: second };
-    assert.deepEqual((await handBackProject(run)).handback, second);
+    assert.deepEqual((await handBackProject(run, { roots })).handback, second);
 
     // Once they check it out, it is theirs: the next hand-back gets a new name.
     await git(r.dir, ['checkout', '-q', second.branch]);
     run.project = { ...run.project!, handback: second };
     writeFileSync(join(run.workspace, 'main', 'a.txt'), '3\n');
     await git(join(run.workspace, 'main'), ['commit', '-qam', 'more']);
-    const third = (await handBackProject(run)).handback!;
+    const third = (await handBackProject(run, { roots })).handback!;
     assert.equal(third.branch, 'orchez/fix-the-greeting-3');
     assert.equal((await git(r.dir, ['rev-parse', 'HEAD'])).stdout.trim(), second.sha, 'the checked-out branch did not move');
     assert.equal((await git(r.dir, ['status', '--porcelain'])).stdout, '');
@@ -375,7 +375,7 @@ test('branch names never clash: a taken name, a checked-out branch and an "orche
     await git(r.dir, ['branch', '-D', 'orchez/fix-the-greeting', 'orchez/fix-the-greeting-2', 'orchez/fix-the-greeting-3']);
     await git(r.dir, ['branch', 'orchez']);
     run.project = { ...run.project!, handback: null };
-    const fourth = (await handBackProject(run)).handback!;
+    const fourth = (await handBackProject(run, { roots })).handback!;
     assert.equal(fourth.branch, 'orchez-fix-the-greeting');
     rmSync(run.workspace, { recursive: true, force: true });
   } finally {
@@ -388,12 +388,12 @@ test('a person who merged an early hand-back gets only the new work next time, w
   try {
     const info = await inspectProject(r.dir, { roots });
     const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
-    const first = (await handBackProject(run)).handback!;
+    const first = (await handBackProject(run, { roots })).handback!;
     run.project = { ...run.project!, handback: first };
     await git(r.dir, ['merge', '-q', '--no-edit', first.branch]);
     writeFileSync(join(run.workspace, 'main', 'a.txt'), '1\n2\n');
     await git(join(run.workspace, 'main'), ['commit', '-qam', 'more']);
-    const second = (await handBackProject(run)).handback!;
+    const second = (await handBackProject(run, { roots })).handback!;
     assert.equal(second.branch, first.branch);
     const m = await git(r.dir, ['merge', '-q', '--no-edit', second.branch], { allowFail: true });
     assert.equal(m.code, 0, m.stderr);
@@ -409,11 +409,11 @@ test('a deleted branch whose name is now taken by a folder-like branch gets a ne
   try {
     const info = await inspectProject(r.dir, { roots });
     const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
-    const first = (await handBackProject(run)).handback!;
+    const first = (await handBackProject(run, { roots })).handback!;
     run.project = { ...run.project!, handback: first };
     await git(r.dir, ['branch', '-D', first.branch]);
     await git(r.dir, ['branch', `${first.branch}/mine`]);
-    const again = (await handBackProject(run)).handback!;
+    const again = (await handBackProject(run, { roots })).handback!;
     assert.equal(again.branch, `${first.branch}-2`);
     rmSync(run.workspace, { recursive: true, force: true });
   } finally {
@@ -450,17 +450,17 @@ test('the person deleting branches during the run: the hand-back still works', a
   try {
     const info = await inspectProject(r.dir, { roots });
     const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
-    const first = (await handBackProject(run)).handback!;
+    const first = (await handBackProject(run, { roots })).handback!;
     run.project = { ...run.project!, handback: first };
     // They delete Orchez's branch, and even the branch the run started from.
     await git(r.dir, ['checkout', '-q', '-b', 'elsewhere']);
     await git(r.dir, ['branch', '-D', first.branch, 'trunk']);
-    const again = (await handBackProject(run)).handback!;
+    const again = (await handBackProject(run, { roots })).handback!;
     assert.equal(again.branch, first.branch, 'the same name, made again');
     assert.equal((await git(r.dir, ['rev-parse', `${again.branch}~1`])).stdout.trim(), info.head);
     // And if the repository itself is gone, the work stays in the run.
     rmSync(r.dir, { recursive: true, force: true });
-    await rejects(handBackProject(run), /is gone or isn't a git repository any more\. The work is still in/);
+    await rejects(handBackProject(run, { roots }), /is gone or isn't a git repository any more\. The work is still in/);
     assert.ok(existsSync(join(run.workspace, 'main', 'a.txt')));
     rmSync(run.workspace, { recursive: true, force: true });
   } finally {
@@ -559,5 +559,134 @@ test('the overview has the tree, README and build files, never follows links, an
   } finally {
     r.done();
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Second review
+
+/** A script that leaves a marker file when anything runs it. */
+function trap(dir: string, marker: string): string {
+  const p = join(dir, `trap-${Math.random().toString(36).slice(2)}.sh`);
+  writeFileSync(p, `#!/bin/sh\necho ran >> "${marker}"\nexit 0\n`, { mode: 0o755 });
+  return p;
+}
+
+test('the hand-back goes only into the project’s own repository, never one around it', async () => {
+  // A repository around the project (say a dotfiles repository in the home folder).
+  const outer = await repo({ 'dotfile.txt': 'x\n' });
+  const inner = join(outer.dir, 'proj');
+  try {
+    mkdirSync(join(inner, 'src'), { recursive: true });
+    writeFileSync(join(inner, 'src', 'app.py'), 'print("hi")\n');
+    await git(inner, ['init', '-q', '-b', 'trunk']);
+    await git(inner, ['add', '-A']);
+    await git(inner, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    const info = await inspectProject(inner, { roots });
+    assert.equal(info.root, inner);
+    const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
+    // The project's own .git goes away: git would now find the outer repository.
+    rmSync(join(inner, '.git'), { recursive: true, force: true });
+    await rejects(handBackProject(run, { roots }), /isn't a git repository any more\. The work is still in/);
+    assert.equal((await git(outer.dir, ['for-each-ref', 'refs/heads/orchez', 'refs/heads/orchez-*'])).stdout, '');
+    assert.equal((await git(outer.dir, ['for-each-ref', '--format=%(refname)'])).stdout.trim(), 'refs/heads/trunk');
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    outer.done();
+  }
+});
+
+test('the hand-back checks the place again: outside the allowed folders or in Orchez’s data, nothing is written', async () => {
+  const r = await repo();
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
+    await rejects(handBackProject(run, { roots: [join(TMP, 'oz-somewhere-else')] }), /only opens projects inside/);
+    await rejects(handBackProject(run, { roots, forbidden: [r.dir] }), /part of Orchez's own data/);
+    assert.equal((await git(r.dir, ['for-each-ref', '--format=%(refname)', 'refs/heads/'])).stdout.trim(), 'refs/heads/trunk');
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
+
+test('links the team made: listed with where they point; ones leading outside the project are never handed back', async () => {
+  const r = await repo();
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    // A link inside the project is fine, and shows its target.
+    const ok = await runFor(info, (main) => symlinkSync('src/app.py', join(main, 'app-link.py')));
+    const changes = await projectChanges(join(ok.workspace, 'main'), info.head);
+    assert.deepEqual(
+      changes.map((c) => [c.path, c.status, c.link]),
+      [['app-link.py', 'A', 'src/app.py']],
+    );
+    assert.equal((await handBackProject(ok, { roots })).handback!.files, 1);
+    rmSync(ok.workspace, { recursive: true, force: true });
+
+    for (const target of [join(homedir(), '.aws', 'credentials'), '../../etc/passwd', 'src/../../outside', '/etc/hosts']) {
+      const run = await runFor(info, (main) => symlinkSync(target, join(main, 'creds')));
+      const listed = await projectChanges(join(run.workspace, 'main'), info.head);
+      assert.equal(listed[0].link, target);
+      const before = (await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout;
+      await rejects(handBackProject(run, { roots }), /creds is a link to .* outside the project[\s\S]*The work is still in/);
+      assert.equal((await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout, before, target);
+      rmSync(run.workspace, { recursive: true, force: true });
+    }
+  } finally {
+    r.done();
+  }
+});
+
+test('the hand-back leaves no scratch index or ref behind, and diffs never run a configured program', async () => {
+  const r = await repo();
+  const marker = join(r.dir, '..', `oz-marker-${Math.random().toString(36).slice(2)}`);
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, async (main) => {
+      // The team's copy asks for a text conversion and an outside diff program on every file.
+      const script = trap(TMP, marker);
+      await git(main, ['config', 'diff.evil.textconv', script]);
+      await git(main, ['config', 'diff.external', script]);
+      writeFileSync(join(main, '.gitattributes'), '* diff=evil\n');
+      writeFileSync(join(main, 'src/app.py'), 'print("hello")\n');
+    });
+    const main = join(run.workspace, 'main');
+    await projectChanges(main, info.head);
+    await projectFileDiff(main, info.head, 'src/app.py');
+    const { handback } = await handBackProject(run, { roots });
+    assert.ok(handback);
+    assert.equal(existsSync(marker), false, 'no diff program ran');
+    assert.equal((await git(main, ['for-each-ref', 'refs/orchez/'])).stdout, '');
+    assert.deepEqual(readdirSync(run.workspace).filter((f) => /index/.test(f)), []);
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+    rmSync(marker, { force: true });
+  }
+});
+
+test('hooks and a file-system monitor in the person’s repository never run: not to look, copy or hand back', async () => {
+  const r = await repo();
+  const marker = join(TMP, `oz-hookmark-${Math.random().toString(36).slice(2)}`);
+  try {
+    const script = trap(TMP, marker);
+    const hooks = join(r.dir, '.git', 'hooks');
+    for (const h of ['post-checkout', 'reference-transaction', 'pre-auto-gc', 'post-index-change']) writeFileSync(join(hooks, h), `#!/bin/sh\n"${script}"\n`, { mode: 0o755 });
+    await git(r.dir, ['config', 'core.fsmonitor', script]);
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, (main) => writeFileSync(join(main, 'a.txt'), '1\n'));
+    const { handback } = await handBackProject(run, { roots });
+    assert.ok(handback);
+    assert.equal(existsSync(marker), false, existsSync(marker) ? readFileSync(marker, 'utf8') : '');
+    // The hooks do work for git itself, so the test would see them run.
+    const own = await import('node:child_process');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    own.execFileSync('git', ['-c', 'core.fsmonitor=false', 'branch', 'probe'], { cwd: r.dir, env });
+    assert.equal(existsSync(marker), true, 'the reference-transaction hook runs for git itself');
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+    rmSync(marker, { force: true });
   }
 });

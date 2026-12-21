@@ -161,12 +161,15 @@ export function ProjectResult({ run, lastSeq, toast }: { run: Run; lastSeq: numb
             <ul className="file-list" aria-label="Files the team changed">
               {files.map((f) => (
                 <li key={f.path}>
-                  <button className={f.path === selected ? 'on' : ''} aria-pressed={f.path === selected} onClick={() => setSelected(f.path)} title={`${STATUS[f.status]}: ${f.path}`}>
+                  <button className={f.path === selected ? 'on' : ''} aria-pressed={f.path === selected} onClick={() => setSelected(f.path)} title={`${STATUS[f.status]}: ${f.path}${f.link !== undefined ? ` (a link to ${f.link})` : ''}`}>
                     <span className={`change-mark ${f.status}`} aria-hidden>
                       {f.status}
                     </span>
                     <span className="visually-hidden">{STATUS[f.status]}: </span>
-                    <span className="file-name">{f.path}</span>
+                    <span className="file-name">
+                      {f.path}
+                      {f.link !== undefined && <span className="link-target"> → {f.link}</span>}
+                    </span>
                     <span className="diff-count">
                       {f.additions === null ? (
                         <span className="file-size">binary</span>

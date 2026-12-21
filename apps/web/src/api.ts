@@ -129,6 +129,8 @@ export interface ChangedFile {
   status: 'A' | 'M' | 'D' | 'T';
   additions: number | null;
   deletions: number | null;
+  /** When the file is a symbolic link: where it points. */
+  link?: string;
 }
 
 /** GET /api/runs/:id/changes: what the team changed in the person's project, and where it went back. */
