@@ -305,12 +305,16 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const suiteStep = testCommand && result.steps ? finalSuiteStep(result.steps, testCommand, wt) : null;
     let suiteRun: SuiteRecord | null = null;
     let endTree: string | null = null;
+    let ignoredBySuite: string[] = [];
     const merge = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
       const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
       await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
       endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
-      if (suiteStep && testCommand) {
+      // The run saw the folder, not the commit: files git ignores there (a build, generated code,
+      // a .env.test) could have decided it. Then it says nothing for sure about the commit.
+      if (suiteStep && testCommand) ignoredBySuite = await ws.ignoredExtras(agent.id, TEST_LEFTOVERS);
+      if (suiteStep && testCommand && !ignoredBySuite.length) {
         const branch = ws.branch(agent.id);
         suiteRun = {
           command: testCommand,
@@ -325,6 +329,10 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return ws.integrate(agent.id);
     });
     if (suiteRun) emit(runId, 'suite.run', suiteRun as unknown as Record<string, unknown>, ref);
+    if (ignoredBySuite.length) {
+      const list = ignoredBySuite.slice(0, 3).join(', ') + (ignoredBySuite.length > 3 ? ` and ${ignoredBySuite.length - 3} more` : '');
+      emit(runId, 'turn.activity', { kind: 'status', summary: `${agent.name}’s run of \`${testCommand}\` isn’t counted for the commit: its folder has files git ignores (${list})` }, ref);
+    }
     // A recorded run stands in for running the work only if this turn left the code exactly as it
     // found it: a check that changed it (with Edit, say) checked other code than the run did.
     const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given', reusable: startTree && endTree === startTree ? reusable : null }) : null;
@@ -340,7 +348,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         const [tree, commit] = await ctx.gitLock.run(async () => [await ws.head(`${branch}^{tree}`), await ws.head(branch)]);
         if (!suiteRecords(store, runId).some((r) => r.tree === tree && r.command === testCommand)) {
           emit(runId, 'turn.activity', { kind: 'status', summary: `Orchez is running \`${testCommand}\` on the handed-over code` }, ref);
-          const rec = await orchezSuiteRun(ctx, run, ws, agent.id, testCommand, baseline!, signal);
+          const rec = await orchezSuiteRun(ctx, run, ws, agent.id, commit, testCommand, baseline!, signal);
           if (!owns()) throw new LeaseLost();
           if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id } as unknown as Record<string, unknown>, ref);
         }
@@ -443,18 +451,31 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
   }
 }
 
-/** Orchez's own run of the suite in an agent's folder, in its sandbox. Null when it was stopped. */
-async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId: string, command: string, baseline: SuiteRecord, signal: AbortSignal): Promise<Omit<SuiteRecord, 'tree' | 'commit' | 'taskId'> | null> {
-  const wt = ws.worktree(agentId);
+/**
+ * What test runs leave in a folder that can't change what the next run shows: coverage reports.
+ * (Caches and the linked environments are in the run's info/exclude already.)
+ */
+const TEST_LEFTOVERS = ['coverage/', 'htmlcov/', '.nyc_output/'];
+
+/**
+ * Orchez's own run of the suite on an agent's commit, in its sandbox. It runs in a fresh checkout
+ * of exactly that commit (plus the linked environments), never in the agent's folder: files git
+ * ignores there don't decide the result, and whatever the tests write goes with the checkout.
+ * Null when it was stopped.
+ */
+async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId: string, commit: string, command: string, baseline: SuiteRecord, signal: AbortSignal): Promise<Omit<SuiteRecord, 'tree' | 'commit' | 'taskId'> | null> {
+  const dir = join(run.workspace, 'suite', agentId);
   const tmp = join(run.workspace, 'suite-tmp', agentId);
   try {
+    await ctx.gitLock.run(() => ws.addDetached(dir, commit));
+    linkEnvs(dir, run.project?.envs ?? []);
     const res = await ctx.suiteRunner!.run({
       command,
-      cwd: wt,
+      cwd: dir,
       tmp,
       allowRead: [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))],
       denyRead: [ctx.home],
-      denyWrite: [join(wt, '.git'), ws.repo],
+      denyWrite: [join(dir, '.git'), ws.repo],
       denyPorts: ctx.closedPorts?.() ?? [],
       // A few times what the starting commit took, at least a minute, at most ten.
       timeoutMs: Math.min(600_000, Math.max(60_000, (baseline.ms ?? 0) * 3)),
@@ -467,12 +488,7 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
     return { command, by: 'orchez', outcome: 'error', counts: null, failing: [], complete: false, why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, at: Date.now() };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
-    // The maker's work is committed already: whatever the tests wrote (caches, snapshots) goes, so
-    // the next turn starts from, and hands over, exactly that commit.
-    await ctx.gitLock.run(async () => {
-      await git(wt, ['reset', '-q', '--hard', 'HEAD'], { allowFail: true });
-      await git(wt, ['clean', '-q', '-fd'], { allowFail: true });
-    });
+    await ctx.gitLock.run(() => ws.removeDetached(dir)).catch(() => undefined);
   }
 }
 

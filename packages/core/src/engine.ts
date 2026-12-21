@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import type { Agent, Run, RunSettings, Task, TeamPlan } from './types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
 import { Store, newRunId } from './store.ts';
-import { Workspace, dirtyMainNote, git } from './git.ts';
+import { Workspace, dirtyMainNote } from './git.ts';
 import { planTeam, planUsageOf } from './planner.ts';
 import { cutAtWord, renameSelfInPrompt, renderPrompt, slugify, toCardFile, updateTeammateInPrompt } from './prompt.ts';
 import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
@@ -341,11 +341,8 @@ export class Engine {
     const work = async () => {
       try {
         const tree = await this.lock(runId).run(async () => {
-          await git(ws.repo, ['worktree', 'prune'], { allowFail: true });
-          if (existsSync(dir)) await git(ws.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
-          rmSync(dir, { recursive: true, force: true });
-          await git(ws.repo, ['worktree', 'add', '-q', '--detach', dir, project.base]);
-          return (await git(ws.repo, ['rev-parse', `${project.base}^{tree}`])).stdout.trim();
+          await ws.addDetached(dir, project.base);
+          return ws.head(`${project.base}^{tree}`);
         });
         linkEnvs(dir, project.envs);
         const res = await runner.run({
@@ -367,11 +364,7 @@ export class Engine {
         if (ac.signal.aborted) stopped();
         else if (this.store.getRun(runId)) skip(`it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`);
       } finally {
-        if (existsSync(join(run.workspace))) {
-          await this.lock(runId)
-            .run(() => git(ws.repo, ['worktree', 'remove', '--force', dir], { allowFail: true }))
-            .catch(() => undefined);
-        }
+        if (existsSync(run.workspace)) await this.lock(runId).run(() => ws.removeDetached(dir)).catch(() => undefined);
         rmSync(dir, { recursive: true, force: true });
         rmSync(tmp, { recursive: true, force: true });
       }

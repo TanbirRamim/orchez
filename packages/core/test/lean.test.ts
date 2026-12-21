@@ -359,9 +359,13 @@ test('Orchez runs the suite on the handed-over code when the maker didn’t, onc
     assert.equal(runner.calls.length, 2);
     // Neither run may reach Orchez's own server or its page servers.
     assert.deepEqual(runner.calls.map((c) => c.denyPorts), [[4317, 52011], [4317, 52011]]);
-    // In the maker's own folder, in the sandbox's rules: never its .git pointer or the run's repository.
-    assert.equal(runner.calls[1].cwd, join(run.workspace, 'worktrees', 'fixer'));
-    assert.ok(runner.calls[1].denyWrite.includes(join(run.workspace, 'worktrees', 'fixer', '.git')));
+    // In a fresh copy of the maker's commit (not its folder), in the sandbox's rules: never the
+    // copy's .git pointer or the run's repository.
+    const copy = join(run.workspace, 'suite', 'fixer');
+    assert.equal(runner.calls[1].cwd, copy);
+    assert.ok(runner.calls[1].denyWrite.includes(join(copy, '.git')));
+    assert.ok(runner.calls[1].denyWrite.includes(join(run.workspace, 'main')));
+    assert.equal(existsSync(copy), false, 'the copy is gone afterwards');
     const rec = t.store.eventsOfType(run.id, 'suite.run').map((e) => e.data);
     assert.deepEqual(rec.map((r) => [r.by, r.outcome, r.taskId]), [['orchez', 'failed', 'T1']]);
     const line = t.store.eventsOfType(run.id, 'suite.run').map((e) => describeEvent(e))[0];
@@ -426,6 +430,40 @@ test('a review that ran only `ls` and says it executed the work doesn’t make t
     assert.equal(run.status, 'done', run.statusNote ?? '');
     assert.equal(prompts(p, /## Your turn: T2/).length, 1, 'the final check ran');
     assert.equal(runReport(t.store, run.id).verified.find((v) => v.taskId === 'T2')?.coveredBy, undefined);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('files git ignores in the maker’s folder: its own run isn’t evidence for the commit, and Orchez’s run never sees them', async () => {
+  // The maker builds into an ignored folder and runs the tests, which could be reading that build.
+  const building: Turn = (req) => {
+    const r = fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })(req);
+    writeFileSync(join(req.cwd!, '.gitignore'), 'build/\n');
+    mkdirSync(join(req.cwd!, 'build'), { recursive: true });
+    writeFileSync(join(req.cwd!, 'build', 'gen.py'), 'stale = True\n');
+    // Caches the tests leave are fine: Orchez knows them.
+    mkdirSync(join(req.cwd!, 'src', '__pycache__'), { recursive: true });
+    writeFileSync(join(req.cwd!, 'src', '__pycache__', 'app.cpython-312.pyc'), 'x');
+    return r;
+  };
+  const seen: boolean[] = [];
+  const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
+  const run0 = runner.run.bind(runner);
+  runner.run = async (req) => {
+    seen.push(existsSync(join(req.cwd, 'build', 'gen.py')));
+    return run0(req);
+  };
+  const p = new Scripted({ fix: [building], review: [review('approve', { steps: [] })] });
+  const t = await setupLean(p, runner);
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    const recs = t.store.eventsOfType(run.id, 'suite.run').map((e) => e.data);
+    assert.deepEqual(recs.map((r) => r.by), ['orchez'], 'only Orchez’s run counts');
+    assert.deepEqual(seen, [false, false], 'neither of Orchez’s runs had the build folder');
+    const said = t.store.eventsOfType(run.id, 'turn.activity').map((e) => String(e.data.summary));
+    assert.ok(said.some((x) => /Fixer’s run of `python3 -m pytest` isn’t counted for the commit: its folder has files git ignores \(build\/\)/.test(x)), said.join('\n'));
   } finally {
     await t.cleanup();
   }

@@ -292,6 +292,35 @@ export class Workspace {
     await git(this.repo, ['worktree', 'prune'], { allowFail: true });
   }
 
+  /**
+   * A throwaway checkout of `rev` at `dir`, detached, so something can run on exactly that commit
+   * and nothing else: no ignored files, no leftovers. One left by a crash is replaced.
+   */
+  async addDetached(dir: string, rev: string) {
+    await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+    if (existsSync(dir)) await git(this.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dirname(dir), { recursive: true });
+    await git(this.repo, ['worktree', 'add', '-q', '--detach', dir, rev]);
+  }
+
+  async removeDetached(dir: string) {
+    if (existsSync(this.repo)) await git(this.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * What is in an agent's folder besides its commit: files git ignores there, other than the ones
+   * Orchez itself keeps out (the linked environments, test caches; the run's info/exclude) and
+   * `alsoFine`. A folder is listed once (`build/`). Call it right after `commitAll`, when every
+   * file that isn't ignored is committed.
+   */
+  async ignoredExtras(agentId: string, alsoFine: string[] = []): Promise<string[]> {
+    const ours = join(this.repo, '.git', 'info', 'exclude');
+    const r = await this.wtGit(agentId, ['ls-files', '--others', '--directory', '--no-empty-directory', ...(existsSync(ours) ? [`--exclude-from=${ours}`] : []), ...alsoFine.map((p) => `--exclude=${p}`)]);
+    return r.stdout.split('\n').filter(Boolean);
+  }
+
   async head(ref = 'main'): Promise<string> {
     return (await git(this.repo, ['rev-parse', ref])).stdout.trim();
   }
