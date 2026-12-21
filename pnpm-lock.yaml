@@ -80,7 +80,7 @@ importers:
         version: 1.0.0-alpha.6
       vite:
         specifier: ^8.4.4
-        version: 8.4.4(@types/node@22.20.8)(esbuild@0.28.2)(tsx@4.23.16)
+        version: 8.4.4(@types/node@26.6.12)(esbuild@0.28.2)(tsx@4.23.16)
 
   apps/web:
     dependencies:
