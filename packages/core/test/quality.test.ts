@@ -682,3 +682,44 @@ test('proofState: tests that can only error on the starting code prove nothing',
   assert.equal(proofState({ ...base, counts: { passed: 3, failed: 1, errors: 0, skipped: 0 } }), 'proven');
   assert.equal(proofState({ ...base, counts: { passed: 3, failed: 0, errors: 0, skipped: 0 } }), 'unproven');
 });
+
+test('proven tests: a test that only fails on an older Python is tried on the oldest one Orchez prepared, and a file that can’t be collected doesn’t hide the rest', async () => {
+  const seen: { command: string; allowRead: string[] }[] = [];
+  const runner: SuiteRunner = {
+    async run(req) {
+      seen.push({ command: req.command, allowRead: req.allowRead });
+      const old = req.command.startsWith('/tc/bin/python3.8 ');
+      if (req.command.includes('tests/test_greeting.py')) return old ? { ok: false, output: 'FAILED tests/test_greeting.py::test_greeting - ImportError\n1 failed in 0.01s\n', timedOut: false, ms: 5 } : { ok: true, output: '1 passed in 0.01s\n', timedOut: false, ms: 5 };
+      return { ok: true, output: '2 passed in 0.01s\n', timedOut: false, ms: 5 };
+    },
+  };
+  const agent = new Scripted({ review: [], check: [] }, 'def test_greeting():\n    assert True\n');
+  const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
+  const store = new Store(join(home, 'state.db'));
+  const engine = new Engine({ store, providers: new ProviderRegistry([agent]), home, pollMs: 20, renderer: null, projectRoots: [tmpdir()], suiteRunner: runner, provisionToolchain: async () => ({ bin: '/tc/bin', readPaths: ['/tc'], pythons: [{ version: '3.8', packages: true }, { version: '3.12', packages: true }], tools: [], srcLayout: false, notes: [], ms: 1 }) });
+  const p = await project();
+  writeFileSync(join(p.dir, 'pyproject.toml'), '[project]\nname = "app"\nrequires-python = ">=3.8"\n');
+  await git(p.dir, ['add', '-A']);
+  await git(p.dir, ['commit', '-q', '-m', 'py']);
+  try {
+    const run = await engine.createRun({ task: 'Say hello', providerId: 'scripted', project: p.dir });
+    await engine.start(run.id);
+    await engine.waitForLoop(run.id);
+    const tries = seen.filter((s) => s.command.includes('tests/test_greeting.py'));
+    assert.equal(tries.length, 2);
+    assert.match(tries[0].command, /^python3 -m pytest -p no:cacheprovider --continue-on-collection-errors /);
+    assert.match(tries[1].command, /^\/tc\/bin\/python3\.8 -m pytest /);
+    assert.ok(tries[1].allowRead.includes('/tc'));
+    const proof = store.eventsOfType(run.id, 'tests.proof')[0].data as unknown as TestProof;
+    assert.equal(proofState(proof), 'proven');
+    assert.equal(proof.python, '3.8');
+    const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
+    assert.match(review.prompt, /1 test failed there on Python 3\.8 \(they pass on the project's own Python/);
+    assert.deepEqual(runReport(store, run.id).notes.filter((n) => n.kind === 'proof'), []);
+  } finally {
+    await engine.shutdown();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    p.done();
+  }
+});

@@ -423,6 +423,11 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           timeoutMs: Math.min(300_000, Math.max(60_000, (baseline?.ms ?? 0) * 2)),
           signal,
           lock: (fn) => ctx.gitLock.run(fn),
+          older: (() => {
+            const tc = toolchainOf(store, runId);
+            const v = tc?.bin ? tc.pythons.find((p) => p.packages)?.version : undefined;
+            return tc?.bin && v ? { version: v, python: join(tc.bin, `python${v}`), readPaths: tc.readPaths } : null;
+          })(),
         }).catch(() => null);
         if (!owns()) throw new LeaseLost();
         if (proof) emit(runId, 'tests.proof', { ...proof, by: 'orchez' } as unknown as Record<string, unknown>, ref);

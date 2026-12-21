@@ -23,6 +23,8 @@ export interface TestProof {
   failing: string[];
   /** Nothing ran (with why): no proof either way. */
   why?: string;
+  /** The Python they failed on, when it wasn't the project's own but an older one Orchez prepared. */
+  python?: string;
   ms: number;
   at: number;
 }
@@ -53,6 +55,11 @@ export async function proveTests(opts: {
   signal?: AbortSignal;
   /** Serialises git work on the run's repository. */
   lock: <T>(fn: () => Promise<T>) => Promise<T>;
+  /**
+   * An older Python to try them on too, when they pass on the project's own: a change for old
+   * versions is only shown there (Orchez's prepared launcher, and the folders it needs to read).
+   */
+  older?: { version: string; python: string; readPaths: string[] } | null;
 }): Promise<TestProof | null> {
   const { repo, project, commit } = opts;
   if (!provesWithPytest(project.testCommand)) return null;
@@ -72,21 +79,32 @@ export async function proveTests(opts: {
       await git(dir, ['checkout', '-q', commit, '--', ...files]);
     });
     linkEnvs(dir, project.envs);
-    const res = await opts.runner.run({
-      command: `${project.testCommand} -p no:cacheprovider ${files.map(shellQuote).join(' ')}`,
-      cwd: dir,
-      tmp,
-      allowRead: [...new Set(project.envs.flatMap((e) => e.readPaths))],
-      denyRead: opts.denyRead,
-      denyWrite: [join(dir, '.git'), repo],
-      denyPorts: opts.denyPorts,
-      timeoutMs: opts.timeoutMs,
-      signal: opts.signal,
-    });
+    // One file that can't even be collected there must not hide what the others show.
+    const args = `-p no:cacheprovider --continue-on-collection-errors ${files.map(shellQuote).join(' ')}`;
+    const attempt = async (command: string, readPaths: string[]): Promise<TestProof> => {
+      const res = await opts.runner.run({
+        command,
+        cwd: dir,
+        tmp,
+        allowRead: [...new Set([...project.envs.flatMap((e) => e.readPaths), ...readPaths])],
+        denyRead: opts.denyRead,
+        denyWrite: [join(dir, '.git'), repo],
+        denyPorts: opts.denyPorts,
+        timeoutMs: opts.timeoutMs,
+        signal: opts.signal,
+      });
+      const parsed = parseTestOutput(res.output);
+      if (!parsed) return { files, commit, counts: null, failing: [], why: res.timedOut ? 'it took too long' : 'pytest printed no summary', ms: Date.now() - started, at: Date.now() };
+      return { files, commit, counts: parsed.counts, failing: parsed.failing, ms: Date.now() - started, at: Date.now() };
+    };
+    const own = await attempt(`${project.testCommand} ${args}`, []);
     if (opts.signal?.aborted) return null;
-    const parsed = parseTestOutput(res.output);
-    if (!parsed) return { files, commit, counts: null, failing: [], why: res.timedOut ? 'it took too long' : 'pytest printed no summary', ms: Date.now() - started, at: Date.now() };
-    return { files, commit, counts: parsed.counts, failing: parsed.failing, ms: Date.now() - started, at: Date.now() };
+    if (proofState(own) !== 'proven' && opts.older) {
+      const old = await attempt(`${shellQuote(opts.older.python)} -m pytest ${args}`, opts.older.readPaths);
+      if (opts.signal?.aborted) return null;
+      if (proofState(old) === 'proven') return { ...old, python: opts.older.version };
+    }
+    return own;
   } catch (err) {
     return { files, commit, counts: null, failing: [], why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, ms: Date.now() - started, at: Date.now() };
   } finally {
@@ -113,7 +131,7 @@ export function proofBriefing(p: TestProof): string {
   const state = proofState(p);
   if (state === 'proven') {
     const n = p.counts!.failed;
-    lines.push(`- ${n} test${n === 1 ? '' : 's'} failed there${p.failing.length ? `: ${p.failing.slice(0, 8).join(', ')}${p.failing.length > 8 ? '…' : ''}` : ''}. Those catch what the change fixes.`);
+    lines.push(`- ${n} test${n === 1 ? '' : 's'} failed there${p.python ? ` on Python ${p.python} (they pass on the project's own Python, so they guard what the change does for older versions)` : ''}${p.failing.length ? `: ${p.failing.slice(0, 8).join(', ')}${p.failing.length > 8 ? '…' : ''}` : ''}. Those catch what the change fixes.`);
     if (p.counts!.errors) lines.push(`- ${p.counts!.errors} couldn't run there at all (an import or a fixture the change adds): that shows nothing either way.`);
     if ((p.counts!.passed ?? 0) > 0) lines.push(`- ${p.counts!.passed} passed there too. That's fine for tests that guard what already worked; a test meant to show the fix that passes without it proves nothing.`);
   } else if (state === 'unproven') {
