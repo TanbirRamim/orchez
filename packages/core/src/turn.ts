@@ -293,10 +293,6 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     if (signal.aborted) throw new ProviderError('Stopped', provider.id);
 
     const report = parseReport(result.text);
-    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given', reusable }) : null;
-    if (claim?.downgraded) {
-      emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
-    }
     if (!report.wellFormed) {
       emit(runId, 'run.warning', { message: `${agent.name} did not send a readable report; treating the turn as unfinished.` }, ref);
     }
@@ -308,10 +304,12 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     // hands over: the tree of the commit made from its folder.
     const suiteStep = testCommand && result.steps ? finalSuiteStep(result.steps, testCommand, wt) : null;
     let suiteRun: SuiteRecord | null = null;
+    let endTree: string | null = null;
     const merge = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
       const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
       await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
+      endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
       if (suiteStep && testCommand) {
         const branch = ws.branch(agent.id);
         suiteRun = {
@@ -327,6 +325,12 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return ws.integrate(agent.id);
     });
     if (suiteRun) emit(runId, 'suite.run', suiteRun as unknown as Record<string, unknown>, ref);
+    // A recorded run stands in for running the work only if this turn left the code exactly as it
+    // found it: a check that changed it (with Edit, say) checked other code than the run did.
+    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given', reusable: startTree && endTree === startTree ? reusable : null }) : null;
+    if (claim?.downgraded) {
+      emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
+    }
     // A maker handed work over without a run of the whole suite on it: Orchez runs it once, on
     // exactly that code, so the review can rely on it instead of running everything itself.
     if (testCommand && pick.kind !== 'review' && task.kind === 'work' && report.status === 'done' && !merge.conflicts.length && !merge.markers.length && !signal.aborted) {

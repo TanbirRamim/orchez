@@ -384,6 +384,31 @@ test('Orchez’s run shows a new failure: the review is told which test, and not
   }
 });
 
+test('a review that edits the code can’t lean on a run of the code it started from', async () => {
+  // Orchez ran the suite on the maker's commit; the reviewer then changes the code with its Edit
+  // tool, runs nothing, and says it "executed" the work.
+  const editingReview: Turn = (req) => {
+    writeFileSync(join(req.cwd!, 'src', 'app.py'), 'print("tweaked by the review")\n');
+    return { ...review('approve')(req), steps: [{ tool: 'Edit' }], commandsRun: 0 };
+  };
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const p = new Scripted({ fix: [fixTurn()], review: [editingReview], check: [check] });
+  const t = await setupLean(p, new FakeRunner({}, { ok: false, output: PASS_WITH_OLD }));
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    const report = runReport(t.store, run.id);
+    assert.equal(report.verified.find((v) => v.taskId === 'T1'), undefined, 'the review counts as reading only');
+    const t1 = report.notVerified.find((v) => v.taskId === 'T1')!;
+    assert.equal(t1.reused, undefined);
+    assert.match(t1.downgraded ?? '', /ran no command/);
+    // And so the final check wasn't skipped.
+    assert.equal(prompts(p, /## Your turn: T2/).length, 1);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
   const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });
