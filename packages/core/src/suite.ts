@@ -77,22 +77,40 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
     const failing = ids(/^(?:FAILED|ERROR) ([^\s-].*?)(?: - .*)?$/);
     return { counts, failing, complete: failing.length >= counts.failed + counts.errors };
   }
-  // vitest: "Tests  2 failed | 10 passed (12)"
+  // vitest: "Tests  2 failed | 10 passed (12)". Each failing test is listed twice, as "× name" under
+  // its file and as "FAIL  file > name" in the summary; only the summary has the file, so only it counts.
   const vi = lines.find((l) => /^\s*Tests\s+(?:\d+ \w+(?: \| )?)+\s*\(\d+\)/.test(l));
   if (vi) {
     const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(vi)?.[1]);
-    const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
-    const failing = ids(/^\s*(?:FAIL|×)\s+(.+?)(?:\s+\d+ms)?$/);
-    return { counts, failing, complete: failing.length >= counts.failed };
+    const errLine = lines.find((l) => /^\s*Errors\s+\d+ errors?/.test(l));
+    const counts = { passed: get('passed'), failed: get('failed'), errors: n(/\d+/.exec(errLine ?? '')?.[0]), skipped: get('skipped') };
+    const failing = ids(/^\s*FAIL\s+(.+? > .+?)(?:\s+\d+ms)?$/);
+    // "FAIL  file [ file ]": a test file that didn't load; its tests are in no count.
+    const brokenFile = lines.some((l) => /^\s*FAIL\s+\S.*\[ .+ \]\s*$/.test(l));
+    return { counts, failing, complete: !brokenFile && !counts.errors && failing.length === counts.failed };
   }
-  // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total"
+  // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total". "● name" heads each failure, under
+  // the "FAIL file" it is in; "● Console" heads what a file logged, and isn't a test.
   const je = lines.find((l) => /^Tests:\s+.*\d+ total/.test(l));
   if (je) {
     const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(je)?.[1]);
     const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
-    const failing = ids(/^\s*● (.+)$/);
-    // A test file that didn't even load has no test names: its failures can't be told apart.
-    return { counts, failing, complete: failing.length >= counts.failed && !failing.includes('Test suite failed to run') };
+    const found = new Set<string>();
+    let file = '';
+    let brokenFile = false;
+    for (const l of lines) {
+      const head = /^(?:FAIL|PASS)\s+(\S+)/.exec(l);
+      if (head) file = head[1].replace(/^\.\//, '');
+      const m = /^\s*● (.+)$/.exec(l);
+      if (!m) continue;
+      const name = m[1].trim();
+      if (name === 'Console') continue;
+      // A test file that didn't even load has no test names: its failures can't be told apart.
+      if (name === 'Test suite failed to run') brokenFile = true;
+      else found.add(file ? `${file} › ${name}` : name);
+    }
+    const failing = [...found];
+    return { counts, failing, complete: !brokenFile && failing.length === counts.failed };
   }
   // node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
   const nodePass = lines.find((l) => /^[#ℹ] pass \d+/.test(l));
@@ -172,6 +190,9 @@ export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): Suit
   const before = new Set(baseline.failing);
   const newFailures = run.failing.filter((f) => !before.has(f));
   const known = run.failing.filter((f) => before.has(f));
+  // More failures counted than were named as old ones: one of the others could be new, whatever
+  // the parsed list says (a runner printing a test twice, or a name lost in cut-off output).
+  if (!newFailures.length && run.counts && run.counts.failed + run.counts.errors > known.length) return { state: 'unknown', newFailures: [], known: [] };
   return { state: newFailures.length ? 'new-failures' : 'known-failures', newFailures, known };
 }
 

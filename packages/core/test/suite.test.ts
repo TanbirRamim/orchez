@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
@@ -173,6 +173,38 @@ test('a broken build or test file next to old failures is never "only old failur
   const jest = suiteOutcome('  ● Test suite failed to run\n\n  ● old › fails\n\nTests:       1 failed, 9 passed, 10 total\n', false);
   assert.equal(jest.complete, false);
   assert.equal(judgeSuite({ ...rec({}), ...jest }, rec({ outcome: 'failed', failing: ['Test suite failed to run', 'old › fails'] })).state, 'unknown');
+});
+
+// Real output of vitest 3 and jest 29 (colours and all) on three failing tests, one of them in a
+// describe block that also logs; the "broken-file" runs add a test file that doesn't load.
+const runnerOutput = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'runners', `${name}.txt`), 'utf8');
+
+test('vitest: each failing test once, by file and name, and a test file that did not load means the list is not complete', () => {
+  const v = parseTestOutput(runnerOutput('vitest'))!;
+  assert.deepEqual(v.counts, { passed: 2, failed: 3, errors: 0, skipped: 0 });
+  assert.deepEqual(v.failing, ['a.test.js > sum > adds', 'a.test.js > old one', 'b.test.js > b fails']);
+  assert.equal(v.complete, true);
+  const broken = parseTestOutput(runnerOutput('vitest-broken-file'))!;
+  assert.deepEqual(broken.failing, v.failing);
+  assert.equal(broken.complete, false, 'c.test.js never ran: its tests are not in the count');
+});
+
+test('jest: each failing test once, by file and name, never its console output', () => {
+  const j = parseTestOutput(runnerOutput('jest'))!;
+  assert.deepEqual(j.counts, { passed: 2, failed: 3, errors: 0, skipped: 0 });
+  assert.deepEqual(j.failing.sort(), ['a.test.cjs › old one', 'a.test.cjs › sum › adds', 'b.test.cjs › b fails']);
+  assert.equal(j.complete, true);
+  const broken = parseTestOutput(runnerOutput('jest-broken-file'))!;
+  assert.equal(broken.complete, false);
+  assert.ok(!broken.failing.some((f) => /Console/.test(f)));
+});
+
+test('more failures counted than named are never "only old failures"', () => {
+  // Three failed; the two that were named failed before too, the third could be anything.
+  const run = rec({ outcome: 'failed', failing: ['t::old', 't::older'], complete: true, counts: { passed: 7, failed: 3, errors: 0, skipped: 0 } });
+  const before = rec({ by: 'orchez', outcome: 'failed', failing: ['t::old', 't::older'], counts: { passed: 8, failed: 2, errors: 0, skipped: 0 } });
+  assert.equal(judgeSuite(run, before).state, 'unknown');
+  assert.equal(judgeSuite({ ...run, counts: { passed: 8, failed: 2, errors: 0, skipped: 0 } }, before).state, 'known-failures');
 });
 
 const darwin = process.platform === 'darwin' && !!defaultSuiteRunner();

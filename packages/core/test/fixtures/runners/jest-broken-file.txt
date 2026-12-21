@@ -1,0 +1,84 @@
+FAIL ./b.test.cjs
+  ● Console
+
+    console.warn
+      w
+
+    [0m [90m 1 |[39m test([32m'b ok'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m
+    [31m[1m>[22m[39m[90m 2 |[39m test([32m'b fails'[39m[33m,[39m () [33m=>[39m { console[33m.[39mwarn([32m'w'[39m)[33m;[39m expect([35m1[39m)[33m.[39mtoBe([35m2[39m)[33m;[39m })[33m;[39m
+     [90m   |[39m                                 [31m[1m^[22m[39m
+     [90m 3 |[39m[0m
+
+      at Object.<anonymous> (b.test.cjs:2:33)
+
+  ● b fails
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 2
+    Received: 1
+
+    [0m [90m 1 |[39m test([32m'b ok'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m
+    [31m[1m>[22m[39m[90m 2 |[39m test([32m'b fails'[39m[33m,[39m () [33m=>[39m { console[33m.[39mwarn([32m'w'[39m)[33m;[39m expect([35m1[39m)[33m.[39mtoBe([35m2[39m)[33m;[39m })[33m;[39m
+     [90m   |[39m                                                      [31m[1m^[22m[39m
+     [90m 3 |[39m[0m
+
+      at Object.<anonymous> (b.test.cjs:2:54)
+
+FAIL ./a.test.cjs
+  ● Console
+
+    console.log
+      noise
+
+      at Object.<anonymous> (a.test.cjs:2:32)
+
+  ● sum › adds
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 3
+    Received: 2
+
+    [0m [90m 1 |[39m describe([32m'sum'[39m[33m,[39m () [33m=>[39m {
+    [31m[1m>[22m[39m[90m 2 |[39m   test([32m'adds'[39m[33m,[39m () [33m=>[39m { console[33m.[39mlog([32m'noise'[39m)[33m;[39m expect([35m1[39m [33m+[39m [35m1[39m)[33m.[39mtoBe([35m3[39m)[33m;[39m })[33m;[39m
+     [90m   |[39m                                                            [31m[1m^[22m[39m
+     [90m 3 |[39m   test([32m'subtracts'[39m[33m,[39m () [33m=>[39m expect([35m1[39m [33m-[39m [35m1[39m)[33m.[39mtoBe([35m0[39m))[33m;[39m
+     [90m 4 |[39m })[33m;[39m
+     [90m 5 |[39m test([32m'old one'[39m[33m,[39m () [33m=>[39m expect([35m2[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m[0m
+
+      at Object.<anonymous> (a.test.cjs:2:60)
+
+  ● old one
+
+    expect(received).toBe(expected) // Object.is equality
+
+    Expected: 1
+    Received: 2
+
+    [0m [90m 3 |[39m   test([32m'subtracts'[39m[33m,[39m () [33m=>[39m expect([35m1[39m [33m-[39m [35m1[39m)[33m.[39mtoBe([35m0[39m))[33m;[39m
+     [90m 4 |[39m })[33m;[39m
+    [31m[1m>[22m[39m[90m 5 |[39m test([32m'old one'[39m[33m,[39m () [33m=>[39m expect([35m2[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m
+     [90m   |[39m                                 [31m[1m^[22m[39m
+     [90m 6 |[39m[0m
+
+      at Object.<anonymous> (a.test.cjs:5:33)
+
+FAIL ./c.test.cjs
+  ● Test suite failed to run
+
+    Cannot find module './nope' from 'c.test.cjs'
+
+    [0m[31m[1m>[22m[39m[90m 1 |[39m require([32m'./nope'[39m)[33m;[39m
+     [90m   |[39m                                       [31m[1m^[22m[39m
+     [90m 2 |[39m test([32m'never'[39m[33m,[39m () [33m=>[39m {})[33m;[39m
+     [90m 3 |[39m[0m
+
+      at Resolver._throwModNotFoundError (../node_modules/jest-resolve/build/resolver.js:427:11)
+      at Object.<anonymous> (c.test.cjs:1:103)
+
+Test Suites: 3 failed, 3 total
+Tests:       3 failed, 2 passed, 5 total
+Snapshots:   0 total
+Time:        0.131 s, estimated 1 s
+Ran all test suites.
