@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
-import { api, type CheckedTask, type ResultFile, type ResultFilePreview, type RunCheckReport } from './api.ts';
+import { api, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunUsage } from './api.ts';
 import type { Toast } from './hooks.ts';
 import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
 import { ProjectResult, UsageLine } from './ProjectResult.tsx';
@@ -29,27 +29,35 @@ const METHOD: Record<CheckedTask['method'], string> = {
 export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; agents: Agent[]; lastSeq: number; toast: Toast; onOpen: () => void }) {
   const [files, setFiles] = useState<ResultFile[] | null>(null);
   const [report, setReport] = useState<RunCheckReport | null>(null);
+  const [usage, setUsage] = useState<RunUsage | null>(null);
+  const [changes, setChanges] = useState<ProjectChanges | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [preview, setPreview] = useState<ResultFilePreview | null>(null);
   const [opening, setOpening] = useState(false);
-  const path = `${run.workspace}/main`;
+  // In the separator the run's folder already uses: C:\...\run\main on Windows.
+  const path = `${run.workspace}${/^[A-Za-z]:\\|^\\\\/.test(run.workspace) ? '\\' : '/'}main`;
 
-  // Reload as the team merges work (lastSeq moves with every event). The files and the report
-  // are shown together: the report's card sits above the list, and arriving second it pushed
-  // the list down under the pointer.
+  // Reload as the team merges work (lastSeq moves with every event). The files, the report and
+  // the cost line are shown together: the report's card and the cost line sit above the list,
+  // and arriving after it they pushed the list down under the pointer.
   useEffect(() => {
     if (run.status === 'planning') return;
     let live = true;
     const t = window.setTimeout(() => {
-      // A run in the person's project shows its changes instead (ProjectResult), so no file list.
+      // A run in the person's project shows only its changes (ProjectResult) instead of the files.
       const files = run.project ? Promise.resolve(null) : api.resultFiles(run.id);
-      void Promise.allSettled([files, api.report(run.id)]).then(([f, r]) => {
+      const changed = run.project ? api.changes(run.id) : Promise.resolve(null);
+      void Promise.allSettled([files, changed, api.report(run.id), api.usage(run.id)]).then(([f, c, r, u]) => {
         if (!live) return;
         if (f.status === 'fulfilled') {
           if (f.value) setFiles(f.value);
         } else toast((f.reason as Error).message, 'error');
-        // A failed report leaves the last card; the files still show and the next event retries.
+        if (c.status === 'fulfilled') {
+          if (c.value) setChanges(c.value);
+        } else toast((c.reason as Error).message, 'error');
+        // A failed report or cost leaves the last one; the files still show and the next event retries.
         if (r.status === 'fulfilled') setReport(r.value);
+        if (u.status === 'fulfilled') setUsage(u.value);
       });
     }, 150);
     return () => {
@@ -140,9 +148,9 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
         </div>
       </div>
       {report && <CheckCard run={run} agents={agents} report={report} />}
-      <UsageLine run={run} agents={agents} lastSeq={lastSeq} />
+      <UsageLine usage={usage} agents={agents} />
       {run.project ? (
-        <ProjectResult run={run} lastSeq={lastSeq} toast={toast} />
+        <ProjectResult run={run} changes={changes} onChanges={setChanges} toast={toast} />
       ) : files === null ? (
         <div className="files" aria-hidden>
           <div className="file-list">

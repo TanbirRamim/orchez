@@ -885,6 +885,40 @@ test('the file list does not move when the check report arrives after it', { ski
   assert.equal(before, null, `the list was drawn at ${before} before the report came in, then moved to ${after}`);
 });
 
+test('the cost line arrives with the files: neither the plain file list nor a project’s changed files move under the pointer', { skip }, async () => {
+  const { git } = await import('@orchez/core');
+  const proj = mkdtempSync(join(tmpdir(), 'orchez-ui-still-'));
+  try {
+    writeFileSync(join(proj, 'README.md'), '# Still\n');
+    await git(proj, ['init', '-q', '-b', 'main']);
+    await git(proj, ['add', '-A']);
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    const plain = await draftRun('mock', 2);
+    const inProject = await daemon.engine.createRun({ task: 'Add a notes section', providerId: 'mock', teamSize: 2, project: proj });
+    for (const [run, list, listing] of [
+      [plain, '.file-list button', '/files'],
+      [inProject, '.files.changes .file-list button', '/changes'],
+    ] as const) {
+      await daemon.engine.start(run.id);
+      await daemon.engine.waitForLoop(run.id);
+      await page.goto(`${base()}/#/run/${run.id}`);
+      await page.until(`!!document.querySelector('.app')`, 'the run');
+      await fault([{ method: 'GET', path: '/usage$', hold: true }]);
+      await page.click('Result');
+      await page.until(`window.__held.length > 0 && window.__calls.some((c) => c.endsWith('${listing}'))`, 'both requests');
+      await sleep(600); // the list has long arrived
+      const firstFile = `document.querySelector(${JSON.stringify(list)})?.getBoundingClientRect().top ?? null`;
+      const before = await page.eval<number | null>(firstFile);
+      await unfault();
+      await page.until(`!!document.querySelector('.usage')`, 'the cost line');
+      const after = await page.until<number>(firstFile, 'the file list');
+      assert.equal(before, null, `${listing}: the list was drawn at ${before} before the cost line came in, then moved to ${after}`);
+    }
+  } finally {
+    rmSync(proj, { recursive: true, force: true });
+  }
+});
+
 test('when the check report fails, the files still show', { skip }, async () => {
   const run = await draftRun('mock', 2);
   await daemon.engine.start(run.id);

@@ -16,29 +16,14 @@ function copyText(text: string, what: string, toast: Toast) {
 
 /**
  * The result of a run in the person's own project: where the work went back (a branch), how to
- * take it, and only the files the team changed, each with its diff.
+ * take it, and only the files the team changed, each with its diff. The changes are loaded by
+ * ResultView, with everything above them, so the list is drawn once in its place.
  */
-export function ProjectResult({ run, lastSeq, toast }: { run: Run; lastSeq: number; toast: Toast }) {
+export function ProjectResult({ run, changes, onChanges, toast }: { run: Run; changes: ProjectChanges | null; onChanges: (c: ProjectChanges) => void; toast: Toast }) {
   const project = run.project!;
-  const [changes, setChanges] = useState<ProjectChanges | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
   const [diff, setDiff] = useState<FileDiff | null>(null);
   const [making, setMaking] = useState(false);
-
-  useEffect(() => {
-    if (run.status === 'planning') return;
-    let live = true;
-    const t = window.setTimeout(() => {
-      api.changes(run.id).then(
-        (c) => live && setChanges(c),
-        (e: Error) => live && toast(e.message, 'error'),
-      );
-    }, 150);
-    return () => {
-      live = false;
-      window.clearTimeout(t);
-    };
-  }, [run.id, run.status, lastSeq, toast]);
 
   // The first changed file opens by itself; a file that is no longer changed closes.
   const files = changes?.files ?? null;
@@ -72,7 +57,7 @@ export function ProjectResult({ run, lastSeq, toast }: { run: Run; lastSeq: numb
     try {
       const r = await api.handBack(run.id);
       toast(r.handback ? `Branch ${r.handback.branch} is ready` : 'Nothing has changed yet, so there is no branch');
-      setChanges(await api.changes(run.id));
+      onChanges(await api.changes(run.id));
     } catch (e) {
       toast((e as Error).message, 'error');
     } finally {
@@ -272,22 +257,11 @@ const minutes = (ms: number) => {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 };
 
-/** What the run used: total cost (planning included), turns, tokens and the cost per agent. */
-export function UsageLine({ run, agents, lastSeq }: { run: Run; agents: Agent[]; lastSeq: number }) {
-  const [u, setU] = useState<RunUsage | null>(null);
-  useEffect(() => {
-    let live = true;
-    const t = window.setTimeout(() => {
-      api.usage(run.id).then(
-        (r) => live && setU(r),
-        () => undefined,
-      );
-    }, 200);
-    return () => {
-      live = false;
-      window.clearTimeout(t);
-    };
-  }, [run.id, lastSeq]);
+/**
+ * What the run used: total cost (planning included), turns, tokens and the cost per agent.
+ * ResultView loads it together with the files below it, so it never pushes them down.
+ */
+export function UsageLine({ usage: u, agents }: { usage: RunUsage | null; agents: Agent[] }) {
   if (!u || (u.turns === 0 && u.planning.costUsd === null)) return null;
   const name = (id: string) => agents.find((a) => a.id === id)?.name ?? id;
   const meaning = u.billing === 'subscription-cli' ? 'API-equivalent, your plan covers it' : u.billing === 'api-key' ? 'billed to your API key' : u.billing === 'none' ? 'demo, no AI used' : u.billing === 'local' ? 'on this computer' : null;
