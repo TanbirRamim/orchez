@@ -55,6 +55,14 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
       return { ...base, who: null, text: 'Picked the run back up after a restart', tone: 'warning' };
     case 'run.warning':
       return { ...base, text: s(d.message), tone: 'warning' };
+    case 'toolchain.ready': {
+      const pythons = Array.isArray(d.pythons) ? (d.pythons as { version: string }[]).map((p) => p.version) : [];
+      const tools = Array.isArray(d.tools) ? (d.tools as string[]) : [];
+      const notes = Array.isArray(d.notes) ? d.notes.length : 0;
+      if (!pythons.length) return { ...base, who: null, text: notes ? `Couldn't prepare the project's Python versions: ${s((d.notes as unknown[])[0])}` : 'No Python versions to prepare', tone: 'warning' };
+      const list = pythons.length > 2 ? `${pythons[0]}–${pythons[pythons.length - 1]}` : pythons.join(' and ');
+      return { ...base, who: null, text: `Prepared Python ${list}${tools.length ? ` and ${tools.join(', ')}` : ''} for the team${notes ? ` (${notes} note${notes === 1 ? '' : 's'})` : ''}`, tone: notes ? 'warning' : 'neutral', minor: !notes };
+    }
     case 'run.handback':
       return { ...base, text: `Handed the work back as the branch ${s(d.branch)} in your project (${d.files} changed file${d.files === 1 ? '' : 's'})`, tone: 'success' };
     case 'agent.added':

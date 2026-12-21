@@ -18,7 +18,8 @@ import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
 import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.ts';
 import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
-import { suiteBaseline, suiteRecords } from './report.ts';
+import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
+import { toolchainRules } from './toolchains.ts';
 
 export interface TurnContext {
   store: Store;
@@ -37,6 +38,8 @@ export interface TurnContext {
   suiteRunner?: SuiteRunner | null;
   /** Ports Orchez's test runs must not reach (the daemon's, its page servers', Chrome's DevTools). */
   closedPorts?: () => number[];
+  /** While Orchez is still preparing the run's interpreters and checkers: settles when it's done. */
+  toolchainPending?: (runId: string) => Promise<void> | undefined;
 }
 
 /** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
@@ -176,7 +179,16 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const verifying = pick.kind === 'review' || task.kind === 'check';
     const verify = verifying && run.settings.verify;
     const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: run.settings.verify });
-    const readOnly = [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))];
+    // The Python versions and checkers the project declares: a turn that can run code waits until they are ready.
+    const pending = code !== 'none' ? ctx.toolchainPending?.(runId) : undefined;
+    if (pending) {
+      emit(runId, 'turn.activity', { kind: 'status', summary: 'Waiting for Orchez to finish preparing the project’s Python versions' }, ref);
+      await Promise.race([pending, new Promise<void>((res) => signal.addEventListener('abort', () => res(), { once: true }))]);
+      if (signal.aborted) throw new ProviderError('Stopped', provider.id);
+    }
+    const toolchain = code !== 'none' ? toolchainOf(store, runId) : null;
+    const toolRules = toolchain ? toolchainRules(toolchain) : null;
+    const readOnly = [...new Set([...(run.project?.envs ?? []).flatMap((e) => e.readPaths), ...(toolRules ? toolchain!.readPaths : [])])];
     const sandbox = run.settings.verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id, readOnly) : undefined;
     // A project's installed dependencies aren't in git, so a sandboxed worktree gets links to
     // them, which the sandbox lets it read but not change. Without that sandbox an install
@@ -272,13 +284,14 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           verifying,
           acceptance: verifying && run.acceptance.length > 0,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}${toolRules ? `\n\n${toolRules}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
         maxSteps: run.settings.agentMaxSteps,
         allowShell: run.settings.allowShell,
         sandbox,
+        ...(toolRules && toolchain?.bin ? { path: [toolchain.bin] } : {}),
         signal,
         onActivity: (a) => emit(runId, 'turn.activity', { ...a }, ref),
         onSpawn: (p) => {

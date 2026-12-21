@@ -212,7 +212,8 @@ export type EventType =
   | 'git.merged'
   | 'git.conflict'
   | 'suite.baseline'
-  | 'suite.run';
+  | 'suite.run'
+  | 'toolchain.ready';
 
 export interface RunEvent {
   seq: number;

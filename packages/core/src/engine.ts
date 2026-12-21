@@ -19,6 +19,7 @@ import { configuredDaemonPort, servedPorts } from './ports.ts';
 import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
+import { provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
   cloneProject,
@@ -66,6 +67,11 @@ export interface EngineOptions {
    * page servers'. Read at every test run, since they are only known once the servers listen.
    */
   protectedPorts?: () => number[];
+  /**
+   * Prepares the Python versions and checkers a project declares (toolchains.ts). Default: with
+   * uv, into the shared cache, unless ORCHEZ_TOOLCHAINS=off. Null: never.
+   */
+  provisionToolchain?: ((spec: ToolchainSpec, opts: { signal: AbortSignal; onStatus: (s: string) => void }) => Promise<Toolchain>) | null;
 }
 
 /** How the baseline's test process is recorded in the process list (it belongs to no agent). */
@@ -100,6 +106,9 @@ export class Engine {
   private protectedPorts: () => number[];
   /** Baseline test runs in flight, with a way to stop them. */
   private baselines = new Map<string, { ac: AbortController; done: Promise<void> }>();
+  private provision: EngineOptions['provisionToolchain'];
+  /** Toolchains being prepared, with a way to stop them. */
+  private toolchains = new Map<string, { ac: AbortController; done: Promise<void> }>();
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
@@ -110,6 +119,7 @@ export class Engine {
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
     this.suiteRunner = opts.suiteRunner === undefined ? defaultSuiteRunner() : opts.suiteRunner;
     this.protectedPorts = opts.protectedPorts ?? (() => []);
+    this.provision = opts.provisionToolchain === undefined ? (toolchainsEnabled() ? (spec, o) => provisionToolchain(spec, o) : null) : opts.provisionToolchain;
   }
 
   /** What agents of a run on this provider can do: the planner and the app show it. */
@@ -258,7 +268,11 @@ export class Engine {
         await ws.initFrom((repo) => cloneProject(project, repo), envExcludes(project));
         // The tests run on the starting commit while the planner thinks, so they add no wait.
         this.startBaseline(runId);
+        const tools = this.startToolchain(runId);
         overview = await projectOverview(project, ws.repo);
+        if (tools) {
+          overview += `\n\nOrchez is preparing Python ${range(tools.pythons)} for the team, each with the project's dependencies and pytest${tools.tools.length ? `, and the project's checkers (${tools.tools.map((t) => /^[A-Za-z0-9._-]+/.exec(t)![0]).join(', ')})` : ''}. Every agent that runs code can use them, so a check can cover each Python version the project supports.`;
+        }
       } else {
         await ws.init(run.task);
       }
@@ -409,6 +423,32 @@ export class Engine {
     };
     const done = work().finally(() => this.baselines.delete(runId));
     this.baselines.set(runId, { ac, done });
+  }
+
+  /**
+   * Prepare the interpreters and checkers the project declares, in the background (toolchains.ts),
+   * once per run: the result is the `toolchain.ready` event. Turns that start before it ends wait
+   * for it. Returns what is being prepared, or null when there is nothing to do.
+   */
+  private startToolchain(runId: string): ToolchainSpec | null {
+    const run = this.store.getRun(runId);
+    if (!run?.project || !this.provision || this.toolchains.has(runId)) return null;
+    // Only for agents that can run code at all.
+    if (!run.settings.verify && !run.settings.allowShell) return null;
+    if (this.store.eventsOfType(runId, 'toolchain.ready').length) return null;
+    const spec = toolchainSpec(join(run.workspace, 'main'));
+    if (!spec) return null;
+    const ac = new AbortController();
+    const done = this.provision(spec, { signal: ac.signal, onStatus: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }) })
+      .then((tc) => {
+        if (!ac.signal.aborted && this.store.getRun(runId)) this.emit(runId, 'toolchain.ready', tc as unknown as Record<string, unknown>);
+      })
+      .catch((err: Error) => {
+        if (!ac.signal.aborted && this.store.getRun(runId)) this.emit(runId, 'toolchain.ready', { bin: null, readPaths: [], pythons: [], tools: [], srcLayout: false, notes: [`Orchez couldn't prepare Python ${range(spec.pythons)}: ${scrubSecrets(err.message).slice(0, 200)}`], ms: 0 });
+      })
+      .finally(() => this.toolchains.delete(runId));
+    this.toolchains.set(runId, { ac, done });
+    return spec;
   }
 
   /**
@@ -966,6 +1006,7 @@ export class Engine {
     this.shuttingDown = true;
     for (const ac of this.planning.values()) ac.abort();
     for (const b of this.baselines.values()) b.ac.abort('Orchez was shut down before it finished');
+    for (const t of this.toolchains.values()) t.ac.abort();
     for (const [runId, m] of this.aborts) {
       for (const ac of m.values()) ac.abort();
       this.wake(runId);
@@ -975,7 +1016,7 @@ export class Engine {
     // A planner CLI gets its stop signal above; the wait is capped in case one ignores it.
     let timer: NodeJS.Timeout | undefined;
     const cap = new Promise<void>((res) => (timer = setTimeout(res, opts.timeoutMs ?? 15_000)));
-    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners, ...[...this.baselines.values()].map((b) => b.done)]), cap])]);
+    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners, ...[...this.baselines.values(), ...this.toolchains.values()].map((b) => b.done)]), cap])]);
     clearTimeout(timer);
   }
 
@@ -1031,9 +1072,10 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts() };
-    // A baseline cut short by a stop or a shutdown runs again now.
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts(), toolchainPending: (id: string) => this.toolchains.get(id)?.done };
+    // A baseline cut short by a stop or a shutdown runs again now, and so does preparing the toolchains.
     this.startBaseline(runId);
+    this.startToolchain(runId);
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {

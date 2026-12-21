@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import type { CodeAccess, Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
 import { ProviderError } from './types.ts';
 import { runProcess, shorten, which } from './util.ts';
@@ -160,6 +160,7 @@ export class ClaudeCliProvider implements Provider {
     const emit = (a: ProviderActivity) => req.onActivity?.(a);
 
     const env = subscriptionEnv();
+    if (req.path?.length && !req.textOnly) env.PATH = [...req.path, env.PATH ?? ''].filter(Boolean).join(delimiter);
 
     // A folder only this user can read (mkdtemp makes it 0700), removed after the turn.
     const dir = makeTempDir('orchez-card-');

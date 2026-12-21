@@ -35,6 +35,8 @@ export interface ProviderRequest {
    * (agentic providers that have one; ignored by the rest and when allowShell is on).
    */
   sandbox?: SandboxPolicy;
+  /** Folders to put first on the agent's PATH: the interpreters and checkers Orchez prepared. */
+  path?: string[];
   /** Planner calls set this: no tools, one reply. */
   textOnly?: boolean;
   signal?: AbortSignal;

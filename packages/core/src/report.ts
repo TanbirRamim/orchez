@@ -2,6 +2,7 @@ import type { Store } from './store.ts';
 import type { RunEvent, Task } from './types.ts';
 import type { VerifyMethod } from './protocol.ts';
 import { countsText, flakyTests, judgeSuite, type SuiteRecord, type SuiteVerdict } from './suite.ts';
+import type { Toolchain } from './toolchains.ts';
 
 /**
  * The finish: what the team checked and how, what nobody checked, and what it asks of the
@@ -76,6 +77,8 @@ export interface RunReport {
   suite: SuiteSummary | null;
   /** The job's acceptance criteria and how the checks ticked them. Empty when the run has none. */
   acceptance: AcceptanceItem[];
+  /** The Python versions and checkers Orchez prepared for the team, and what it couldn't. Null when it prepared none. */
+  toolchain: Toolchain | null;
 }
 
 const STRONG = new Set<VerifyMethod>(['executed', 'rendered']);
@@ -151,7 +154,7 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     );
   }
   const requests = openQuestions(tasks);
-  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance };
+  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance, toolchain: toolchainOf(store, runId) };
 }
 
 /** Each criterion with the latest tick a review or check gave it. */
@@ -183,6 +186,11 @@ function coveredChecks(store: Store, runId: string): Map<string, { taskId: strin
     else if (e.taskId && e.data.by === 'user') out.delete(e.taskId);
   }
   return out;
+}
+
+/** What Orchez prepared for the run's agents (the latest `toolchain.ready`), or null. */
+export function toolchainOf(store: Store, runId: string): Toolchain | null {
+  return (store.eventsOfType(runId, 'toolchain.ready').at(-1)?.data as unknown as Toolchain | undefined) ?? null;
 }
 
 export function suiteRecords(store: Store, runId: string): SuiteRecord[] {

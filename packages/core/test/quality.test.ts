@@ -4,7 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClaudeCliProvider, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { setup } from './helpers.ts';
 
 // The fixes that came out of the quality benchmark (benchmark/quality/RESULTS.md).
@@ -228,5 +229,205 @@ test('acceptance: a criterion no check ticked is a note; one the review saw met 
       await t.cleanup();
       p.done();
     }
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Toolchains: the Python versions and checkers the project declares
+
+const fixture = (name: string) => readFileSync(fileURLToPath(new URL(`./fixtures/pyproject/${name}.toml`, import.meta.url)), 'utf8');
+
+function pyProject(toml: string, extra: Record<string, string> = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'oz-pyproj-'));
+  writeFileSync(join(dir, 'pyproject.toml'), toml);
+  for (const [f, text] of Object.entries(extra)) {
+    mkdirSync(join(dir, f, '..'), { recursive: true });
+    writeFileSync(join(dir, f), text);
+  }
+  return dir;
+}
+
+test('toolchainSpec: rich (Poetry) declares Python 3.8–3.13, its dependencies, test packages and mypy', () => {
+  const dir = pyProject(fixture('rich'), { 'rich/__init__.py': '' });
+  try {
+    const spec = toolchainSpec(dir)!;
+    assert.deepEqual(spec.pythons, ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13']);
+    assert.ok(spec.packages.includes('typing-extensions>=4.0.0,<5.0 ; python_version < "3.11"'), spec.packages.join('\n'));
+    assert.ok(spec.packages.includes('pygments>=2.13.0,<3'));
+    assert.ok(spec.packages.includes('markdown-it-py>=2.2.0'));
+    assert.ok(spec.packages.includes('attrs>=21.4.0,<22'), 'test dependencies');
+    assert.ok(spec.packages.some((r) => r.startsWith('pytest>=7.0.0')));
+    assert.ok(!spec.packages.some((r) => /ipywidgets|pre-commit|asv|black|mypy/.test(r)), 'optional, release and checker packages stay out');
+    assert.deepEqual(spec.tools, ['mypy>=1.11.0,<2', 'black>=22.6.0,<23', 'isort']);
+    assert.equal(spec.srcLayout, false);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('toolchainSpec: click (PEP 621, dependency groups) declares 3.10 and up, ruff and mypy, and a src layout', () => {
+  const dir = pyProject(fixture('click'), { 'src/click/__init__.py': '' });
+  try {
+    const spec = toolchainSpec(dir)!;
+    assert.deepEqual(spec.pythons, ['3.10', '3.11', '3.12', '3.13', '3.14']);
+    assert.ok(spec.packages.includes('pytest'));
+    assert.ok(!spec.packages.some((r) => /sphinx|tox|pre-commit|gha-update/.test(r)), spec.packages.join(', '));
+    assert.deepEqual(spec.tools, ['mypy', 'ruff']);
+    assert.equal(spec.srcLayout, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('toolchainSpec: specifiers, Poetry constraints, and requirements that could reach elsewhere are dropped', () => {
+  assert.equal(allowsPython('>=3.8.0', '3.8'), true);
+  assert.equal(allowsPython('>=3.9,<3.12', '3.12'), false);
+  assert.equal(allowsPython('^3.10', '3.13'), true);
+  assert.equal(allowsPython('~=3.11', '3.10'), false);
+  assert.equal(allowsPython('!=3.9.*', '3.9'), false);
+  assert.equal(poetryConstraint('^0.5.1'), '>=0.5.1,<0.6');
+  assert.equal(poetryConstraint('~1.2'), '>=1.2,<1.3');
+  assert.equal(poetryConstraint('2.0'), '==2.0');
+  for (const bad of ['evil @ https://x.example/evil.whl', '--index-url=https://x.example', '../local', 'pkg @ file:///tmp/x']) assert.equal(safeRequirement(bad), false, bad);
+  for (const ok of ['pytest', 'markdown-it-py[linkify]>=2', 'typing-extensions>=4 ; python_version < "3.11"']) assert.equal(safeRequirement(ok), true, ok);
+  const dir = pyProject('[project]\nname = "x"\nrequires-python = ">=3.12"\ndependencies = ["evil @ https://x.example/e.whl", "--extra-index-url=https://x", "requests>=2"]\n');
+  try {
+    assert.deepEqual(toolchainSpec(dir)!.packages, ['requests>=2', 'pytest']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  const none = pyProject('[tool.black]\nline-length = 100\n');
+  try {
+    assert.equal(toolchainSpec(none), null, 'a project that says nothing about its versions');
+  } finally {
+    rmSync(none, { recursive: true, force: true });
+  }
+});
+
+/** A stand-in for uv: logs every call, makes the folders the real one would, fails where told to. */
+function fakeUv(dir: string, opts: { failPip?: string } = {}) {
+  const bin = join(dir, 'uv');
+  const log = join(dir, 'uv.log');
+  writeFileSync(
+    bin,
+    `#!/bin/sh
+echo "$*" >> '${log}'
+case "$1" in
+  python)
+    if [ "$2" = find ]; then mkdir -p "$UV_PYTHON_INSTALL_DIR/cpython-$3/bin"; echo "$UV_PYTHON_INSTALL_DIR/cpython-$3/bin/python$3"; fi
+    exit 0;;
+  venv)
+    for a in "$@"; do last="$a"; done
+    mkdir -p "$last/bin"; printf '#!/bin/sh\\necho venv-python "$@"\\n' > "$last/bin/python"; chmod +x "$last/bin/python"
+    exit 0;;
+  pip)
+    py=""; prev=""; for a in "$@"; do [ "$prev" = --python ] && py="$a"; prev="$a"; done
+    ${opts.failPip ? `case "$*" in *${opts.failPip}*) echo "error: no wheel for ${opts.failPip}" >&2; exit 1;; esac` : ''}
+    case "$*" in *mypy*) printf '#!/bin/sh\\necho mypy\\n' > "$(dirname "$py")/mypy"; chmod +x "$(dirname "$py")/mypy";; esac
+    exit 0;;
+esac
+`,
+    { mode: 0o755 },
+  );
+  return { bin, calls: () => readFileSync(log, 'utf8').trim().split('\n') };
+}
+
+test('provisionToolchain: each version gets an environment with wheels only, launchers on one PATH folder, and a second run reuses them', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-tc-')));
+  try {
+    const uv = fakeUv(dir);
+    const spec = { pythons: ['3.8', '3.13'], packages: ['pygments>=2', 'pytest'], minimal: ['pygments>=2', 'pytest'], tools: ['mypy'], srcLayout: false };
+    const tc = await provisionToolchain(spec, { uv: uv.bin, cacheDir: join(dir, 'cache') });
+    assert.deepEqual(tc.notes, []);
+    assert.deepEqual(tc.pythons, [
+      { version: '3.8', packages: true },
+      { version: '3.13', packages: true },
+    ]);
+    assert.deepEqual(tc.tools, ['mypy']);
+    assert.deepEqual(tc.readPaths, [join(dir, 'cache')]);
+    for (const f of ['python3.8', 'python3.8-bare', 'python3.13', 'python3.13-bare', 'mypy']) assert.ok(existsSync(join(tc.bin!, f)), f);
+    const calls = uv.calls();
+    const pips = calls.filter((c) => c.startsWith('pip install'));
+    assert.equal(pips.length, 2);
+    assert.ok(pips.every((c) => c.includes('--only-binary :all:')), 'never builds anything');
+    assert.ok(pips[0].endsWith('pygments>=2 pytest mypy'), 'the checkers go with the oldest version');
+    assert.ok(!pips[1].includes('mypy'));
+    // The launcher starts the environment's own python.
+    assert.match(readFileSync(join(tc.bin!, 'python3.8'), 'utf8'), /exec '.*py3\.8-[0-9a-f]{12}\/bin\/python' "\$@"/);
+
+    const again = await provisionToolchain(spec, { uv: uv.bin, cacheDir: join(dir, 'cache') });
+    assert.deepEqual(again.pythons, tc.pythons);
+    assert.equal(uv.calls().filter((c) => c.startsWith('pip install')).length, 2, 'nothing installed again');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('provisionToolchain: no wheel for the test packages falls back to the minimum; without uv it says so', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-tc-')));
+  try {
+    const uv = fakeUv(dir, { failPip: 'asv' });
+    const spec = { pythons: ['3.8'], packages: ['pygments>=2', 'asv', 'pytest'], minimal: ['pygments>=2', 'pytest'], tools: [], srcLayout: true };
+    const tc = await provisionToolchain(spec, { uv: uv.bin, cacheDir: join(dir, 'cache') });
+    assert.deepEqual(tc.pythons, [{ version: '3.8', packages: true }]);
+    assert.match(tc.notes.join('\n'), /Python 3\.8 has the project's dependencies and pytest, but not all of its test dependencies: error: no wheel for asv/);
+    const rules = toolchainRules(tc)!;
+    assert.match(rules, /`python3\.8`: with pytest and the project's dependencies/);
+    assert.match(rules, /`python3\.8-bare`/);
+    assert.match(rules, /with `PYTHONPATH=src`/);
+    assert.equal(toolchainSummary(tc), "Python 3.8 with the project's dependencies and pytest");
+
+    const none = await provisionToolchain(spec, { uv: null, cacheDir: join(dir, 'cache2') });
+    assert.equal(none.bin, null);
+    assert.match(none.notes[0], /uv isn't installed/);
+    assert.equal(toolchainRules(none), null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('toolchains in a run: the planner is told, makers wait for them, get them on PATH and readable in the sandbox, and the result lists them', async () => {
+  const agent = new Scripted({ review: [], check: [] });
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  const specs: ToolchainSpec[] = [];
+  const provision = async (spec: ToolchainSpec) => {
+    specs.push(spec);
+    await gate;
+    return { bin: '/cache/tc/bin-1', readPaths: ['/cache/tc'], pythons: spec.pythons.map((version) => ({ version, packages: version !== '3.14' })), tools: ['mypy'], srcLayout: false, notes: ['Python 3.14 is there bare only: its packages have no ready-made build for it (x).'], ms: 5 };
+  };
+  const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
+  const store = new Store(join(home, 'state.db'));
+  const engine = new Engine({ store, providers: new ProviderRegistry([agent]), home, pollMs: 20, renderer: null, projectRoots: [tmpdir()], provisionToolchain: provision });
+  const p = await project();
+  writeFileSync(join(p.dir, 'pyproject.toml'), '[project]\nname = "app"\nrequires-python = ">=3.11"\n[tool.mypy]\nstrict = true\n');
+  await git(p.dir, ['add', '-A']);
+  await git(p.dir, ['commit', '-q', '-m', 'pyproject']);
+  try {
+    const run = await engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
+    assert.deepEqual(specs[0].pythons, ['3.11', '3.12', '3.13', '3.14']);
+    assert.match(agent.requests[0].prompt, /Orchez is preparing Python 3\.11–3\.14 for the team, each with the project's dependencies and pytest, and the project's checkers \(mypy\)/);
+    const loop = engine.start(run.id);
+    // The maker can run code, so it waits for the toolchains.
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(agent.requests.length, 1, 'no turn ran before the toolchains were ready');
+    assert.ok(store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'turn.activity' && /Waiting for Orchez to finish preparing/.test(String(e.data.summary))));
+    release();
+    await loop;
+    const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
+    assert.deepEqual(make.path, ['/cache/tc/bin-1']);
+    assert.ok(make.sandbox!.allowRead!.includes('/cache/tc'), 'readable');
+    assert.ok(make.sandbox!.denyWrite.includes('/cache/tc'), 'never writable');
+    assert.match(make.system, /## Python versions and checkers Orchez prepared[\s\S]*`python3\.11`, `python3\.12`, `python3\.13`: with pytest[\s\S]*`python3\.14-bare`[\s\S]*`mypy`: the project's own checkers, running on Python 3\.11/);
+    const report = runReport(store, run.id);
+    assert.equal(toolchainSummary(report.toolchain!), "Python 3.11–3.13 with the project's dependencies and pytest; Python 3.14 bare; mypy");
+    assert.equal(report.toolchain!.notes.length, 1);
+    assert.ok(!report.notes.some((n) => /3\.14/.test(n.text)), 'a missing toolchain is about this computer, not the work: no amber note');
+  } finally {
+    release();
+    await engine.shutdown();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    p.done();
   }
 });
