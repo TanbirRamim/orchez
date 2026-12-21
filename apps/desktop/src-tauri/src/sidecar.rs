@@ -7,6 +7,8 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -50,15 +52,23 @@ pub fn host_binary() -> PathBuf {
     dir.join(if cfg!(windows) { "orchez-host.exe" } else { "orchez-host" })
 }
 
+/// Our own engine. Every start and stop holds `lifecycle`, so a retry, a restart after a key
+/// change, a crash restart and quitting never overlap: at most one host of ours runs, and
+/// starting stops the one before.
 pub struct Engine {
     child: Mutex<Option<Child>>,
+    lifecycle: Mutex<()>,
+    /// Set when the app quits: no start after this, and a start in progress gives up.
+    closed: AtomicBool,
     pub phase: Mutex<Phase>,
     pub restarts: Mutex<u32>,
+    bin: PathBuf,
+    start_timeout: Duration,
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine { child: Mutex::new(None), phase: Mutex::new(Phase::Starting), restarts: Mutex::new(0) }
+        Engine::with_binary(host_binary(), Duration::from_secs(60))
     }
 }
 
@@ -70,7 +80,11 @@ pub struct StartOptions {
 }
 
 fn command(args: &[&str]) -> Command {
-    let mut cmd = Command::new(host_binary());
+    command_for(&host_binary(), args)
+}
+
+fn command_for(bin: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new(bin);
     cmd.args(args);
     #[cfg(windows)]
     {
@@ -80,28 +94,93 @@ fn command(args: &[&str]) -> Command {
     cmd
 }
 
+/// How long a host gets to stop cleanly (agents stopped, worktrees released) once its stdin closes.
+const STOP_GRACE: Duration = Duration::from_secs(20);
+
+/// Close the host's stdin, then wait for its clean shutdown. Kill it only if it hangs.
+fn stop_child(mut c: Child, log: &dyn Fn(&str)) {
+    drop(c.stdin.take());
+    let start = Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(status)) => {
+                log(&format!("engine stopped ({status}) in {} ms", start.elapsed().as_millis()));
+                return;
+            }
+            Ok(None) if start.elapsed() < STOP_GRACE => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = c.kill();
+                let _ = c.wait();
+                log(&format!("engine did not stop within {} s and was killed", STOP_GRACE.as_secs()));
+                return;
+            }
+        }
+    }
+}
+
 impl Engine {
+    /// An engine that runs `bin` as its host (tests use a stand-in) and gives it `start_timeout` to say it is up.
+    pub fn with_binary(bin: PathBuf, start_timeout: Duration) -> Engine {
+        Engine {
+            child: Mutex::new(None),
+            lifecycle: Mutex::new(()),
+            closed: AtomicBool::new(false),
+            phase: Mutex::new(Phase::Starting),
+            restarts: Mutex::new(0),
+            bin,
+            start_timeout,
+        }
+    }
+
     pub fn phase(&self) -> Phase {
         self.phase.lock().unwrap().clone()
     }
 
-    /// Starts the host and waits for its first line (up to 60 s). Blocking: call off the main thread.
+    fn set_phase(&self, phase: Phase) -> Phase {
+        *self.phase.lock().unwrap() = phase.clone();
+        phase
+    }
+
+    /// Stops our engine if one runs, then starts the host and waits for its first line.
+    /// Blocking: call off the main thread.
     pub fn start(&self, opts: StartOptions) -> Phase {
-        *self.phase.lock().unwrap() = Phase::Starting;
+        let _g = self.lifecycle.lock().unwrap();
+        if let Some(c) = self.child.lock().unwrap().take() {
+            stop_child(c, &*opts.log);
+        }
+        self.start_locked(opts)
+    }
+
+    /// Like `start`, but leaves a running engine of ours alone (someone else already
+    /// restarted it): returns None then. For the crash restart.
+    pub fn start_if_stopped(&self, opts: StartOptions) -> Option<Phase> {
+        let _g = self.lifecycle.lock().unwrap();
+        {
+            let mut child = self.child.lock().unwrap();
+            match child.as_mut().map(|c| c.try_wait()) {
+                Some(Ok(None)) => return None,
+                Some(_) => *child = None,
+                None => {}
+            }
+        }
+        Some(self.start_locked(opts))
+    }
+
+    fn start_locked(&self, opts: StartOptions) -> Phase {
+        if self.closed.load(Ordering::SeqCst) {
+            return self.set_phase(Phase::Failed { message: "Orchez is quitting.".into() });
+        }
+        self.set_phase(Phase::Starting);
         let started = Instant::now();
         let web = opts.web_dir.to_string_lossy().to_string();
-        let mut cmd = command(&["serve", "--web", &web, "--app-version", &opts.version]);
+        let mut cmd = command_for(&self.bin, &["serve", "--web", &web, "--app-version", &opts.version]);
         cmd.envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(e) => {
-                let phase = Phase::Failed { message: format!("Could not start the Orchez engine ({}): {e}", host_binary().display()) };
-                *self.phase.lock().unwrap() = phase.clone();
-                return phase;
-            }
+            Err(e) => return self.set_phase(Phase::Failed { message: format!("Could not start the Orchez engine ({}): {e}", self.bin.display()) }),
         };
         let log = std::sync::Arc::new(opts.log);
         if let Some(err) = child.stderr.take() {
@@ -121,7 +200,28 @@ impl Engine {
             // Keep reading so the host never blocks on a full pipe.
             for _ in lines {}
         });
-        let first = rx.recv_timeout(Duration::from_secs(60)).unwrap_or_default();
+        // Wait in short steps so quitting doesn't wait out a slow start.
+        let first = loop {
+            if self.closed.load(Ordering::SeqCst) {
+                log("engine start given up: Orchez is quitting");
+                stop_child(child, &*log);
+                return self.set_phase(Phase::Failed { message: "Orchez is quitting.".into() });
+            }
+            let left = self.start_timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                log(&format!("engine did not answer within {} s", self.start_timeout.as_secs()));
+                // Closing stdin lets a host that is still starting stop cleanly once it is up.
+                stop_child(child, &*log);
+                return self.set_phase(Phase::Failed {
+                    message: format!("The Orchez engine did not start within {} seconds. Try again, and if it keeps happening, send the log from Help > Show Logs.", self.start_timeout.as_secs().max(1)),
+                });
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(line) => break line,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break String::new(),
+            }
+        };
         log(&format!("engine first line: {first}"));
         let phase = match parse_line(&first) {
             HostLine::Ready { port, ms, note } => {
@@ -134,38 +234,28 @@ impl Engine {
                 Phase::Ready { port, owned: false, version, note: None, ms: started.elapsed().as_millis() as u64 }
             }
             HostLine::Error { message } => {
+                drop(child.stdin.take());
                 let _ = child.kill();
                 let _ = child.wait();
                 Phase::Failed { message }
             }
         };
-        *self.phase.lock().unwrap() = phase.clone();
-        phase
+        self.set_phase(phase)
     }
 
     /// Close the host's stdin, then wait for its clean shutdown (agents stopped, worktrees and
     /// temp folders released). Kill it only if it hangs.
     pub fn stop(&self, log: &dyn Fn(&str)) {
-        let child = self.child.lock().unwrap().take();
-        if let Some(mut c) = child {
-            drop(c.stdin.take());
-            let start = Instant::now();
-            loop {
-                match c.try_wait() {
-                    Ok(Some(status)) => {
-                        log(&format!("engine stopped ({status}) in {} ms", start.elapsed().as_millis()));
-                        break;
-                    }
-                    Ok(None) if start.elapsed() < Duration::from_secs(20) => std::thread::sleep(Duration::from_millis(25)),
-                    _ => {
-                        let _ = c.kill();
-                        let _ = c.wait();
-                        log("engine did not stop within 20 s and was killed");
-                        break;
-                    }
-                }
-            }
+        let _g = self.lifecycle.lock().unwrap();
+        if let Some(c) = self.child.lock().unwrap().take() {
+            stop_child(c, log);
         }
+    }
+
+    /// Stop for good (the app is quitting): a start in progress gives up and none follows.
+    pub fn close(&self, log: &dyn Fn(&str)) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.stop(log);
     }
 
     /// Our host exited on its own (a crash): returns its status once and forgets it.
@@ -259,6 +349,153 @@ mod tests {
         assert!(matches!(phase, Phase::Failed { ref message } if message.contains("Could not start the Orchez engine")), "{phase:?}");
         assert!(!e.owns_child());
         e.stop(&|_| {});
+    }
+
+    /// A stand-in host: a shell script that records its pid, says it is ready (unless told to
+    /// stay silent) and runs until its stdin closes, like the real one.
+    #[cfg(unix)]
+    struct FakeHost {
+        dir: PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeHost {
+        fn new(name: &str) -> FakeHost {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir().join(format!("orchez-fake-host-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let bin = dir.join("orchez-host");
+            std::fs::write(
+                &bin,
+                "#!/bin/sh\necho $$ >> \"$FAKE_HOST_PIDS\"\n[ \"$FAKE_HOST_MODE\" = silent ] || echo '{\"type\":\"ready\",\"port\":4999,\"ms\":1}'\ncat > /dev/null\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            FakeHost { dir }
+        }
+        fn engine(&self, timeout: Duration) -> Engine {
+            Engine::with_binary(self.dir.join("orchez-host"), timeout)
+        }
+        fn opts(&self, mode: &str) -> StartOptions {
+            StartOptions {
+                web_dir: self.dir.clone(),
+                version: "0".into(),
+                env: vec![("FAKE_HOST_PIDS".into(), self.dir.join("pids").to_string_lossy().into()), ("FAKE_HOST_MODE".into(), mode.into())],
+                log: Box::new(|_| {}),
+            }
+        }
+        fn pids(&self) -> Vec<u32> {
+            std::fs::read_to_string(self.dir.join("pids")).unwrap_or_default().lines().filter_map(|l| l.trim().parse().ok()).collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeHost {
+        fn drop(&mut self) {
+            for pid in self.pids() {
+                let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[cfg(unix)]
+    fn alive(pid: u32) -> bool {
+        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn wait_dead(pid: u32) -> bool {
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn starting_again_stops_the_engine_that_is_running() {
+        let fake = FakeHost::new("again");
+        let e = fake.engine(Duration::from_secs(10));
+        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { owned: true, .. }));
+        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { owned: true, .. }));
+        let pids = fake.pids();
+        assert_eq!(pids.len(), 2);
+        assert!(wait_dead(pids[0]), "the first host was stopped, not orphaned");
+        assert!(alive(pids[1]));
+        e.stop(&|_| {});
+        assert!(wait_dead(pids[1]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn starts_and_stops_from_many_threads_leave_at_most_one_engine() {
+        let fake = FakeHost::new("threads");
+        let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
+        let threads: Vec<_> = (0..6)
+            .map(|i| {
+                let e = e.clone();
+                let opts = fake.opts("ready");
+                std::thread::spawn(move || {
+                    if i % 3 == 2 {
+                        e.stop(&|_| {});
+                    } else {
+                        e.start(opts);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let pids = fake.pids();
+        let running: Vec<_> = pids.iter().filter(|p| !wait_dead_quick(**p)).collect();
+        assert!(running.len() <= 1, "only the engine we hold may still run: {running:?} of {pids:?}");
+        assert_eq!(running.len() == 1, e.owns_child());
+        e.stop(&|_| {});
+        assert!(pids.iter().all(|p| wait_dead(*p)), "stop leaves nothing behind");
+    }
+
+    #[cfg(unix)]
+    fn wait_dead_quick(pid: u32) -> bool {
+        let end = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < end {
+            if !alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_never_answers_is_reported_as_a_timeout_and_stopped() {
+        let fake = FakeHost::new("silent");
+        let e = fake.engine(Duration::from_millis(500));
+        let phase = e.start(fake.opts("silent"));
+        assert!(matches!(phase, Phase::Failed { ref message } if message.contains("did not start within")), "{phase:?}");
+        assert!(!e.owns_child());
+        let pids = fake.pids();
+        assert_eq!(pids.len(), 1);
+        assert!(wait_dead(pids[0]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_engine_does_not_start_again() {
+        let fake = FakeHost::new("closed");
+        let e = fake.engine(Duration::from_secs(10));
+        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { .. }));
+        e.close(&|_| {});
+        assert!(matches!(e.start(fake.opts("ready")), Phase::Failed { .. }));
+        assert_eq!(fake.pids().len(), 1);
+        assert!(!e.owns_child());
     }
 
     #[test]

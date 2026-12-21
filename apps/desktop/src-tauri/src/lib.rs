@@ -130,13 +130,30 @@ fn open_daemon_page(app: &AppHandle) {
     }
 }
 
-/// Start (or find) the engine, then show it. Blocking: runs on its own thread.
-fn start_engine(app: &AppHandle) {
+fn start_options(app: &AppHandle) -> StartOptions {
     let res = app.path().resource_dir().unwrap_or_default();
     let version = app.package_info().version.to_string();
     let env = keychain_env(app);
     let log_ref = state(app).log.clone();
-    let phase = state(app).engine.start(StartOptions { web_dir: res.join("web"), version, env, log: Box::new(move |l| log_ref.write(l)) });
+    StartOptions { web_dir: res.join("web"), version, env, log: Box::new(move |l| log_ref.write(l)) }
+}
+
+/// Start (or find) the engine, then show it. A running engine of ours is stopped first; the
+/// engine makes sure two starts never overlap. Blocking: runs on its own thread.
+fn start_engine(app: &AppHandle) {
+    let phase = state(app).engine.start(start_options(app));
+    after_start(app, phase);
+}
+
+/// The crash restart: start the engine unless a retry or restart already brought it back.
+fn start_engine_if_stopped(app: &AppHandle) {
+    match state(app).engine.start_if_stopped(start_options(app)) {
+        Some(phase) => after_start(app, phase),
+        None => log(app, "engine already running again: no restart needed"),
+    }
+}
+
+fn after_start(app: &AppHandle, phase: Phase) {
     log(app, &format!("engine phase: {}", serde_json::to_string(&phase).unwrap_or_default()));
     emit_phase(app);
     match phase {
@@ -160,10 +177,8 @@ fn start_engine(app: &AppHandle) {
 }
 
 fn restart_engine_blocking(app: &AppHandle) {
-    let st = state(app);
-    let l = st.log.clone();
-    st.engine.stop(&move |s| l.write(s));
-    *st.engine.phase.lock().unwrap() = Phase::Starting;
+    // Say "starting" now: stopping a busy engine can take a while. start() stops it.
+    *state(app).engine.phase.lock().unwrap() = Phase::Starting;
     emit_phase(app);
     start_engine(app);
 }
@@ -241,7 +256,7 @@ fn poll_loop(app: AppHandle) {
             last_crash = Some(Instant::now());
             if n <= 3 {
                 set_tray(&app, Summary::default(), Some("Restarting the engine…"));
-                start_engine(&app);
+                start_engine_if_stopped(&app);
             } else {
                 *st.engine.phase.lock().unwrap() = Phase::Failed { message: format!("The Orchez engine stopped unexpectedly ({status}) and kept stopping after restarts.") };
                 emit_phase(&app);
@@ -275,7 +290,7 @@ fn poll_loop(app: AppHandle) {
                     set_tray(&app, Summary::default(), Some("Reconnecting…"));
                     if !owned {
                         // The terminal's `orchez serve` went away: run our own engine instead.
-                        start_engine(&app);
+                        start_engine_if_stopped(&app);
                         if state(&app).settings.lock().unwrap().onboarded {
                             open_daemon_page(&app);
                         }
@@ -323,7 +338,7 @@ fn shutdown(app: &AppHandle) {
     }
     log(app, "quit: stopping the engine");
     let l = st.log.clone();
-    st.engine.stop(&move |s| l.write(s));
+    st.engine.close(&move |s| l.write(s));
     log(app, "quit: done");
 }
 
