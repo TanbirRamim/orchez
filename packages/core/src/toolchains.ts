@@ -33,7 +33,7 @@ export const KNOWN_PYTHONS = ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.1
 const TOOLS = ['mypy', 'ruff', 'flake8', 'black', 'isort', 'pylint'];
 
 /** Development packages that never help a test run (release, docs, hooks, benchmarks, task runners). */
-const NOT_FOR_TESTS = /^(pre-commit.*|asv|tox.*|nox|sphinx.*|myst-.*|furo|pallets-sphinx-themes|twine|build|gha-update|ipython|jupyter.*|ipywidgets|coverage-badge|bump.*|setuptools-scm|wheel|pip-tools|codecov|mkdocs.*|types-.*)$/i;
+const NOT_FOR_TESTS = /^(pre-commit.*|pyright|basedpyright|asv|tox.*|nox|sphinx.*|myst-.*|furo|pallets-sphinx-themes|twine|build|gha-update|ipython|jupyter.*|ipywidgets|coverage-badge|bump.*|setuptools-scm|wheel|pip-tools|codecov|mkdocs.*|types-.*)$/i;
 
 export interface ToolchainSpec {
   /** Python minor versions the project supports, oldest first. */
@@ -468,6 +468,16 @@ function alive(pid: number): boolean {
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
   }
+}
+
+/**
+ * The venv the project's test command runs in when it isn't inside the project: the one whose
+ * `python3` is first on PATH (or `VIRTUAL_ENV`). Null when that Python isn't a venv.
+ */
+export function pathVenv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const candidates = [env.VIRTUAL_ENV, ...[which('python3')].filter((p): p is string => !!p).map((p) => join(p, '..', '..'))];
+  for (const c of candidates) if (c && existsSync(join(c, 'pyvenv.cfg'))) return c;
+  return null;
 }
 
 /** The versions of the packages in a project's venv, by normalised name. */

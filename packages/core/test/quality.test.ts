@@ -8,7 +8,7 @@ import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANN
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
-import { lockDir } from '../src/toolchains.ts';
+import { installedVersions, lockDir, pathVenv } from '../src/toolchains.ts';
 import type { SuiteRunner } from '../src/suite.ts';
 import { setup } from './helpers.ts';
 
@@ -642,6 +642,14 @@ test('toolchainSpec: dependency-group includes are not packages, Poetry ~3.8 is 
     assert.ok(!spec.packages.includes('test'), spec.packages.join(' '));
     assert.ok(spec.packages.includes('pytest<=8.4.2'));
     assert.deepEqual(spec.tools, ['mypy<=1.11.0']);
+    // The venv the test command runs with, when it is on PATH and not in the project.
+    const venv = join(dir, 'venv');
+    mkdirSync(join(venv, 'lib', 'python3.12', 'site-packages', 'pytest-8.4.2.dist-info'), { recursive: true });
+    writeFileSync(join(venv, 'pyvenv.cfg'), 'home = /usr/bin\n');
+    assert.equal(pathVenv({ VIRTUAL_ENV: venv, PATH: '' }), venv);
+    assert.deepEqual(installedVersions(venv), { pytest: '8.4.2' });
+    writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\nrequires-python = ">=3.10"\n[dependency-groups]\ntyping = ["pyright", "pytest-xdist"]\n');
+    assert.deepEqual(toolchainSpec(dir)!.packages, ['pytest-xdist', 'pytest'], 'pyright is no test package');
     writeFileSync(join(dir, 'pyproject.toml'), '[tool.poetry]\nname = "x"\n[tool.poetry.dependencies]\npython = "~3.9"\n');
     assert.deepEqual(toolchainSpec(dir)!.pythons, ['3.9']);
   } finally {

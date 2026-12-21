@@ -20,7 +20,7 @@ import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import { diffHygiene } from './hygiene.ts';
-import { installedVersions, provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
+import { installedVersions, pathVenv, provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
   cloneProject,
@@ -444,7 +444,10 @@ export class Engine {
     const provider = this.providers.has(run.providerId) ? this.providers.get(run.providerId) : null;
     if (!provider?.takesPath || codeAccessOf(provider, { allowShell: false, sandbox: true }) !== 'sandbox') return null;
     if (this.store.eventsOfType(runId, 'toolchain.ready').length) return null;
-    const ceilings = Object.assign({}, ...run.project.envs.filter((e) => e.kind === 'python').map((e) => installedVersions(e.path)));
+    // No newer pytest or checkers than the person's own venv has: the project's, or the one on PATH that its test command runs with.
+    const venvs = run.project.envs.filter((e) => e.kind === 'python').map((e) => e.path);
+    const onPath = venvs.length ? null : pathVenv();
+    const ceilings = Object.assign({}, ...[...venvs, ...(onPath ? [onPath] : [])].map(installedVersions));
     const spec = toolchainSpec(join(run.workspace, 'main'), { ceilings });
     if (!spec) return null;
     const ac = new AbortController();
