@@ -862,6 +862,38 @@ test('the open file preview is fetched again only when that file changes, not on
   await unfault();
 });
 
+// The files and the check report load side by side, and the report's card sits above the
+// list. Shown one after the other, the list jumped down under the pointer: a click aimed at a
+// file landed on whatever moved into its place (this is what made the preview test above flaky).
+test('the file list does not move when the check report arrives after it', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await daemon.engine.waitForLoop(run.id);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await fault([{ method: 'GET', path: '/report$', hold: true }]);
+  await page.click('Result');
+  await page.until(`window.__held.length > 0 && window.__calls.some((c) => c.endsWith('/files'))`, 'both requests');
+  await sleep(600); // the file list has long arrived
+  const firstFile = `document.querySelector('.file-list button')?.getBoundingClientRect().top ?? null`;
+  const before = await page.eval<number | null>(firstFile);
+  await unfault();
+  await page.until(`!!document.querySelector('.checks')`, 'the check card');
+  const after = await page.until<number>(firstFile, 'the file list');
+  assert.ok(before === null || before === after, `the list moved from ${before} to ${after} when the report came in`);
+});
+
+test('when the check report fails, the files still show', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await daemon.engine.waitForLoop(run.id);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await fault([{ method: 'GET', path: '/report$', status: 500 }]);
+  await page.click('Result');
+  await page.until(`[...document.querySelectorAll('.file-list button')].some((b) => b.textContent.includes('work/T1.md'))`, 'the file list');
+  assert.ok(!(await page.eval(`!!document.querySelector('.checks')`)), 'no check card without a report');
+  await unfault();
+});
+
 test('a half-typed message and its recipient survive hiding and showing the activity panel', { skip }, async () => {
   const run = await draftRun('mock', 2);
   const second = daemon.engine.store.getAgents(run.id)[1];
