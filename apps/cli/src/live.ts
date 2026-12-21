@@ -10,6 +10,7 @@ import {
   findEntryPage,
   moreTurns,
   runReport,
+  countsText,
   openQuestions,
   toJobCard,
   type Agent,
@@ -337,7 +338,12 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   const report = run.status === 'done' ? runReport(engine.store, run.id) : null;
   // A finished run where nothing was run or opened is not a green "Done". The stored flag
   // decides, as in the app: runs finished before 0.2 have none, and aren't called untested.
-  const h = run.status === 'done' && run.tested === false ? { word: 'Done, not tested', mark: (q: Printer) => q.c.yellow(q.sym.warn) } : HEAD[run.status];
+  const h =
+    run.status === 'done' && run.tested === false
+      ? { word: 'Done, not tested', mark: (q: Printer) => q.c.yellow(q.sym.warn) }
+      : run.status === 'done' && (run.notes ?? 0) > 0
+        ? { word: 'Done, with notes', mark: (q: Printer) => q.c.yellow(q.sym.warn) }
+        : HEAD[run.status];
   const note = run.statusNote;
   const tasks = engine.store.getTasks(run.id);
   const done = tasks.filter((t) => t.status === 'done').length;
@@ -362,12 +368,14 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   }
   const hb = run.project?.handback;
   if (run.project) rows.push(['Project', tildify(run.project.root)]);
+  const suite = report?.suite;
+  if (suite) rows.push(['Tests', suiteRow(suite)]);
   if (hb) rows.push(['Branch', `${hb.branch} (${hb.files} changed file${hb.files === 1 ? '' : 's'}; your checked-out branch wasn't touched)`]);
   rows.push(['Result', tildify(join(run.workspace, 'main'))]);
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
-  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run) });
+  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null });
   if (hb && run.project) {
     p.line();
     p.line(p.c.bold('Review it and merge it yourself'));
@@ -378,6 +386,21 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
     p.line();
     p.line(`${p.c.dim(p.sym.hint)} ${p.cmd(next)}`);
   }
+}
+
+/** The project's tests in one line: the final code, and what already failed before the run. */
+function suiteRow(suite: NonNullable<ReturnType<typeof runReport>['suite']>): string {
+  const parts: string[] = [];
+  if (suite.final) parts.push(`final code ${countsText(suite.final.record.counts)}`);
+  const b = suite.baseline;
+  if (!b) parts.push('still running on the starting commit');
+  else if (b.outcome === 'error') parts.push(`couldn't run on the starting commit (${b.why ?? 'unknown'}), so old failures aren't known`);
+  else {
+    const n = Math.max(suite.alreadyFailing.length, (b.counts?.failed ?? 0) + (b.counts?.errors ?? 0));
+    const names = suite.alreadyFailing.slice(0, 3).join(', ') + (suite.alreadyFailing.length > 3 ? `, and ${suite.alreadyFailing.length - 3} more` : '');
+    parts.push(`already failing before this run: ${n}${n && names ? ` (${names})` : ''}`);
+  }
+  return `\`${suite.command}\`: ${parts.join('; ')}`;
 }
 
 const METHOD: Record<string, string> = { executed: 'ran it', rendered: 'looked at the page', read: 'read only', none: 'nobody checked it' };
@@ -394,9 +417,10 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
   const nm = (id: string | null) => (id ? (agents.find((a) => a.id === id)?.name ?? id) : '');
   const flat = (text: string) => text.replace(/\s*\n\s*/g, ' ');
   const idW = Math.max(2, ...[...report.verified, ...report.notVerified].map((t) => t.taskId.length));
-  const line = (mark: string, t: { taskId: string; title: string; method: string; how: string; by: string | null; downgraded: string | null }) => {
-    const detail = [METHOD[t.method] ?? t.method, t.by ? `by ${nm(t.by)}` : ''].filter(Boolean).join(', ');
-    const how = t.downgraded ? ` (${t.downgraded})` : t.how ? `: ${flat(t.how)}` : '';
+  const line = (mark: string, t: { taskId: string; title: string; method: string; how: string; by: string | null; downgraded: string | null; reused?: { by: string; command: string; commit: string }; coveredBy?: string }) => {
+    const detail = t.coveredBy ? `skipped, covered by ${t.coveredBy}` : [METHOD[t.method] ?? t.method, t.by ? `by ${nm(t.by)}` : ''].filter(Boolean).join(', ');
+    const reused = t.reused ? `; used ${nm(t.reused.by)}'s run of ${t.reused.command} on ${t.reused.commit.slice(0, 7)}, the same code` : '';
+    const how = t.downgraded ? ` (${t.downgraded})` : t.how ? `: ${flat(t.how)}${reused}` : reused;
     const text = `${t.title} ${p.c.dim(`${p.sym.dot} ${detail}${how}`)}`;
     p.line(`  ${mark} ${p.c.dim(t.taskId.padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
   };
@@ -409,6 +433,15 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
     p.line();
     p.line(p.c.bold('Not run or opened'));
     for (const t of report.notVerified) line(p.c.dim(p.sym.idle), t);
+  }
+  if (report.notes.length) {
+    p.line();
+    p.line(p.c.bold('Notes'));
+    for (const n of report.notes) {
+      const who = n.kind === 'concern' ? `${n.by ? nm(n.by) : 'the check'}, while approving` : 'Orchez, from the test runs';
+      const text = `${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
+      p.line(`  ${p.c.yellow(p.sym.warn)} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+    }
   }
   if (report.requests.length) {
     p.line();

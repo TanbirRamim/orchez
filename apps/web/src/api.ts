@@ -96,6 +96,37 @@ export interface CheckedTask {
   how: string;
   stated: boolean;
   downgraded: string | null;
+  /** The check relied on a recorded run of the test suite on exactly this code. */
+  reused?: { by: string; command: string; commit: string; counts: string };
+  /** A final check skipped because this task's review already ran the work on the same code. */
+  coveredBy?: string;
+}
+
+/** Something to read before relying on the result: a check's reservation, flaky or new test failures. */
+export interface RunNote {
+  kind: 'concern' | 'flaky' | 'new-failures';
+  taskId?: string;
+  by?: string;
+  text: string;
+}
+
+/** One run of the project's test command, as Orchez recorded it. */
+export interface SuiteRecord {
+  command: string;
+  commit: string;
+  by: string;
+  outcome: 'passed' | 'failed' | 'error';
+  counts: { passed: number | null; failed: number; errors: number; skipped: number } | null;
+  failing: string[];
+  why?: string;
+}
+
+export interface SuiteSummary {
+  command: string;
+  baseline: SuiteRecord | null;
+  alreadyFailing: string[];
+  final: { record: SuiteRecord; verdict: { state: 'passed' | 'known-failures' | 'new-failures' | 'unknown'; newFailures: string[]; known: string[] } } | null;
+  flaky: string[];
 }
 
 /** GET /api/runs/:id/report: what was checked and how, what wasn't, and what the team asks. */
@@ -104,6 +135,10 @@ export interface RunCheckReport {
   verified: CheckedTask[];
   notVerified: CheckedTask[];
   requests: { from: string; taskId: string | null; body: string; at: number }[];
+  /** Amber: what to read before relying on the result. */
+  notes: RunNote[];
+  /** The project's test suite before the run and on the final code (project runs with a test command). */
+  suite: SuiteSummary | null;
   /** The result's web page (index.html), if it has one. */
   page: string | null;
   abilities: { checksRunCode: 'none' | 'sandbox' | 'unconfined'; workRunsCode: 'none' | 'sandbox' | 'unconfined'; pageCheck: boolean } | null;

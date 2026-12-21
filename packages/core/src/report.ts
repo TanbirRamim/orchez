@@ -152,7 +152,7 @@ export function suiteSummary(store: Store, runId: string, finalTreeNow?: string)
   };
 }
 
-export { countsText };
+
 
 /** The questions still waiting for the person: asked on a task and not answered yet. */
 export function openQuestions(tasks: Task[]): RunReport['requests'] {

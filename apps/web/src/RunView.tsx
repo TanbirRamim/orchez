@@ -25,7 +25,7 @@ import type { Run, RunSnapshot, Task } from '@orchez/core/types';
 import { BudgetMeter, ContinueButton } from './Budget.tsx';
 import { api, ApiError, type ProviderInfo } from './api.ts';
 import { useRun, type Toast } from './hooks.ts';
-import { EmptyState, Menu, MenuButton, RunStatusPill, Skeleton, Spinner, Tip, useArmed, useMedia } from './ui.tsx';
+import { EmptyState, doneWarning, Menu, MenuButton, RunStatusPill, Skeleton, Spinner, Tip, useArmed, useMedia } from './ui.tsx';
 import { TeamView } from './TeamView.tsx';
 import { BoardView } from './BoardView.tsx';
 import { ActivityFeed, type Draft } from './ActivityFeed.tsx';
@@ -394,14 +394,14 @@ function Tabs({ tabs, current, onChange }: { tabs: { id: Tab; label: string; ico
 
 /** One line on what the run is doing or waiting for. Always present, so nothing jumps when it changes. */
 function StatusNote({ run, working, agents, quiet }: { run: Run; working: number; agents: number; quiet?: boolean }) {
-  const warn = run.status === 'paused' || (run.status === 'stopped' && !!run.statusNote) || (run.status === 'done' && run.tested === false);
+  const warn = run.status === 'paused' || (run.status === 'stopped' && !!run.statusNote) || doneWarning(run);
   const bad = run.status === 'failed';
   // The header pill already says the state; this line only adds what it doesn't.
   const note = quiet
     ? ''
     : run.status === 'planning'
       ? (run.statusNote ?? 'Planning a team')
-      : run.status === 'done' && run.tested !== false
+      : run.status === 'done' && !doneWarning(run)
         ? ''
         : (run.statusNote ?? (run.status === 'running' ? `${working} of ${agents} agents working` : ''));
   return (

@@ -2717,6 +2717,52 @@ details[open] > summary .chev {
   font-size: var(--fs-small);
   line-height: 1.45;
 }
+.notes-group,
+.suite-group {
+  border-top: 1px solid var(--line);
+}
+.checks > .notes-group:first-child {
+  border-top: 0;
+}
+.notes .note-text {
+  margin-top: 0;
+  color: var(--text);
+  font-size: var(--fs-body);
+}
+.suite-cmd {
+  font-size: var(--fs-micro);
+  color: var(--text-2);
+}
+.suite-facts {
+  display: grid;
+  gap: var(--s-1);
+  margin: 0;
+  font-size: var(--fs-small);
+}
+.suite-facts > div {
+  display: grid;
+  grid-template-columns: minmax(0, 15em) minmax(0, 1fr);
+  gap: var(--s-2);
+}
+.suite-facts dt {
+  color: var(--text-3);
+}
+.suite-facts dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.suite-by {
+  color: var(--text-3);
+}
+.check-reused code {
+  font-size: var(--fs-micro);
+}
+@media (max-width: 600px) {
+  .suite-facts > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+}
 .asks li {
   display: flex;
   gap: var(--s-3);

@@ -9,12 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - Work in an existing project. Point Orchez at a git repository (**Work in an existing project** in the app, `--project <folder>` in the CLI) and the team works on a copy of its last commit. The planner sees the file tree, README, build files, CONTRIBUTING.md and the test command Orchez found. When the run is done, the changes come back as one commit on a new branch `orchez/<job>` in your repository; your checked-out branch and files are never touched. The Result tab shows only the changed files, with diffs, and the commands to merge or delete the branch. `orchez handback <run>` hands back a paused or stopped run's work. A dirty repository, a folder that isn't one, a repository mid-merge and projects outside your home folder (or `ORCHEZ_PROJECT_ROOTS`) are refused with what to do. An ignored `node_modules` or venv is linked, read-only, into the folders of agents that run code in the sandbox, so tests run. A second hand-back adds a commit on top of the first, so a branch you already merged only brings the new work.
+- Lean runs in a project: the test suite runs once on the starting commit (macOS), so failures from before the run are listed as "already failing before this run" and never blamed on it. A review of exactly the code a maker ran the whole suite on reuses that run instead of running it again, and a one-task job skips a final check its review already did.
+- **Done, with notes**: a check that passes with a reservation, tests that fail now but passed before, and flaky tests end the run in amber, with each note on the Result screen and in the CLI summary.
 - The run's cost: planning plus every agent turn, with tokens and a per-agent breakdown, in the Result tab and the CLI summary.
 
 ### Changed
 
 - Makers run code too. With Claude Code and checks on, every agent gets the sandboxed `Bash` that reviews and checks had, so work is run before it's handed over, not first by the reviewer. `--no-verify` still turns it off for everyone.
 - The CLI's cost line now includes planning.
+- The planner writes shorter job cards (at most three items per list), which cut planning from about 11 to 9 seconds on a bug fix.
 
 ### Fixed
 

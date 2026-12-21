@@ -23,6 +23,8 @@ These are known problems that are not fixed yet. Everything here has been looked
 - **Git LFS isn't supported.** A project with `filter=lfs` in a `.gitattributes` is refused: the team would only see LFS pointers, and a change to one would go back as a plain file.
 - **Links out of the project don't come back.** If the team makes a symbolic link that is absolute or leads outside the project, the hand-back is refused and the work stays in the run's folder.
 - **Only inside your home folder by default.** Set `ORCHEZ_PROJECT_ROOTS` to allow other places.
+- **The starting commit's tests run only on macOS.** Orchez runs them in a Seatbelt sandbox of its own; on Linux and Windows there is none yet, so the finish says the old failures aren't known. Reviews still reuse a maker's clean run there.
+- **Reusing a test run needs Claude Code.** Only its turns report each command and its output, so only there can a maker's run of the suite be recorded and reused. It also has to be exactly the project's test command: a run of a few tests, or one piped through `tail`, doesn't count.
 - **A clone per run.** Each run clones the repository into its own folder. Git shares the objects through hard links where it can, but the checked-out files take their own disk space.
 
 ## Team and job cards

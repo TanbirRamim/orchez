@@ -38,3 +38,24 @@ test('regression: the summary takes "tested" from the run, so a run finished bef
     await t.cleanup();
   }
 });
+
+test('a run done with notes is "Done, with notes", lists each note, and says what already failed before the run', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const reviewer = t.store.getAgents(run.id).find((a) => a.id !== t.store.getTask(run.id, 'T1')!.assignee)!.id;
+    t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.'] }, { agentId: reviewer, taskId: 'T1' });
+    // Say the run worked in a project whose suite had one failing test before it started.
+    t.store.updateRun(run.id, { tested: true, notes: 1, project: { root: '/p', name: 'p', subdir: null, base: 'abc1234def', branch: 'main', testCommand: 'python3 -m pytest', envs: [], submodules: [], handback: null } });
+    t.store.addEvent(run.id, 'suite.baseline', { command: 'python3 -m pytest', tree: 't0', commit: 'abc1234def', by: 'orchez', taskId: null, outcome: 'failed', counts: { passed: 9, failed: 1, errors: 0, skipped: 0 }, failing: ['tests/test_app.py::test_old'], complete: true, at: 1 });
+    const out = new Sink();
+    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+    assert.match(out.data, /! Done, with notes/);
+    assert.match(out.data, /Notes\n {2}! T1 {2}At width 1 a wide character becomes a space\. · .+, while approving/);
+    assert.match(out.data, /Tests {2}`python3 -m pytest`: already failing before this run: 1 \(tests\/test_app\.py::test_old\)/);
+  } finally {
+    await t.cleanup();
+  }
+});

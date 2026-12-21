@@ -262,6 +262,16 @@ When the result has a web page, Orchez opens it for the reviewer in its own head
 
 Every check says how it was done: ran it, looked at the page, or read only. Orchez holds the claim against what happened on that turn: "I ran the tests" from a turn that ran no command counts as reading only, and the feed says so. A run where nothing was run or opened finishes as **Done, not tested**, in amber, not green. The Result tab and the CLI summary list what was checked and how, what wasn't, and any question the team still has for you. `orchez open <run>` and the **Open the page** button serve the result on `127.0.0.1`, read-only, on a port of its own.
 
+### Lean runs and test evidence
+
+In your project, the team doesn't run the whole test suite over and over:
+
+- While the planner thinks, Orchez runs the project's test command once on the commit the run started from, in a sandbox of its own with the same rules (macOS only so far). Tests that already failed then are listed for every agent as **already failing before this run**, and never counted against the team. If the suite can't run there, the finish says so, and old and new failures can't be told apart.
+- A maker runs the whole suite once, with exactly the project's test command, after its last change. Orchez records that run against the tree of the commit the turn produced. A review of exactly that code gets the result and doesn't run everything again; its "ran it" then names whose run it relied on. Any change makes a new tree, so a run never counts for code it didn't see. Two runs of the same code that disagree mark the suite as flaky, and neither is relied on.
+- A one-task job (one bug fix, say) skips its separate final check when the review already ran the work on the code the run ends with. The board and the finish say it was skipped and why.
+
+A check that passes but has a reservation (a change in behaviour, an edge case, something it couldn't confirm) lists it, and so does Orchez for tests that fail now but didn't before, or flaky ones. The run then ends as **Done, with notes**, in amber, with each note on the Result screen and in the CLI summary.
+
 Only Claude Code gets this sandbox. Codex and Antigravity checks run code only when you turn on shell access for the run, and then in the vendor's own sandbox, which still reads the whole disk. The API-key and Ollama providers can't run anything. With those, checks read the work (they still get Orchez's look at the page), and the finish says so. To turn all of this off for a run, pass `--no-verify`. Linux needs `bubblewrap` and `socat` installed (`sudo apt install bubblewrap socat`); without them, checks read only.
 
 ## How a run works
