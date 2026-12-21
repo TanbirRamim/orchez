@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { ProviderInfo } from '@orchez/core';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { explainGitFailure, type ProviderInfo } from '@orchez/core';
 import { runChecks, runsOnNode, toStep } from '../src/checks.ts';
 
 const cli = (id: string, label: string, availability: ProviderInfo['availability']): ProviderInfo => ({
@@ -99,11 +102,47 @@ test("macOS /usr/bin/git without Apple's command line tools is missing, and git 
   assert.deepEqual(ran, ['/usr/bin/xcode-select']);
 });
 
+const LICENCE = "You have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' from within a Terminal window to review and agree to the Xcode and Apple SDKs license.";
+const gitFails = (out: string) => (cmd: string) => (cmd.endsWith('git') ? { code: 69, out } : { code: 0, out: '' });
+
 test('git that is found but fails to run is reported as broken, with its error', async () => {
-  const r = await runChecks({ platform: 'darwin', env: {}, providers: async () => [claudeReady], which: bins({ git: '/opt/homebrew/bin/git', claude: '/c' }), run: (cmd) => (cmd.endsWith('git') ? { code: 69, out: 'You have not agreed to the Xcode license agreements.' } : { code: 0, out: '' }), head: () => '' });
+  const r = await runChecks({ platform: 'darwin', env: {}, providers: async () => [claudeReady], which: bins({ git: '/opt/homebrew/bin/git', claude: '/c' }), run: gitFails('dyld[123]: Library not loaded: /opt/homebrew/opt/pcre2/lib/libpcre2-8.0.dylib'), head: () => '' });
   assert.equal(r.items[0].state, 'broken');
-  assert.match(r.items[0].detail, /Xcode license/);
+  assert.match(r.items[0].detail, /did not run: dyld\[123\]: Library not loaded/);
   assert.equal(r.ok, false);
+});
+
+test('an unaccepted Xcode licence says to run sudo xcodebuild -license, in the core\'s words, not to install the tools again', async () => {
+  const r = await runChecks({ platform: 'darwin', env: {}, providers: async () => [claudeReady], which: bins({ git: '/usr/bin/git', claude: '/c' }), run: gitFails(LICENCE), head: () => '' });
+  const git = r.items[0];
+  assert.equal(git.state, 'broken');
+  assert.equal(git.detail, explainGitFailure(LICENCE));
+  assert.deepEqual(git.steps?.map((s) => s.command), ['sudo xcodebuild -license']);
+  assert.ok(!JSON.stringify(git).includes('xcode-select --install'));
+  assert.equal(r.ok, false);
+});
+
+test("git that can't find Apple's command line tools says to install them, in the core's words", async () => {
+  const out = 'xcrun: error: invalid active developer path (/Library/Developer/CommandLineTools), missing xcrun at: /Library/Developer/CommandLineTools/usr/bin/xcrun';
+  const r = await runChecks({ platform: 'darwin', env: {}, providers: async () => [claudeReady], which: bins({ git: '/usr/bin/git', claude: '/c' }), run: gitFails(out), head: () => '' });
+  assert.equal(r.items[0].state, 'broken');
+  assert.equal(r.items[0].detail, explainGitFailure(out));
+  assert.equal(r.items[0].steps?.[0].command, 'xcode-select --install');
+});
+
+test('a real git that prints the licence text and exits 69 is caught by the default runner', { skip: process.platform === 'win32' ? 'a shell script stands in for git' : false }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-git-'));
+  try {
+    const git = join(dir, 'git');
+    // What /usr/bin/git prints on a Mac where the licence was never accepted.
+    writeFileSync(git, `#!/bin/sh\necho "${LICENCE}" >&2\nexit 69\n`, { mode: 0o755 });
+    const r = await runChecks({ platform: 'darwin', env: {}, providers: async () => [claudeReady], which: bins({ git, claude: '/c' }), head: () => '' });
+    assert.equal(r.items[0].state, 'broken');
+    assert.equal(r.items[0].detail, explainGitFailure(LICENCE));
+    assert.equal(r.items[0].steps?.[0].command, 'sudo xcodebuild -license');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('Node.js is checked only when a CLI was installed with npm, and missing node is a problem then', async () => {

@@ -4,7 +4,7 @@
 // comes with plain steps; a step's command can be copied with one click in the app.
 import { openSync, readSync, closeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { findExecutable, npmShimTarget, type ProviderInfo } from '@orchez/core';
+import { explainGitFailure, findExecutable, npmShimTarget, type ProviderInfo } from '@orchez/core';
 
 export interface FixStep {
   text: string;
@@ -42,7 +42,7 @@ export interface CheckDeps {
   /** Providers as the daemon describes them. */
   providers: () => Promise<ProviderInfo[]>;
   which?: (cmd: string) => string | null;
-  /** Runs a short command; returns its exit code and first line of output. */
+  /** Runs a short command; returns its exit code and output (stdout, then stderr). */
   run?: (cmd: string, args: string[]) => { code: number | null; out: string };
   /** The first bytes of a file (to see a `#!/usr/bin/env node` line). */
   head?: (path: string) => string;
@@ -76,8 +76,7 @@ export function toStep(text: string): FixStep {
 
 function defaultRun(cmd: string, args: string[]) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
-  const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim().split(/\r?\n/)[0] ?? '';
-  return { code: r.error ? null : r.status, out };
+  return { code: r.error ? null : r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() };
 }
 
 function defaultHead(path: string): string {
@@ -134,9 +133,15 @@ function checkGit(platform: NodeJS.Platform, which: (c: string) => string | null
   }
   const v = run(path, ['--version']);
   if (v.code !== 0) {
-    return { ...base, ok: false, state: 'broken', detail: `Git at ${path} did not run${v.out ? `: ${v.out.slice(0, 160)}` : '.'}`, ...fix };
+    // The same words as the core uses when a job's git fails, so the app and a failed plan agree.
+    const why = explainGitFailure(v.out);
+    if (why?.includes('xcodebuild -license')) {
+      return { ...base, ok: false, state: 'broken', detail: why, steps: [{ text: 'Accept the Xcode licence in Terminal (it asks for your Mac password)', command: 'sudo xcodebuild -license' }], docsUrl: fix.docsUrl };
+    }
+    const first = v.out.split(/\r?\n/)[0] ?? '';
+    return { ...base, ok: false, state: 'broken', detail: why ?? `Git at ${path} did not run${first ? `: ${first.slice(0, 160)}` : '.'}`, ...fix };
   }
-  return { ...base, ok: true, state: 'ready', detail: v.out.replace(/^git version /, 'Version '), path };
+  return { ...base, ok: true, state: 'ready', detail: (v.out.split(/\r?\n/)[0] ?? '').replace(/^git version /, 'Version '), path };
 }
 
 /** True if this CLI is a JavaScript program that needs `node` on PATH (an npm install). */
@@ -182,7 +187,7 @@ export async function runChecks(deps: CheckDeps): Promise<CheckReport> {
     const who = `${needNode.join(' and ')} ${needNode.length === 1 ? 'was' : 'were'} installed with npm and ${needNode.length === 1 ? 'runs' : 'run'} on Node.js`;
     items.push(
       node && v?.code === 0
-        ? { id: 'node', group: 'tools', label: 'Node.js', ok: true, state: 'ready', detail: `${v.out}. ${who}.`, path: node }
+        ? { id: 'node', group: 'tools', label: 'Node.js', ok: true, state: 'ready', detail: `${v.out.split(/\r?\n/)[0]}. ${who}.`, path: node }
         : { id: 'node', group: 'tools', label: 'Node.js', ok: false, state: node ? 'broken' : 'missing', detail: `${who}, which is not installed.`, steps: nodeSteps(platform), docsUrl: 'https://nodejs.org/en/download' },
     );
   }
