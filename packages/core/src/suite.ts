@@ -71,7 +71,8 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
     const get = (w: string) => n(new RegExp(`(\\d+) ${w}\\b`).exec(py)?.[1]);
     const counts = { passed: get('passed'), failed: get('failed'), errors: get('errors?'), skipped: get('skipped') };
     // "FAILED tests/x.py::test_y - AssertionError" (the message after " - " isn't part of the id).
-    const failing = ids(/^(?:FAILED|ERROR) (.+?)(?: - .*)?$/);
+    // A bare "ERROR  - …" is a collection error, not a test.
+    const failing = ids(/^(?:FAILED|ERROR) ([^\s-].*?)(?: - .*)?$/);
     return { counts, failing, complete: failing.length >= counts.failed + counts.errors };
   }
   // vitest: "Tests  2 failed | 10 passed (12)"
@@ -124,6 +125,11 @@ export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: bo
       : { outcome: 'error', counts: null, failing: [], complete: false, why: `it stopped with an error and printed no test results: ${lastLine(output)}` };
   }
   const bad = parsed.counts.failed + parsed.counts.errors;
+  if (!ok && !parsed.counts.passed && !parsed.counts.failed && parsed.counts.errors && !parsed.failing.length) {
+    // Errors before any test ran (pytest's collection errors): the suite didn't run.
+    const line = stripAnsi(output).split('\n').find((l) => /^ERROR\b/.test(l))?.replace(/^ERROR\s+(?:-\s+)?/, '') ?? lastLine(output);
+    return { outcome: 'error', counts: parsed.counts, failing: [], complete: false, why: `it stopped before any test ran: ${line.length > 200 ? `${line.slice(0, 199)}…` : line}` };
+  }
   if (ok && bad === 0) {
     if (parsed.counts.passed === 0 && parsed.counts.skipped === 0) return { outcome: 'error', counts: parsed.counts, failing: [], complete: true, why: 'it found no tests' };
     return { outcome: 'passed', counts: parsed.counts, failing: [], complete: true };
@@ -369,6 +375,9 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
     '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.security.agent") (global-name "com.apple.secd"))',
     `(deny file-read* ${sub(closedReads)})`,
     `(allow file-read* ${sub(openReads)})`,
+    // Looking up a path's details (not its contents or a folder's list) stays possible everywhere:
+    // test runners stat the folders above the project, looking for their config files.
+    '(allow file-read-metadata)',
     `(deny file-read* ${sub(sensitive)})`,
     '(deny file-write*)',
     `(allow file-write* ${sub([cwd, tmp])} (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (subpath "/dev/fd"))`,
@@ -431,13 +440,28 @@ export function baselineBriefing(command: string, baseline: SuiteRecord | null, 
 }
 
 /** For a review or a check: the recorded run it may rely on, or why there is none. */
-export function evidenceBriefing(command: string, evidence: { record: SuiteRecord; verdict: SuiteVerdict } | null, byName: (id: string) => string, verb: 'reviewing' | 'checking'): string {
+export function evidenceBriefing(
+  command: string,
+  evidence: { record: SuiteRecord; verdict: SuiteVerdict } | null,
+  byName: (id: string) => string,
+  verb: 'reviewing' | 'checking',
+  latest: { record: SuiteRecord; verdict: SuiteVerdict } | null = null,
+): string {
   const head = '## Test results Orchez recorded';
-  if (!evidence) return `${head}\nNo run of the whole suite is recorded for exactly this code (or the last one had failures that weren't there before). Run \`${command}\` yourself, exactly that, from the top folder, before you approve.`;
+  if (!evidence) {
+    const lines = [head];
+    if (latest?.verdict.state === 'new-failures') {
+      const f = latest.verdict.newFailures;
+      lines.push(`${byName(latest.record.by)} ran \`${command}\` on this exact code: ${f.length} test${f.length === 1 ? '' : 's'} failed that passed before this run: ${f.slice(0, 10).join(', ')}${f.length > 10 ? ` and ${f.length - 10} more` : ''}. Find out whether the change caused ${f.length === 1 ? 'it' : 'them'}.`);
+    }
+    lines.push(`No run of the whole suite is recorded for exactly this code${latest?.verdict.state === 'new-failures' ? ' that you can rely on' : ''}. Run \`${command}\` yourself, exactly that, from the top folder, before you approve.`);
+    return lines.join('\n');
+  }
   const { record, verdict } = evidence;
   const known = verdict.state === 'known-failures' ? `; the ${verdict.known.length} failure${verdict.known.length === 1 ? '' : 's'} already failed before this run` : '';
+  const when = record.by === 'orchez' ? 'after the last change' : 'after its last change';
   return [
-    `${head}\n${byName(record.by)} ran \`${command}\` on commit ${short(record.commit)}, the exact code you are ${verb}, after its last change: ${countsText(record.counts)}${known}.`,
+    `${head}\n${byName(record.by)} ran \`${command}\` on commit ${short(record.commit)}, the exact code you are ${verb}, ${when}: ${countsText(record.counts)}${known}.`,
     'Orchez recorded that run itself, so you don’t need to run the whole suite again: spend your turn on the change. Run the new or changed tests, or a quick reproduction, if you have a doubt.',
     'If you rely on this run, report "verified" as "executed" and say so in "how".',
   ].join('\n');

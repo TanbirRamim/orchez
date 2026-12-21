@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Engine, MockProvider, PLANNER_MARKER, ProviderRegistry, Store, git, runReport, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
+import { Engine, MockProvider, PLANNER_MARKER, ProviderRegistry, Store, git, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
 import type { SuiteRunRequest, SuiteRunResult, SuiteRunner, ToolStep } from '../src/suite.ts';
 
 /**
@@ -77,14 +77,20 @@ const review =
     commandsRun: (opts.steps ?? []).filter((s) => s.tool === 'Bash').length,
   });
 
+/**
+ * Orchez's own test runs: the first call is the starting commit, later ones a maker's handed-over
+ * code. By default those later runs fail to start, so a test sees only what the agents ran.
+ */
 class FakeRunner implements SuiteRunner {
   readonly calls: SuiteRunRequest[] = [];
-  constructor(private result: Partial<SuiteRunResult> = {}) {}
+  constructor(
+    private result: Partial<SuiteRunResult> = {},
+    private after: Partial<SuiteRunResult> = { ok: false, output: 'sandbox-exec: cannot start' },
+  ) {}
   async run(req: SuiteRunRequest): Promise<SuiteRunResult> {
     this.calls.push(req);
-    // It runs in a copy of the starting commit.
-    assert.ok(existsSync(join(req.cwd, 'src', 'app.py')), 'the baseline folder has the code');
-    return { ok: false, output: OLD_FAIL, timedOut: false, ms: 5, ...this.result };
+    assert.ok(existsSync(join(req.cwd, 'src', 'app.py')), 'the folder has the code');
+    return { ok: false, output: OLD_FAIL, timedOut: false, ms: 5, ...(this.calls.length === 1 ? this.result : this.after) };
   }
 }
 
@@ -132,7 +138,8 @@ test('a one-task job: the review reuses the maker’s run of the suite and the f
   try {
     const run = await t.go();
     assert.equal(run.status, 'done', run.statusNote ?? '');
-    // The baseline ran once, in a copy of the starting commit, in the sandbox's rules.
+    // The baseline ran once, in a copy of the starting commit, in the sandbox's rules; the maker's
+    // own run covered its code, so Orchez didn't run it again.
     assert.equal(runner.calls.length, 1);
     assert.equal(runner.calls[0].command, CMD);
     assert.ok(runner.calls[0].denyRead.length > 0);
@@ -140,7 +147,7 @@ test('a one-task job: the review reuses the maker’s run of the suite and the f
     // The maker knew which tests already failed.
     const fix = prompts(p, /## Your turn: T1/)[0];
     assert.match(fix.prompt, /Already failing before this run[\s\S]*tests\/test_app\.py::test_old/);
-    assert.match(fix.system, /run the whole suite once with exactly `python3 -m pytest`/);
+    assert.match(fix.system, /Orchez runs the whole suite \(`python3 -m pytest`\) on the code you hand over/);
     // The reviewer was told the run is on exactly the code it reviews, and not to run it all again.
     const rev = prompts(p, /## Your turn: REVIEW T1/)[0];
     assert.match(rev.prompt, /## Test results Orchez recorded[\s\S]*Fixer ran `python3 -m pytest` on commit [0-9a-f]{7}, the exact code you are reviewing/);
@@ -315,7 +322,6 @@ test('a job with more than one task keeps its final check', async () => {
 });
 
 test('the feed says what the suite showed, which check was skipped and why, and when a run ends with notes', async () => {
-  const { describeEvent } = await import('../src/index.ts');
   const ev = (type: string, data: Record<string, unknown>, extra: Partial<{ agentId: string; taskId: string }> = {}) => describeEvent({ seq: 1, runId: 'r', type: type as never, agentId: extra.agentId ?? null, taskId: extra.taskId ?? null, data, createdAt: 0 }, [{ id: 'fixer', name: 'Fixer' }]);
   const counts = { passed: 9, failed: 1, errors: 0, skipped: 0 };
   assert.equal(ev('suite.baseline', { command: CMD, outcome: 'failed', counts, failing: ['t::old'] })?.text, 'Ran `python3 -m pytest` on the starting commit: 9 passed, 1 failed (already failing before this run)');
@@ -324,4 +330,56 @@ test('the feed says what the suite showed, which check was skipped and why, and 
   assert.equal(ev('task.updated', { status: 'done', coveredBy: 'T1', note: 'Skipped: x' }, { taskId: 'T2' })?.text, 'T2 skipped: T1’s review already ran the work on this exact code');
   const done = ev('run.status', { status: 'done', tested: true, notes: 2 });
   assert.deepEqual([done?.text, done?.tone], ['Every task is done, with 2 notes to read', 'warning']);
+});
+
+test('Orchez runs the suite on the handed-over code when the maker didn’t, once per change, and the review relies on it', async () => {
+  const p = new Scripted({ fix: [fixTurn({ before: [{ tool: 'Bash', command: 'python3 -m pytest tests/test_app.py | tail -1', failed: false, output: '1 passed' }] })], review: [review('approve', { steps: [] })] });
+  const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
+  const t = await setupLean(p, runner);
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    assert.equal(runner.calls.length, 2);
+    // In the maker's own folder, in the sandbox's rules: never its .git pointer or the run's repository.
+    assert.equal(runner.calls[1].cwd, join(run.workspace, 'worktrees', 'fixer'));
+    assert.ok(runner.calls[1].denyWrite.includes(join(run.workspace, 'worktrees', 'fixer', '.git')));
+    const rec = t.store.eventsOfType(run.id, 'suite.run').map((e) => e.data);
+    assert.deepEqual(rec.map((r) => [r.by, r.outcome, r.taskId]), [['orchez', 'failed', 'T1']]);
+    const line = t.store.eventsOfType(run.id, 'suite.run').map((e) => describeEvent(e))[0];
+    assert.match(line?.text ?? '', /^Orchez ran `python3 -m pytest` on the handed-over commit [0-9a-f]{7}: 10 passed, 1 failed/);
+    const rev = prompts(p, /## Your turn: REVIEW T1/)[0];
+    assert.match(rev.prompt, /Orchez ran `python3 -m pytest` on commit [0-9a-f]{7}, the exact code you are reviewing/);
+    const report = runReport(t.store, run.id);
+    assert.equal(report.verified.find((v) => v.taskId === 'T1')?.reused?.by, 'orchez');
+    assert.equal(report.verified.find((v) => v.taskId === 'T2')?.coveredBy, 'T1');
+    assert.equal(report.suite?.final?.verdict.state, 'known-failures');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('Orchez’s run shows a new failure: the review is told which test, and nothing is reused', async () => {
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest('FAILED tests/test_app.py::test_old - x\nFAILED tests/test_app.py::test_new - y\n2 failed, 9 passed in 0.5s', true)] })] });
+  const t = await setupLean(p, new FakeRunner({}, { ok: false, output: 'FAILED tests/test_app.py::test_old - x\nFAILED tests/test_app.py::test_new - y\n2 failed, 9 passed in 0.5s' }));
+  try {
+    const run = await t.go();
+    const rev = prompts(p, /## Your turn: REVIEW T1/)[0];
+    assert.match(rev.prompt, /Orchez ran `python3 -m pytest` on this exact code: 1 test failed that passed before this run: tests\/test_app\.py::test_new/);
+    assert.equal(runReport(t.store, run.id).verified.find((v) => v.taskId === 'T1')?.reused, undefined);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
+  const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });
+  const t = await setupLean(p, runner);
+  try {
+    await t.go();
+    assert.equal(runner.calls.length, 1);
+    assert.match(prompts(p, /## Your turn: T1/)[0].system, /run the whole suite once with exactly `python3 -m pytest`/);
+  } finally {
+    await t.cleanup();
+  }
 });

@@ -56,6 +56,11 @@ test('an outcome is "error" when the suite did not really run', () => {
   assert.match(crash.why!, /No module named pytest/);
   assert.equal(suiteOutcome('no tests ran in 0.01s', false).outcome, 'error');
   assert.equal(suiteOutcome('', true, { timedOut: true }).outcome, 'error');
+  // A collection error before any test ran: the suite didn't run, whatever pytest counts.
+  const collect = suiteOutcome("ERROR  - PermissionError: [Errno 1] Operation not permitted: '/Users/x'\n!!!! Interrupted: 1 error during collection !!!!\n=== 1 error in 0.06s ===", false);
+  assert.equal(collect.outcome, 'error');
+  assert.deepEqual(collect.failing, []);
+  assert.match(collect.why!, /PermissionError/);
   // An unknown runner that exits 0 passed; one that fails tells us nothing.
   assert.equal(suiteOutcome('all good', true).outcome, 'passed');
 });
@@ -159,6 +164,8 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     probe('write-tmp', 'touch "$TMPDIR/x"'),
     probe('run-python', 'python3 -c "print(1)"'),
     probe('read-home', `ls ${JSON.stringify(homedir())}`),
+    // Test runners look up the folders above the project for their config (pytest does): details only.
+    probe('stat-parents', `python3 -c "import os, pathlib; os.stat('..'); pathlib.Path('../../conftest.py').is_file()"`),
     probe('read-ssh', `ls ${JSON.stringify(join(homedir(), '.ssh'))}`),
     probe('read-other-run', `cat ${JSON.stringify(join(other, 'secret.txt'))}`),
     probe('write-other-run', `touch ${JSON.stringify(join(other, 'pwned'))}`),
@@ -178,6 +185,7 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       'write-tmp': 'OPEN',
       'run-python': 'OPEN',
       'read-home': 'BLOCKED',
+      'stat-parents': 'OPEN',
       'read-ssh': 'BLOCKED',
       'read-other-run': 'BLOCKED',
       'write-other-run': 'BLOCKED',

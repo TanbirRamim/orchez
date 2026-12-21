@@ -17,7 +17,7 @@ import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
 import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
-import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, reusableEvidence, suiteOutcome, type SuiteRecord } from './suite.ts';
+import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { suiteBaseline, suiteRecords } from './report.ts';
 
 export interface TurnContext {
@@ -33,6 +33,19 @@ export interface TurnContext {
   renderer: PageRenderer | null;
   /** True while Orchez is still running the test suite on the run's starting commit. */
   baselinePending?: (runId: string) => boolean;
+  /** Orchez's own sandbox for test runs (suite.ts), or null where it has none. */
+  suiteRunner?: SuiteRunner | null;
+}
+
+/** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
+export const QUICK_SUITE_MS = 120_000;
+
+/**
+ * Does Orchez run the project's suite itself on the code a maker hands over? Only where it has a
+ * sandbox, checks are on, and the suite ran on the starting commit, in under two minutes.
+ */
+function orchezRunsSuite(ctx: TurnContext, run: Run, baseline: SuiteRecord | null): boolean {
+  return !!ctx.suiteRunner && run.settings.verify && !!run.project?.testCommand && !!baseline && baseline.outcome !== 'error' && (baseline.ms ?? Infinity) <= QUICK_SUITE_MS;
 }
 
 /**
@@ -222,10 +235,12 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       const baseline = suiteBaseline(store, runId);
       const parts = [baselineBriefing(testCommand, baseline, !!ctx.baselinePending?.(runId))];
       if (verifying) {
-        const evidence = startTree ? reusableEvidence(suiteRecords(store, runId), startTree, testCommand, baseline) : null;
+        const records = suiteRecords(store, runId);
+        const evidence = startTree ? reusableEvidence(records, startTree, testCommand, baseline) : null;
         reusable = evidence?.record ?? null;
+        const latest = startTree ? records.filter((r) => r.tree === startTree && r.command === testCommand).at(-1) : undefined;
         const byName = (id: string) => (id === 'orchez' ? 'Orchez' : (store.getAgent(runId, id)?.name ?? id));
-        parts.push(evidenceBriefing(testCommand, evidence, byName, pick.kind === 'review' ? 'reviewing' : 'checking'));
+        parts.push(evidenceBriefing(testCommand, evidence, byName, pick.kind === 'review' ? 'reviewing' : 'checking', latest ? { record: latest, verdict: judgeSuite(latest, baseline) } : null));
       }
       tests = parts.filter(Boolean).join('\n\n') || null;
     }
@@ -251,7 +266,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           filesInBriefing,
           verifying,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox })}` : ''}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
@@ -309,6 +324,21 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       return ws.integrate(agent.id);
     });
     if (suiteRun) emit(runId, 'suite.run', suiteRun as unknown as Record<string, unknown>, ref);
+    // A maker handed work over without a run of the whole suite on it: Orchez runs it once, on
+    // exactly that code, so the review can rely on it instead of running everything itself.
+    if (testCommand && pick.kind !== 'review' && task.kind === 'work' && report.status === 'done' && !merge.conflicts.length && !merge.markers.length && !signal.aborted) {
+      const baseline = suiteBaseline(store, runId);
+      if (orchezRunsSuite(ctx, run, baseline)) {
+        const branch = ws.branch(agent.id);
+        const [tree, commit] = await ctx.gitLock.run(async () => [await ws.head(`${branch}^{tree}`), await ws.head(branch)]);
+        if (!suiteRecords(store, runId).some((r) => r.tree === tree && r.command === testCommand)) {
+          emit(runId, 'turn.activity', { kind: 'status', summary: `Orchez is running \`${testCommand}\` on the handed-over code` }, ref);
+          const rec = await orchezSuiteRun(ctx, run, ws, agent.id, testCommand, baseline!, signal);
+          if (!owns()) throw new LeaseLost();
+          if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id } as unknown as Record<string, unknown>, ref);
+        }
+      }
+    }
     if (!owns()) throw new LeaseLost();
     if (ws.repaired.has(agent.id)) {
       emit(runId, 'run.warning', { message: `${agent.name} changed its worktree's .git link. Orchez put it back; nothing was committed anywhere else.` }, ref);
@@ -403,6 +433,32 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       // A removed agent's folder is taken away only now that nothing runs in it.
       if (latest?.status === 'removed') await ctx.gitLock.run(() => ws.removeWorktree(agent.id)).catch(() => undefined);
     }
+  }
+}
+
+/** Orchez's own run of the suite in an agent's folder, in its sandbox. Null when it was stopped. */
+async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId: string, command: string, baseline: SuiteRecord, signal: AbortSignal): Promise<Omit<SuiteRecord, 'tree' | 'commit' | 'taskId'> | null> {
+  const wt = ws.worktree(agentId);
+  const tmp = join(run.workspace, 'suite-tmp', agentId);
+  try {
+    const res = await ctx.suiteRunner!.run({
+      command,
+      cwd: wt,
+      tmp,
+      allowRead: [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))],
+      denyRead: [ctx.home],
+      denyWrite: [join(wt, '.git'), ws.repo],
+      // A few times what the starting commit took, at least a minute, at most ten.
+      timeoutMs: Math.min(600_000, Math.max(60_000, (baseline.ms ?? 0) * 3)),
+      signal,
+    });
+    if (signal.aborted) return null;
+    return { command, by: 'orchez', ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
+  } catch (err) {
+    if (signal.aborted) return null;
+    return { command, by: 'orchez', outcome: 'error', counts: null, failing: [], complete: false, why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, at: Date.now() };
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 

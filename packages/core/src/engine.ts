@@ -916,7 +916,7 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id) };
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner };
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {

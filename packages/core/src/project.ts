@@ -671,14 +671,16 @@ export async function projectOverview(project: ProjectRef, repo: string): Promis
 }
 
 /** The part of every agent's system prompt that is about working in someone's project. */
-export function projectRules(project: ProjectRef, opts: { linked?: boolean } = { linked: true }): string {
+export function projectRules(project: ProjectRef, opts: { linked?: boolean; orchezRunsSuite?: boolean } = { linked: true }): string {
   const lines = [
     '## Working in an existing project',
     `Your folder is a copy of the person's project ${project.name}. Read the code around a change before you make it, and follow the project's own style.`,
     '- Change only what your task needs. Don’t reformat files, rename things or tidy up code you aren’t asked to touch: the person reviews every changed line.',
     '- Add or update a test for every change in behaviour, next to the project’s existing tests.',
     project.testCommand
-      ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Then, after your last change and before you report, run the whole suite once with exactly \`${project.testCommand}\` (nothing added, no pipe). Orchez records that run for the code you hand over, and the reviewer uses it instead of running everything again.`
+      ? opts.orchezRunsSuite
+        ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Orchez runs the whole suite (\`${project.testCommand}\`) on the code you hand over and shows the result to the reviewer, so you don't need to run all of it yourself.`
+        : `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Then, after your last change and before you report, run the whole suite once with exactly \`${project.testCommand}\` (nothing added, no pipe). Orchez records that run for the code you hand over, and the reviewer uses it instead of running everything again.`
       : '- Find out how the project runs its tests (README, build files) and use that.',
     '- Don’t commit build output, caches or installed dependencies.',
   ];

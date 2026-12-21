@@ -101,7 +101,7 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
         ? { ...base, who: 'Orchez', text: `Could not run \`${s(d.command)}\` on the starting commit: ${s(d.why)}`, tone: 'warning' }
         : { ...base, who: 'Orchez', text: `Ran \`${s(d.command)}\` on the starting commit: ${countsLine(d.counts)}${d.outcome === 'failed' ? ' (already failing before this run)' : ''}`, tone: 'neutral' };
     case 'suite.run':
-      return { ...base, text: `Ran \`${s(d.command)}\` on commit ${s(d.commit).slice(0, 7)}: ${d.outcome === 'error' ? `it did not run (${s(d.why)})` : countsLine(d.counts)}${d.outcome === 'passed' ? ' (recorded for reuse)' : ''}`, tone: 'neutral', minor: true };
+      return { ...base, text: `${d.by === 'orchez' ? 'Orchez ran' : 'Ran'} \`${s(d.command)}\` on ${d.by === 'orchez' ? 'the handed-over commit' : 'commit'} ${s(d.commit).slice(0, 7)}: ${d.outcome === 'error' ? `it did not run (${s(d.why)})` : countsLine(d.counts)}${d.outcome === 'passed' ? ' (recorded for reuse)' : ''}`, tone: 'neutral', minor: true };
     case 'git.conflict':
       return { ...base, text: `Merge conflict in ${Array.isArray(d.files) ? d.files.join(', ') : ''}`, tone: 'warning' };
     default:
