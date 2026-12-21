@@ -68,7 +68,6 @@ apps/cli          the `orchez` command: main.ts (commands), commands.ts (help, f
 apps/daemon       HTTP + live events API on 127.0.0.1:4317, serves the built web UI
 apps/web          React UI (Vite); test/ui.test.ts drives it in headless Chrome
 packages/orchez   the npm package: build.mjs bundles the CLI, daemon and core into one file, plus the built web UI
-packages/orchez   the npm package: build.mjs bundles the CLI, daemon and core into one file, plus the built web UI
 scripts/smoke     helpers for checking real runs by hand
 ```
 
