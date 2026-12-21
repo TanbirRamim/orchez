@@ -514,3 +514,37 @@ test('a daemon that cannot take its port closes the database it opened', async (
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('closing the daemon does not wait for an open event stream (a run page left open)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-sse-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  let closed = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const run = await d.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+    const res = await fetch(`http://127.0.0.1:${d.port}/api/runs/${run.id}/events?after=0`);
+    assert.equal(res.headers.get('content-type')?.split(';')[0], 'text/event-stream');
+    reader = res.body!.getReader();
+    await reader.read(); // the stream is open and has said something
+    const t = Date.now();
+    const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 3000).unref());
+    const outcome = await Promise.race([d.close().then(() => 'closed' as const), timeout]);
+    assert.equal(outcome, 'closed', 'close() finished with the stream still open');
+    closed = true;
+    assert.ok(Date.now() - t < 3000);
+    // The client sees the stream end instead of hanging on a dead daemon.
+    const r = reader;
+    await r.read().then(
+      async function drain(x): Promise<void> {
+        if (!x.done) return r.read().then(drain);
+      },
+      () => undefined,
+    );
+  } finally {
+    if (!closed) {
+      await reader?.cancel().catch(() => undefined);
+      await d.close();
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});

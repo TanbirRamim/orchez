@@ -147,10 +147,41 @@ export class SiteServers {
   }
 }
 
-export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServers } = {}) {
+/**
+ * The live event streams (a run page left open). The server can't close while one is open,
+ * and each one reads the database, so shutting down ends them first and waits until they
+ * have stopped reading.
+ */
+export class EventStreams {
+  private ac = new AbortController();
+  private live = new Set<Promise<void>>();
+
+  get signal(): AbortSignal {
+    return this.ac.signal;
+  }
+
+  /** Runs one stream's loop and keeps it until it ends. */
+  track(loop: Promise<void>): Promise<void> {
+    const p = loop.finally(() => this.live.delete(p));
+    this.live.add(p);
+    return p;
+  }
+
+  /** Tells every stream to end; `ended` waits for their loops to return. */
+  endAll(): void {
+    this.ac.abort();
+  }
+
+  async ended(): Promise<void> {
+    await Promise.allSettled([...this.live]);
+  }
+}
+
+export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServers; streams?: EventStreams } = {}) {
   const app = new Hono();
   const { store } = engine;
   const sites = opts.sites ?? new SiteServers();
+  const streams = opts.streams ?? new EventStreams();
 
   app.use('*', async (c, next) => {
     const host = (c.req.header('host') ?? '').replace(/:\d+$/, '');
@@ -375,23 +406,36 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
   app.get('/api/runs/:id/events', (c) => {
     const r = run(c);
     let after = Number(c.req.header('last-event-id') ?? c.req.query('after') ?? 0) || 0;
-    return streamSSE(c, async (stream) => {
-      let closed = false;
-      stream.onAbort(() => {
-        closed = true;
-      });
-      let idle = 0;
-      while (!closed) {
-        const batch = store.eventsAfter(r.id, after, 500);
-        for (const e of batch) {
-          await stream.writeSSE({ id: String(e.seq), event: 'event', data: JSON.stringify(e) });
-          after = e.seq;
-        }
-        if (!batch.length && ++idle % 40 === 0) await stream.writeSSE({ event: 'ping', data: '{}' });
-        if (batch.length) idle = 0;
-        await stream.sleep(batch.length === 500 ? 0 : 250);
-      }
-    });
+    return streamSSE(c, (stream) =>
+      streams.track(
+        (async () => {
+          let closed = false;
+          stream.onAbort(() => {
+            closed = true;
+          });
+          // The daemon is shutting down: end the stream so the server can close.
+          const { signal } = streams;
+          if (signal.aborted) return;
+          const stop = () => void stream.abort();
+          signal.addEventListener('abort', stop, { once: true });
+          try {
+            let idle = 0;
+            while (!closed && !signal.aborted) {
+              const batch = store.eventsAfter(r.id, after, 500);
+              for (const e of batch) {
+                await stream.writeSSE({ id: String(e.seq), event: 'event', data: JSON.stringify(e) });
+                after = e.seq;
+              }
+              if (!batch.length && ++idle % 40 === 0) await stream.writeSSE({ event: 'ping', data: '{}' });
+              if (batch.length) idle = 0;
+              await stream.sleep(batch.length === 500 ? 0 : 250);
+            }
+          } finally {
+            signal.removeEventListener('abort', stop);
+          }
+        })(),
+      ),
+    );
   });
 
   // Anything else under /api is a mistake, not a page.
@@ -466,7 +510,8 @@ export async function startDaemon(
   const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
   const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
   const sites = new SiteServers();
-  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites });
+  const streams = new EventStreams();
+  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites, streams });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
@@ -504,7 +549,15 @@ export async function startDaemon(
       clearInterval(sweep);
       await sites.close();
       await engine.shutdown();
-      await new Promise<void>((res) => server.close(() => res()));
+      // An open run page holds an event stream, and server.close() waits for every
+      // connection: end the streams, drop the connections (a write stuck on a client that
+      // stopped reading fails then), and let the streams stop reading the database before
+      // it closes.
+      streams.endAll();
+      const closing = new Promise<void>((res) => server.close(() => res()));
+      if ('closeAllConnections' in server) server.closeAllConnections();
+      await streams.ended();
+      await closing;
       store.close();
     },
   };
