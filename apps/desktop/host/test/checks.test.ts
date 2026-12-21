@@ -177,3 +177,17 @@ test('toStep keeps plain steps plain', () => {
     command: 'curl -fsSL https://chatgpt.com/codex/install.sh | sh',
   });
 });
+
+test('ORCHEZ_GIT, which the engine runs, is the git the check runs too', async () => {
+  const ran: string[] = [];
+  const r = await runChecks({
+    platform: 'darwin',
+    env: { ORCHEZ_GIT: '/opt/git-2.48/bin/git' },
+    providers: async () => [claudeReady],
+    which: bins({ git: '/usr/bin/git', claude: '/c' }),
+    run: (cmd, args) => (ran.push(cmd), okRun(cmd, args)),
+    head: () => '',
+  });
+  assert.equal(r.items[0].path, '/opt/git-2.48/bin/git');
+  assert.deepEqual(ran, ['/opt/git-2.48/bin/git']);
+});

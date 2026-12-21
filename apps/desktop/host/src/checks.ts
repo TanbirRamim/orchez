@@ -4,6 +4,7 @@
 // comes with plain steps; a step's command can be copied with one click in the app.
 import { openSync, readSync, closeSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { posix, win32 } from 'node:path';
 import { explainGitFailure, findExecutable, npmShimTarget, type ProviderInfo } from '@orchez/core';
 
 export interface FixStep {
@@ -121,10 +122,12 @@ function nodeSteps(platform: NodeJS.Platform): FixStep[] {
   return [{ text: 'Install Node.js 22 or newer from your package manager or nodejs.org' }];
 }
 
-function checkGit(platform: NodeJS.Platform, which: (c: string) => string | null, run: NonNullable<CheckDeps['run']>): CheckItem {
+function checkGit(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, which: (c: string) => string | null, run: NonNullable<CheckDeps['run']>): CheckItem {
   const base = { id: 'git', group: 'tools' as const, label: 'Git' };
   const fix = gitSteps(platform);
-  const path = which('git');
+  // The git the engine runs: ORCHEZ_GIT if set (a path, or a name on PATH), else git.
+  const cmd = env.ORCHEZ_GIT || 'git';
+  const path = (platform === 'win32' ? win32.isAbsolute(cmd) : posix.isAbsolute(cmd)) ? cmd : which(cmd);
   if (!path) return { ...base, ok: false, state: 'missing', detail: 'Git is not installed. Every agent works in its own git worktree.', ...fix };
   // /usr/bin/git on a Mac is a stub: without the command line tools, running it opens an
   // install dialog. Ask xcode-select instead, which never does.
@@ -158,7 +161,7 @@ export async function runChecks(deps: CheckDeps): Promise<CheckReport> {
   const which = deps.which ?? ((c: string) => findExecutable(c, { platform, env }));
   const run = deps.run ?? defaultRun;
   const head = deps.head ?? defaultHead;
-  const items: CheckItem[] = [checkGit(platform, which, run)];
+  const items: CheckItem[] = [checkGit(platform, env, which, run)];
 
   const providers = await deps.providers();
   const clis = providers.filter((p) => p.billing === 'subscription-cli');

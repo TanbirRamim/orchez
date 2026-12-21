@@ -2,8 +2,9 @@ name: Desktop release
 
 # Push a tag like desktop-v0.1.0 (the version in apps/desktop/package.json) to build the
 # desktop app on all three systems and attach it to a draft GitHub release. Publish the draft
-# by hand once the installers are checked; the app's updater reads latest.json from the
-# latest published release.
+# by hand once the installers are checked. Publishing it copies its latest.json to the
+# `desktop-latest` release, which is where the app's updater looks. (Not "the latest
+# release": CLI releases (v*) become latest too, and they have no latest.json.)
 #
 # Secrets: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the updater's
 # own minisign key; free, not an Apple or Windows certificate). Builds are unsigned on
@@ -11,7 +12,10 @@ name: Desktop release
 on:
   push:
     tags: ['desktop-v*']
+  # Run by hand only from a desktop-v* tag (choose the tag in "Use workflow from").
   workflow_dispatch:
+  release:
+    types: [published]
 
 permissions:
   contents: write
@@ -23,6 +27,8 @@ concurrency:
 jobs:
   build:
     name: ${{ matrix.name }}
+    # Never from a branch: tagName below would make a release called "main".
+    if: github.event_name != 'release' && startsWith(github.ref, 'refs/tags/desktop-v')
     strategy:
       fail-fast: false
       matrix:
@@ -110,3 +116,23 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
+
+  # When a desktop release is published, its latest.json becomes the one the app reads.
+  updater-pointer:
+    name: Point the updater at this release
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'desktop-v')
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Copy latest.json to the desktop-latest release
+        run: |
+          gh release download "$TAG" --pattern latest.json --dir "$RUNNER_TEMP"
+          if ! gh release view desktop-latest >/dev/null 2>&1; then
+            gh release create desktop-latest --prerelease --latest=false \
+              --title "Desktop updater" \
+              --notes "Holds latest.json for the desktop app's updater. Download Orchez from the desktop-v* releases."
+          fi
+          gh release upload desktop-latest "$RUNNER_TEMP/latest.json" --clobber
