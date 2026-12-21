@@ -223,7 +223,7 @@ test('planSpawn on Windows: a script with no node on PATH runs with this process
   const plan = (execPath: string) => planSpawn('C:\\t\\fake-claude.mjs', ['-p'], { platform: 'win32', env, isExecutable, execPath });
   assert.equal(plan('C:\\Program Files\\nodejs\\node.exe').command, 'C:\\Program Files\\nodejs\\node.exe');
   // Inside the desktop app this process is the engine host: never start another one.
-  assert.equal(plan('C:\\Users\\me\\AppData\\Local\\Orchez\\orchez-host.exe').command, 'node');
+  assert.throws(() => plan('C:\\Users\\me\\AppData\\Local\\Orchez\\orchez-host.exe'), (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
 });
 
 test('planSpawn on POSIX changes nothing, except that a relative path is made full from Orchez\'s folder', () => {
