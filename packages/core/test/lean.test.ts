@@ -83,6 +83,8 @@ const review =
  */
 class FakeRunner implements SuiteRunner {
   readonly calls: SuiteRunRequest[] = [];
+  /** Leave what test runs leave behind (a cache folder, a changed snapshot) in the folder. */
+  litter = false;
   constructor(
     private result: Partial<SuiteRunResult> = {},
     private after: Partial<SuiteRunResult> = { ok: false, output: 'sandbox-exec: cannot start' },
@@ -90,6 +92,11 @@ class FakeRunner implements SuiteRunner {
   async run(req: SuiteRunRequest): Promise<SuiteRunResult> {
     this.calls.push(req);
     assert.ok(existsSync(join(req.cwd, 'src', 'app.py')), 'the folder has the code');
+    if (this.litter) {
+      mkdirSync(join(req.cwd, '.suite-cache'), { recursive: true });
+      writeFileSync(join(req.cwd, '.suite-cache', 'v'), 'x');
+      writeFileSync(join(req.cwd, 'src', 'app.py'), 'changed by the test run\n');
+    }
     return { ok: false, output: OLD_FAIL, timedOut: false, ms: 5, ...(this.calls.length === 1 ? this.result : this.after) };
   }
 }
@@ -379,6 +386,26 @@ test('a slow suite isn’t run after every turn: the starting commit took over t
     await t.go();
     assert.equal(runner.calls.length, 1);
     assert.match(prompts(p, /## Your turn: T1/)[0].system, /run the whole suite once with exactly `python3 -m pytest`/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('what Orchez’s run of the suite leaves in a maker’s folder is cleaned up, never handed over', async () => {
+  const p = new Scripted({ fix: [fixTurn(), fixTurn()], review: [review('changes', { steps: [] }), review('approve', { steps: [] })] });
+  const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
+  runner.litter = true;
+  const t = await setupLean(p, runner);
+  try {
+    const run = await t.go();
+    const wt = join(run.workspace, 'worktrees', 'fixer');
+    assert.ok(!existsSync(join(wt, '.suite-cache')));
+    const status = await git(wt, ['status', '--porcelain']);
+    assert.equal(status.stdout.trim(), '');
+    const files = await git(join(run.workspace, 'main'), ['log', '--name-only', '--format=', 'HEAD']);
+    assert.doesNotMatch(files.stdout, /\.suite-cache/);
+    const app = await git(join(run.workspace, 'main'), ['show', 'HEAD:src/app.py']);
+    assert.doesNotMatch(app.stdout, /changed by the test run/);
   } finally {
     await t.cleanup();
   }

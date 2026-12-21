@@ -9,7 +9,7 @@ import { scrubSecrets } from './providers/api/common.ts';
 import type { Store } from './store.ts';
 import { isRecordedProcess, type Lock } from './lease.ts';
 import type { WorkPick } from './scheduler.ts';
-import { TURN_FOLDER, Workspace, dirtyMainNote } from './git.ts';
+import { TURN_FOLDER, Workspace, dirtyMainNote, git } from './git.ts';
 import { slugify } from './prompt.ts';
 import { buildBriefing, parseFileBlocks, parseReport, protocolInstructions, type TurnKind, type TurnReport, type Verification } from './protocol.ts';
 import { turnAbilities } from './abilities.ts';
@@ -459,6 +459,12 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
     return { command, by: 'orchez', outcome: 'error', counts: null, failing: [], complete: false, why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, at: Date.now() };
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+    // The maker's work is committed already: whatever the tests wrote (caches, snapshots) goes, so
+    // the next turn starts from, and hands over, exactly that commit.
+    await ctx.gitLock.run(async () => {
+      await git(wt, ['reset', '-q', '--hard', 'HEAD'], { allowFail: true });
+      await git(wt, ['clean', '-q', '-fd'], { allowFail: true });
+    });
   }
 }
 

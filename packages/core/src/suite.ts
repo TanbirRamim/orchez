@@ -394,7 +394,9 @@ export function defaultSuiteRunner(platform: NodeJS.Platform = process.platform)
   return {
     async run(req) {
       mkdirSync(req.tmp, { recursive: true, mode: 0o700 });
-      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: `${real(req.tmp)}/`, CI: '1', PYTHONDONTWRITEBYTECODE: '1', NO_COLOR: '1', FORCE_COLOR: '0' };
+      // The environment the agents' own runs see, less secrets: nothing that changes what the code
+      // under test prints (NO_COLOR or FORCE_COLOR fail dozens of a terminal library's tests).
+      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: `${real(req.tmp)}/`, PYTHONDONTWRITEBYTECODE: '1' };
       for (const name of secretEnvNames(env)) delete env[name];
       const started = Date.now();
       let timedOut = false;

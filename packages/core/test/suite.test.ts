@@ -174,9 +174,16 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     probe('network', 'curl -sS -m 5 https://example.com'),
     probe('keychain', 'security find-generic-password -s orchez-suite-probe-nonexistent'),
     probe('secret-env', 'test -n "$ORCHEZ_PROBE_TOKEN"'),
+    // The tests see the environment the agents' runs see: nothing that changes what the code
+    // prints (rich's tests fail by the dozen under NO_COLOR or FORCE_COLOR=0).
+    probe('colour-env', 'test -n "$ORCHEZ_PROBE_COLOUR" && test -z "${NO_COLOR+x}${FORCE_COLOR+x}"'),
   ].join('\n');
   writeFileSync(join(wt, 'probe.sh'), script);
   process.env.ORCHEZ_PROBE_TOKEN = 'shh';
+  process.env.ORCHEZ_PROBE_COLOUR = '1';
+  const colour = [process.env.NO_COLOR, process.env.FORCE_COLOR];
+  delete process.env.NO_COLOR;
+  delete process.env.FORCE_COLOR;
   try {
     const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], timeoutMs: 30_000 });
     const got = Object.fromEntries(r.output.trim().split('\n').map((l) => l.split(' ')).filter((p) => p.length === 2));
@@ -194,10 +201,14 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       network: 'BLOCKED',
       keychain: 'BLOCKED',
       'secret-env': 'BLOCKED',
+      'colour-env': 'OPEN',
     });
     assert.ok(!existsSync(join(homedir(), '.orchez-suite-probe')));
   } finally {
     delete process.env.ORCHEZ_PROBE_TOKEN;
+    delete process.env.ORCHEZ_PROBE_COLOUR;
+    if (colour[0] !== undefined) process.env.NO_COLOR = colour[0];
+    if (colour[1] !== undefined) process.env.FORCE_COLOR = colour[1];
     rmSync(orchez, { recursive: true, force: true });
   }
 });
