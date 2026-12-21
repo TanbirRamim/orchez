@@ -14,7 +14,7 @@ function openInBrowser(url: string): Promise<boolean> {
   if (process.env.ORCHEZ_NO_BROWSER) return Promise.resolve(false);
   const [cmd, args] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', url]] : [OPENER, [url]];
   return new Promise((res) => {
-    const child = spawn(cmd, args as string[], { stdio: 'ignore', detached: true });
+    const child = spawn(cmd, args as string[], { stdio: 'ignore', detached: true, windowsHide: false });
     child.once('error', () => res(false));
     child.once('spawn', () => {
       child.unref();

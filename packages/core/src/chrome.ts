@@ -133,7 +133,7 @@ export async function launchChrome(
   ];
   let child: ChildProcess;
   try {
-    child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+    child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
   } catch (err) {
     rmSync(profile, { recursive: true, force: true });
     throw err;
