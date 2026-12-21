@@ -187,7 +187,7 @@ export class Workspace {
   private worktreeGitDir(agentId: string): string | null {
     const wt = this.worktree(agentId);
     if (!existsSync(wt)) return null;
-    const realWt = realpathSync(wt);
+    const realWt = canonicalPath(wt);
     const base = join(this.repo, '.git', 'worktrees');
     if (!existsSync(base)) return null;
     const names = readdirSync(base);
@@ -196,7 +196,7 @@ export class Workspace {
     for (const name of names) {
       try {
         const pointer = readFileSync(join(base, name, 'gitdir'), 'utf8').trim();
-        if (realpathSync(dirname(pointer)) === realWt) return join(base, name);
+        if (canonicalPath(dirname(pointer)) === realWt) return join(base, name);
       } catch {
         // a stale entry whose folder is gone
       }
@@ -231,7 +231,7 @@ export class Workspace {
     if (st?.isFile()) {
       const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(p, 'utf8'));
       try {
-        if (m && realpathSync(m[1].trim()) === realpathSync(gitDir)) return;
+        if (m && canonicalPath(m[1].trim()) === canonicalPath(gitDir)) return;
       } catch {
         // points at something that doesn't exist: rewrite it
       }
@@ -510,6 +510,17 @@ export class Workspace {
  * a regular file; the text is left out when the file is larger than `maxBytes`.
  * Exported for tests.
  */
+/**
+ * A path in one spelling, for comparing two paths to the same folder. Git writes worktree
+ * pointers with forward slashes and long names (C:/Users/runneradmin/...), while the temp
+ * folder can come as an 8.3 short name (C:\\Users\\RUNNER~1\\...). The native realpath
+ * expands both, and Windows compares names without case.
+ */
+export function canonicalPath(p: string, platform: NodeJS.Platform = process.platform): string {
+  const real = realpathSync.native(p);
+  return platform === 'win32' ? real.toLowerCase() : real;
+}
+
 export function readFileNoFollow(abs: string, maxBytes: number): { size: number; text: string } | null {
   let fd: number;
   try {
@@ -521,6 +532,11 @@ export function readFileNoFollow(abs: string, maxBytes: number): { size: number;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return null;
+    // Windows has no O_NOFOLLOW, so the open above follows links. Check that the name still
+    // is the file that was opened, and not a link (everywhere, it costs one lstat).
+    const named = lstatSync(abs, { bigint: true });
+    const opened = fstatSync(fd, { bigint: true });
+    if (named.isSymbolicLink() || named.ino !== opened.ino || named.dev !== opened.dev) return null;
     if (st.size > maxBytes) return { size: st.size, text: '' };
     const buf = Buffer.alloc(st.size);
     let off = 0;
