@@ -168,6 +168,7 @@ Point Orchez at a git repository and the team works on your code instead of an e
 What it doesn't do yet:
 
 - Untracked files and the contents of submodules aren't copied. Orchez warns before the run.
+- Projects that use Git LFS are refused for now.
 - A dependency that has to write into `node_modules` or the venv at test time (some build caches, `pip install -e` in the sandbox) fails, because those folders are read-only to agents. An editable install in your venv points at your checkout, not the team's copy, so the team's tests import your unchanged code or can't read it at all: install the project normally, or run with `--no-verify`.
 - Workspaces (pnpm, npm or yarn) whose `node_modules` link to other packages of the repository (those links lead to your checkout, not the team's copy), Rust and Go projects that fetch crates or modules, and anything else that needs the network or caches in your home folder, won't build in the sandbox.
 - It never merges, pushes or opens a pull request. That stays with you.
