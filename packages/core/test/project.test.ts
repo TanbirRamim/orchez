@@ -11,9 +11,11 @@ import {
   envExcludes,
   expandPath,
   fileTree,
+  findEnvs,
   git,
   handBackName,
   handBackProject,
+  handBackSteps,
   inspectProject,
   linkEnvs,
   projectChanges,
@@ -21,6 +23,7 @@ import {
   projectOverview,
   projectRef,
   projectRules,
+  shellPath,
   type ProjectInfo,
   type Run,
 } from '../src/index.ts';
@@ -721,5 +724,98 @@ test('the copy has only the commit the run starts from: no tags, no other branch
     rmSync(run.workspace, { recursive: true, force: true });
   } finally {
     r.done();
+  }
+});
+
+test('commands to paste work for folders with spaces under the home folder', () => {
+  const root = join(homedir(), 'My Project');
+  const steps = handBackSteps({ root, name: 'My Project', subdir: null, base: 'a'.repeat(40), branch: 'main', testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } });
+  assert.equal(steps[0], "cd ~/'My Project'");
+  assert.equal(handBackSteps({ root: join(homedir(), 'code', 'plain'), name: 'plain', subdir: null, base: 'a'.repeat(40), branch: null, testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } })[0], 'cd ~/code/plain');
+  assert.equal(shellPath("~/it's"), `~/'it'\\''s'`);
+  assert.equal(shellPath('/tmp/a b'), "'/tmp/a b'");
+});
+
+test('a huge repository is refused before git looks at its working files', async () => {
+  const r = await repo();
+  try {
+    writeFileSync(join(r.dir, 'src/app.py'), 'print("changed")\n');
+    // Dirty and too big: the size is what it says, so nothing scanned the working files first.
+    await rejects(inspectProject(r.dir, { roots, maxFiles: 2 }), /too big for Orchez/);
+  } finally {
+    r.done();
+  }
+});
+
+test('dependency links that lead to the home folder, above it, around the project or into Orchez’s data are not used', async () => {
+  const r = await repo({ 'README.md': '# x\n' });
+  const data = realpathSync(mkdtempSync(join(TMP, 'oz-data-')));
+  try {
+    const nm = join(r.dir, 'node_modules');
+    const forbiddenInside = join(data, 'orchez');
+    mkdirSync(forbiddenInside);
+    for (const target of [homedir(), '/', join(r.dir, '..'), r.dir, data]) {
+      rmSync(nm, { force: true });
+      symlinkSync(target, nm);
+      const info = await inspectProject(r.dir, { roots, forbidden: [forbiddenInside] });
+      assert.deepEqual(info.envs, [], target);
+      assert.match(info.warnings.join(' '), /node_modules isn’t linked/, target);
+    }
+    // A normal one is used.
+    rmSync(nm, { force: true });
+    mkdirSync(join(nm, 'dep'), { recursive: true });
+    assert.deepEqual(findEnvs(r.dir).map((e) => e.name), ['node_modules']);
+  } finally {
+    r.done();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('Orchez’s data inside the project, and a revert, bisect or cherry-pick series under way, are refused', async () => {
+  const r = await repo();
+  try {
+    await rejects(inspectProject(r.dir, { roots, forbidden: [join(r.dir, 'orchez-data')] }), /Orchez's own data is inside/);
+    const gitDir = join(r.dir, '.git');
+    const head = (await git(r.dir, ['rev-parse', 'HEAD'])).stdout;
+    for (const [f, what] of [
+      ['REVERT_HEAD', 'a revert'],
+      ['BISECT_LOG', 'a bisect'],
+      ['sequencer', 'a cherry-pick or revert'],
+    ]) {
+      if (f === 'sequencer') mkdirSync(join(gitDir, f));
+      else writeFileSync(join(gitDir, f), head);
+      await rejects(inspectProject(r.dir, { roots }), new RegExp(`in the middle of ${what}`));
+      rmSync(join(gitDir, f), { recursive: true, force: true });
+    }
+  } finally {
+    r.done();
+  }
+});
+
+test('a project that uses Git LFS is refused, with the reason', async () => {
+  const r = await repo({ 'README.md': '# x\n', 'assets/.gitattributes': '*.psd filter=lfs diff=lfs merge=lfs -text\n' });
+  try {
+    await rejects(inspectProject(r.dir, { roots }), /uses Git LFS/);
+  } finally {
+    r.done();
+  }
+  const ok = await repo({ 'README.md': '# x\n', '.gitattributes': '*.sh text eol=lf\n' });
+  try {
+    await inspectProject(ok.dir, { roots });
+  } finally {
+    ok.done();
+  }
+});
+
+test('a Windows virtual environment runs its tests with Scripts\\python.exe', () => {
+  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-win-')));
+  try {
+    mkdirSync(join(dir, '.venv', 'Scripts'), { recursive: true });
+    writeFileSync(join(dir, '.venv', 'pyvenv.cfg'), 'home = C:\\Python312\n');
+    writeFileSync(join(dir, '.venv', 'Scripts', 'python.exe'), '');
+    writeFileSync(join(dir, 'conftest.py'), '');
+    assert.equal(detectTestCommand(dir, findEnvs(dir)), '.venv\\Scripts\\python.exe -m pytest');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

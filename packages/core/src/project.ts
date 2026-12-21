@@ -51,6 +51,8 @@ export interface InspectOptions {
 }
 
 export const MAX_PROJECT_FILES = 100_000;
+/** How long git status may take on the person's project. */
+const STATUS_TIMEOUT_MS = 120_000;
 
 /**
  * Where projects may be: the home folder, plus any folders in ORCHEZ_PROJECT_ROOTS (separated
@@ -103,7 +105,8 @@ export function expandPath(input: string, base?: string): string {
   if (!p) throw new ProjectError('Type the path of your project folder.');
   if (p.includes('\0')) throw new ProjectError('That is not a folder path.');
   const home = homedir();
-  const expanded = p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p;
+  const tildeSlash = p.startsWith('~/') || (sep === '\\' && p.startsWith('~\\'));
+  const expanded = p === '~' ? home : tildeSlash ? join(home, p.slice(2)) : p;
   if (isAbsolute(expanded)) return resolve(expanded);
   if (!base) throw new ProjectError('Give the full path of the folder, starting with / or ~/.');
   return resolve(base, expanded);
@@ -133,7 +136,7 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
       throw new ProjectError(`${tilde(picked)} is a bare repository, with no files checked out. Pick a folder with a normal checkout.`);
     }
     throw new ProjectError(
-      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: cd ${shellQuote(tilde(picked))} && git init && git add -A && git commit -m "Start"`,
+      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: cd ${shellPath(tilde(picked))} && git init && git add -A && git commit -m "Start"`,
     );
   }
   const root = real(top.stdout.trim());
@@ -148,6 +151,9 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
     ['rebase-apply', 'a rebase'],
     ['MERGE_HEAD', 'a merge'],
     ['CHERRY_PICK_HEAD', 'a cherry-pick'],
+    ['REVERT_HEAD', 'a revert'],
+    ['BISECT_LOG', 'a bisect'],
+    ['sequencer', 'a cherry-pick or revert'],
   ]) {
     const p = (await git(root, ['rev-parse', '--git-path', path])).stdout.trim();
     if (existsSync(isAbsolute(p) ? p : join(root, p))) throw new ProjectError(`${tilde(root)} is in the middle of ${what}. Finish it or abort it first.`);
@@ -155,8 +161,20 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
   const branchOut = await git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFail: true });
   const branch = branchOut.code === 0 ? branchOut.stdout.trim() || null : null;
 
+  // Counted first: on a huge project, git status would take long before the answer is no anyway.
+  const tracked = (await git(root, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean);
+  const maxFiles = opts.maxFiles ?? MAX_PROJECT_FILES;
+  if (tracked.length > maxFiles) {
+    throw new ProjectError(
+      `${tilde(root)} is too big for Orchez: ${tracked.length.toLocaleString('en')} files, and the limit is ${maxFiles.toLocaleString('en')}. Every agent gets its own copy of the project, so big ones take too long and too much disk.`,
+    );
+  }
+
   // --no-optional-locks: looking must not rewrite their index or take its lock.
-  const status = await git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=normal']);
+  const status = await git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=normal'], { allowFail: true, timeoutMs: STATUS_TIMEOUT_MS });
+  if (status.code !== 0) {
+    throw new ProjectError(`Couldn't read the state of ${tilde(root)}: git status ${status.stderr.trim() ? `said "${status.stderr.trim().split('\n').pop()}"` : 'took too long'}. Try again, or pick a smaller project.`);
+  }
   const changed: string[] = [];
   let untracked = 0;
   const entries = status.stdout.split('\0');
@@ -175,14 +193,17 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
       `${tilde(root)} has uncommitted changes (${listOf(changed)}). Orchez starts from your last commit, so commit them or put them aside with "git stash", then try again.`,
     );
   }
-
-  const tracked = (await git(root, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean);
-  const maxFiles = opts.maxFiles ?? MAX_PROJECT_FILES;
-  if (tracked.length > maxFiles) {
+  // Git LFS keeps big files outside git: the team's copy would have pointer files, and a change
+  // to one would go back as a plain file where LFS expects a pointer. Not supported yet.
+  const lfs = [...tracked.filter((f) => f === '.gitattributes' || f.endsWith('/.gitattributes')).map((f) => [f, join(root, f)]), ['.git/info/attributes', (await git(root, ['rev-parse', '--git-path', 'info/attributes'])).stdout.trim()]].find(
+    ([, p]) => /(^|\s)filter=lfs(\s|$)/m.test(readText(isAbsolute(p) ? p : join(root, p)) ?? ''),
+  );
+  if (lfs) {
     throw new ProjectError(
-      `${tilde(root)} is too big for Orchez: ${tracked.length.toLocaleString('en')} files, and the limit is ${maxFiles.toLocaleString('en')}. Every agent gets its own copy of the project, so big ones take too long and too much disk.`,
+      `${tilde(root)} uses Git LFS (filter=lfs in ${lfs[0]}). Orchez can't work with LFS files yet: the team would only see their pointers, and could hand back broken ones. Pick a project without LFS.`,
     );
   }
+
   const warnings: string[] = [];
   if (tracked.length > (opts.bigFiles ?? BIG_PROJECT_FILES)) {
     warnings.push(`A big project (${tracked.length.toLocaleString('en')} files): every agent gets its own copy, so setting up takes a while.`);
@@ -195,7 +216,9 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
     warnings.push(`Submodules (${listOf(submodules)}) stay empty in the team's copy, so agents can't read or change them.`);
   }
   const trackedSet = new Set(tracked.map((f) => f.split('/')[0]));
-  const envs = findEnvs(root, trackedSet);
+  const skipped: string[] = [];
+  const envs = findEnvs(root, trackedSet, { forbidden, skipped });
+  for (const name of skipped) warnings.push(`${name} isn’t linked into the team’s folders: it leads somewhere that holds more than the project’s dependencies.`);
   const testCommand = detectTestCommand(root, envs);
   if (subdir) warnings.push(`That folder is inside the repository ${tilde(root)}; the team works on the whole repository and is told to focus on ${subdir}.`);
   return {
@@ -249,22 +272,33 @@ function venvBase(venv: string): string[] {
  * top. They are never committed, so the team's copy doesn't have them; Orchez links them into
  * each agent's folder instead. Folders git tracks are part of the copy already and left alone.
  */
-export function findEnvs(root: string, tracked: Set<string> = new Set()): ProjectEnv[] {
+export function findEnvs(root: string, tracked: Set<string> = new Set(), opts: { forbidden?: string[]; skipped?: string[] } = {}): ProjectEnv[] {
   const out: ProjectEnv[] = [];
+  const home = real(homedir());
+  const top = real(root);
+  const forbidden = (opts.forbidden ?? []).map(real);
+  // A folder the sandbox opens for reading must hold only dependencies: never the home folder
+  // or anything around it, the project itself, or Orchez's own data (in either direction).
+  const tooWide = (p: string) => inside(home, p) || inside(top, p) || forbidden.some((f) => inside(f, p) || inside(p, f));
   const dirAt = (name: string): string | null => {
     if (tracked.has(name)) return null;
     const p = join(root, name);
     try {
       lstatSync(p);
       const r = realpathSync(p);
-      return statSync(r).isDirectory() ? r : null;
+      if (!statSync(r).isDirectory()) return null;
+      if (tooWide(r)) {
+        opts.skipped?.push(name);
+        return null;
+      }
+      return r;
     } catch {
       return null;
     }
   };
   for (const name of PY_ENVS) {
     const p = dirAt(name);
-    if (p && existsSync(join(p, 'pyvenv.cfg'))) out.push({ name, kind: 'python', path: p, readPaths: [...new Set([p, ...venvBase(p)])] });
+    if (p && existsSync(join(p, 'pyvenv.cfg'))) out.push({ name, kind: 'python', path: p, readPaths: [...new Set([p, ...venvBase(p).filter((b) => !tooWide(b))])] });
   }
   const nm = dirAt('node_modules');
   if (nm) out.push({ name: 'node_modules', kind: 'node', path: nm, readPaths: [nm] });
@@ -297,7 +331,9 @@ export function detectTestCommand(root: string, envs: ProjectEnv[] = []): string
     }
   }
   const py = envs.find((e) => e.kind === 'python');
-  const python = py ? `${py.name}/bin/python` : 'python3';
+  // A venv made on Windows has Scripts\python.exe instead of bin/python.
+  const windowsVenv = !!py && existsSync(join(py.path, 'Scripts', 'python.exe')) && !existsSync(join(py.path, 'bin', 'python'));
+  const python = py ? (windowsVenv ? `${py.name}\\Scripts\\python.exe` : `${py.name}/bin/python`) : 'python3';
   const pyproject = readText(join(root, 'pyproject.toml')) ?? '';
   const setupCfg = readText(join(root, 'setup.cfg')) ?? '';
   const tox = readText(join(root, 'tox.ini')) ?? '';
@@ -322,6 +358,11 @@ export function detectTestCommand(root: string, envs: ProjectEnv[] = []): string
 export function shellQuote(s: string): string {
   if (/^[\w@%+=:,./~-]+$/.test(s)) return s;
   return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Like shellQuote, but a leading ~/ stays outside the quotes, so the shell still expands it. */
+export function shellPath(p: string): string {
+  return p.startsWith('~/') ? `~/${shellQuote(p.slice(2))}` : shellQuote(p);
 }
 
 /** Store form of what was inspected. */
@@ -605,7 +646,7 @@ export function handBackSteps(project: ProjectRef): string[] {
   const hb = project.handback;
   if (!hb) return [];
   return [
-    `cd ${shellQuote(tilde(project.root))}`,
+    `cd ${shellPath(tilde(project.root))}`,
     `git diff ${project.base.slice(0, 7)} ${hb.branch}   # see every change`,
     `git merge ${hb.branch}   # take it into the branch you're on`,
     `git branch -D ${hb.branch}   # or throw it away`,
