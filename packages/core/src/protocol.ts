@@ -109,7 +109,7 @@ export function protocolInstructions(
       ? [
           '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
           '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
-          '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary.',
+          '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
         ]
       : []),
     '- Be honest. Never claim something works if you did not check it.',
