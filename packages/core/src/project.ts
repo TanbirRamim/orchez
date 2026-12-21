@@ -678,7 +678,7 @@ export function projectRules(project: ProjectRef, opts: { linked?: boolean } = {
     '- Change only what your task needs. Don’t reformat files, rename things or tidy up code you aren’t asked to touch: the person reviews every changed line.',
     '- Add or update a test for every change in behaviour, next to the project’s existing tests.',
     project.testCommand
-      ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change before you report.`
+      ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Then, after your last change and before you report, run the whole suite once with exactly \`${project.testCommand}\` (nothing added, no pipe). Orchez records that run for the code you hand over, and the reviewer uses it instead of running everything again.`
       : '- Find out how the project runs its tests (README, build files) and use that.',
     '- Don’t commit build output, caches or installed dependencies.',
   ];

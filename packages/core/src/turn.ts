@@ -17,6 +17,8 @@ import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
 import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
+import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, reusableEvidence, suiteOutcome, type SuiteRecord } from './suite.ts';
+import { suiteBaseline, suiteRecords } from './report.ts';
 
 export interface TurnContext {
   store: Store;
@@ -29,6 +31,8 @@ export interface TurnContext {
   home: string;
   /** Opens web pages for checks; null when there is no Chrome. */
   renderer: PageRenderer | null;
+  /** True while Orchez is still running the test suite on the run's starting commit. */
+  baselinePending?: (runId: string) => boolean;
 }
 
 /**
@@ -48,9 +52,14 @@ export function sandboxPolicy(home: string, ws: Workspace, agentId: string, read
  */
 export function checkClaim(
   claimed: Verification | null,
-  facts: { code: CodeAccess; commandsRun?: number; pageChecked: boolean },
-): { verified: Verification; stated: boolean; downgraded: string | null } {
+  facts: { code: CodeAccess; commandsRun?: number; pageChecked: boolean; reusable?: SuiteRecord | null },
+): { verified: Verification; stated: boolean; downgraded: string | null; reused?: SuiteRecord } {
   if (!claimed) return { verified: { method: 'read', how: '' }, stated: false, downgraded: null };
+  // Running nothing is fine when Orchez recorded a passing run of the suite on exactly this code
+  // and showed it to the check: that run is the execution, and it says whose it was.
+  if (claimed.method === 'executed' && facts.reusable && (facts.code === 'none' || !facts.commandsRun)) {
+    return { verified: claimed, stated: true, downgraded: null, reused: facts.reusable };
+  }
   if (claimed.method === 'executed' && (facts.code === 'none' || facts.commandsRun === 0)) {
     return {
       verified: { method: 'read', how: claimed.how },
@@ -134,9 +143,11 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
   let pid: number | null = null;
   const startedAt = Date.now();
   try {
-    const { conflicts } = await ctx.gitLock.run(async () => {
+    const { conflicts, startTree } = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
-      return ws.syncFromMain(agent.id);
+      const synced = await ws.syncFromMain(agent.id);
+      // The code this turn starts from, by content: a recorded test run counts for it only if it ran on the same tree.
+      return { ...synced, startTree: synced.conflicts.length ? null : await ws.head(`${ws.branch(agent.id)}^{tree}`) };
     });
     const wt = ws.worktree(agent.id);
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
@@ -202,6 +213,22 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         }
       }
     }
+    // The project's test suite: how it stood before the run, and for a check a recorded run of
+    // exactly this code it may rely on instead of running everything again.
+    const testCommand = run.project?.testCommand ?? null;
+    let tests: string | null = null;
+    let reusable: SuiteRecord | null = null;
+    if (testCommand) {
+      const baseline = suiteBaseline(store, runId);
+      const parts = [baselineBriefing(testCommand, baseline, !!ctx.baselinePending?.(runId))];
+      if (verifying) {
+        const evidence = startTree ? reusableEvidence(suiteRecords(store, runId), startTree, testCommand, baseline) : null;
+        reusable = evidence?.record ?? null;
+        const byName = (id: string) => (id === 'orchez' ? 'Orchez' : (store.getAgent(runId, id)?.name ?? id));
+        parts.push(evidenceBriefing(testCommand, evidence, byName, pick.kind === 'review' ? 'reviewing' : 'checking'));
+      }
+      tests = parts.filter(Boolean).join('\n\n') || null;
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -215,6 +242,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       previousSummary: statusBefore === 'todo' && task.note ? task.note : null,
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
       pageCheck,
+      tests,
     });
     let result;
     try {
@@ -247,7 +275,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     if (signal.aborted) throw new ProviderError('Stopped', provider.id);
 
     const report = parseReport(result.text);
-    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given' }) : null;
+    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given', reusable }) : null;
     if (claim?.downgraded) {
       emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
     }
@@ -258,12 +286,29 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       for (const f of ws.writeFiles(agent.id, parseFileBlocks(result.text))) emit(runId, 'turn.activity', { kind: 'tool', summary: `Wrote ${f}` }, ref);
     }
 
+    // A run of the exact test command with no change after it tells about the code this turn
+    // hands over: the tree of the commit made from its folder.
+    const suiteStep = testCommand && result.steps ? finalSuiteStep(result.steps, testCommand, wt) : null;
+    let suiteRun: SuiteRecord | null = null;
     const merge = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
       const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
       await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
+      if (suiteStep && testCommand) {
+        const branch = ws.branch(agent.id);
+        suiteRun = {
+          command: testCommand,
+          tree: await ws.head(`${branch}^{tree}`),
+          commit: await ws.head(branch),
+          by: agent.id,
+          taskId: task.id,
+          ...suiteOutcome(suiteStep.output ?? '', !suiteStep.failed, { timedOut: suiteStep.interrupted }),
+          at: Date.now(),
+        };
+      }
       return ws.integrate(agent.id);
     });
+    if (suiteRun) emit(runId, 'suite.run', suiteRun as unknown as Record<string, unknown>, ref);
     if (!owns()) throw new LeaseLost();
     if (ws.repaired.has(agent.id)) {
       emit(runId, 'run.warning', { message: `${agent.name} changed its worktree's .git link. Orchez put it back; nothing was committed anywhere else.` }, ref);
@@ -316,7 +361,19 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         summary: report.summary,
         ms: Date.now() - startedAt,
         usage: result.usage ?? null,
-        ...(claim ? { verified: { ...claim.verified, stated: claim.stated, ...(claim.downgraded ? { downgraded: claim.downgraded } : {}) }, check: task.kind === 'check' } : {}),
+        ...(claim
+          ? {
+              verified: {
+                ...claim.verified,
+                stated: claim.stated,
+                ...(claim.downgraded ? { downgraded: claim.downgraded } : {}),
+                ...(claim.reused ? { reused: { by: claim.reused.by, command: claim.reused.command, commit: claim.reused.commit, counts: countsText(claim.reused.counts) } } : {}),
+              },
+              check: task.kind === 'check',
+              ...(report.concerns.length ? { concerns: report.concerns } : {}),
+            }
+          : {}),
+        ...(pick.kind === 'review' ? { reviewedTree: startTree, merged: merge.merged } : {}),
         ...(result.commandsRun !== undefined ? { commands: result.commandsRun } : {}),
       },
       ref,

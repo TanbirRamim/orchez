@@ -1,0 +1,444 @@
+import { existsSync, mkdirSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { runProcess } from './providers/util.ts';
+import { SENSITIVE_HOME_PATHS, secretEnvNames, toolchainReadPaths } from './sandbox.ts';
+import { tempRootCandidates } from './temp.ts';
+
+/**
+ * Test-suite evidence: what a run of the project's test command showed, on exactly which code.
+ *
+ * Two sources, never mixed up:
+ * - Orchez runs the suite once on the commit the run started from (the baseline), in its own
+ *   sandbox, so failures that were there before the run are known and never blamed on it.
+ * - When a maker (or a check) runs the project's exact test command as its last change-free step,
+ *   Orchez records that run against the tree of the commit the turn produced. A later review of
+ *   the same tree reuses it instead of running the whole suite again. Any change to the code makes
+ *   a new tree, so the evidence never carries over.
+ */
+
+export interface SuiteCounts {
+  passed: number | null;
+  failed: number;
+  errors: number;
+  skipped: number;
+}
+
+export interface ParsedSuite {
+  counts: SuiteCounts;
+  /** Ids of the failing tests, as the runner names them. */
+  failing: string[];
+  /** True when every failing test is named (so sets can be compared). */
+  complete: boolean;
+}
+
+/** One run of the test command, on one tree. Stored as a `suite.run` or `suite.baseline` event. */
+export interface SuiteRecord {
+  command: string;
+  /** The git tree the command ran on (the content, whatever commit it sits in). */
+  tree: string;
+  commit: string;
+  /** 'orchez' for the baseline, otherwise the agent whose turn ran it. */
+  by: string;
+  taskId: string | null;
+  /** passed: exit 0 and no failures. failed: tests failed. error: it didn't run (or we can't tell). */
+  outcome: 'passed' | 'failed' | 'error';
+  counts: SuiteCounts | null;
+  failing: string[];
+  complete: boolean;
+  /** Why it didn't run, for outcome "error" (or a baseline that was skipped). */
+  why?: string;
+  ms?: number;
+  at: number;
+}
+
+// ---------------------------------------------------------------------------
+// Reading what a test runner printed
+
+const n = (s: string | undefined) => (s ? Number(s) : 0);
+// eslint-disable-next-line no-control-regex
+const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
+
+/** Counts and failing tests from the output of pytest, vitest, jest, node --test, cargo test or go test. Null when it shows no summary. */
+export function parseTestOutput(raw: string): ParsedSuite | null {
+  const text = stripAnsi(raw);
+  const lines = text.split('\n');
+  const ids = (re: RegExp) => [...new Set(lines.map((l) => re.exec(l)?.[1]?.trim()).filter((x): x is string => !!x))];
+
+  // pytest: "7 failed, 926 passed, 25 skipped, 1 warning in 4.28s", with or without the === rule.
+  const py = [...lines].reverse().find((l) => /^=*\s*(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|deselected|warnings?|rerun)(?:, )?)+ in [\d.]+s/.test(l.trim()) || /^=*\s*no tests ran in [\d.]+s/.test(l.trim()));
+  if (py) {
+    const get = (w: string) => n(new RegExp(`(\\d+) ${w}\\b`).exec(py)?.[1]);
+    const counts = { passed: get('passed'), failed: get('failed'), errors: get('errors?'), skipped: get('skipped') };
+    // "FAILED tests/x.py::test_y - AssertionError" (the message after " - " isn't part of the id).
+    const failing = ids(/^(?:FAILED|ERROR) (.+?)(?: - .*)?$/);
+    return { counts, failing, complete: failing.length >= counts.failed + counts.errors };
+  }
+  // vitest: "Tests  2 failed | 10 passed (12)"
+  const vi = lines.find((l) => /^\s*Tests\s+(?:\d+ \w+(?: \| )?)+\s*\(\d+\)/.test(l));
+  if (vi) {
+    const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(vi)?.[1]);
+    const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
+    const failing = ids(/^\s*(?:FAIL|×)\s+(.+?)(?:\s+\d+ms)?$/);
+    return { counts, failing, complete: failing.length >= counts.failed };
+  }
+  // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total"
+  const je = lines.find((l) => /^Tests:\s+.*\d+ total/.test(l));
+  if (je) {
+    const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(je)?.[1]);
+    const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
+    const failing = ids(/^\s*● (.+)$/);
+    return { counts, failing, complete: failing.length >= counts.failed };
+  }
+  // node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
+  const nodePass = lines.find((l) => /^[#ℹ] pass \d+/.test(l));
+  const nodeFail = lines.find((l) => /^[#ℹ] fail \d+/.test(l));
+  if (nodePass && nodeFail) {
+    const counts = { passed: n(/\d+/.exec(nodePass)?.[0]), failed: n(/\d+/.exec(nodeFail)?.[0]), errors: 0, skipped: n(/\d+/.exec(lines.find((l) => /^[#ℹ] skipped \d+/.test(l)) ?? '')?.[0]) };
+    const failing = ids(/^not ok \d+ - (.+)$/);
+    return { counts, failing, complete: failing.length >= counts.failed };
+  }
+  // cargo: one "test result:" line per test binary
+  const cargo = lines.filter((l) => /^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed/.test(l));
+  if (cargo.length) {
+    const sum = (w: string) => cargo.reduce((a, l) => a + n(new RegExp(`(\\d+) ${w}`).exec(l)?.[1]), 0);
+    const counts = { passed: sum('passed'), failed: sum('failed'), errors: 0, skipped: sum('ignored') };
+    const failing = ids(/^test (\S+) \.\.\. FAILED$/);
+    return { counts, failing, complete: failing.length >= counts.failed };
+  }
+  // go: "--- FAIL: TestX (0.00s)"; without -v passes aren't listed
+  if (lines.some((l) => /^(?:ok|FAIL|---)\s/.test(l) && /\t|--- (?:FAIL|PASS)/.test(l)) || lines.some((l) => /^ok\s+\S+\s+[\d.]+s/.test(l))) {
+    const failing = ids(/^\s*--- FAIL: (\S+)/);
+    return { counts: { passed: null, failed: failing.length, errors: 0, skipped: 0 }, failing, complete: true };
+  }
+  return null;
+}
+
+/** What one run of the command showed. `ok` is the exit status: 0, or not. */
+export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: boolean } = {}): Pick<SuiteRecord, 'outcome' | 'counts' | 'failing' | 'complete' | 'why'> {
+  if (extra.timedOut) return { outcome: 'error', counts: null, failing: [], complete: false, why: 'it did not finish in time' };
+  const parsed = parseTestOutput(output);
+  if (!parsed) {
+    return ok
+      ? { outcome: 'passed', counts: null, failing: [], complete: true }
+      : { outcome: 'error', counts: null, failing: [], complete: false, why: `it stopped with an error and printed no test results: ${lastLine(output)}` };
+  }
+  const bad = parsed.counts.failed + parsed.counts.errors;
+  if (ok && bad === 0) {
+    if (parsed.counts.passed === 0 && parsed.counts.skipped === 0) return { outcome: 'error', counts: parsed.counts, failing: [], complete: true, why: 'it found no tests' };
+    return { outcome: 'passed', counts: parsed.counts, failing: [], complete: true };
+  }
+  if (!ok && bad === 0) {
+    // Exit status says failure but no test failed: coverage limits, a crash after the summary, no tests collected...
+    return { outcome: parsed.counts.passed ? 'failed' : 'error', counts: parsed.counts, failing: [], complete: false, why: `it exited with an error although no test failed: ${lastLine(output)}` };
+  }
+  return { outcome: 'failed', counts: parsed.counts, failing: parsed.failing, complete: parsed.complete };
+}
+
+function lastLine(text: string): string {
+  const l = stripAnsi(text).trim().split('\n').filter((x) => x.trim()).at(-1) ?? '(no output)';
+  return l.length > 200 ? `${l.slice(0, 199)}…` : l;
+}
+
+// ---------------------------------------------------------------------------
+// Which run counts, and against what
+
+export interface SuiteVerdict {
+  /**
+   * passed: no failures. known-failures: only tests that already failed before the run.
+   * new-failures: tests fail that passed before. unknown: it didn't run, or there's nothing to compare with.
+   */
+  state: 'passed' | 'known-failures' | 'new-failures' | 'unknown';
+  newFailures: string[];
+  known: string[];
+}
+
+/** Compare a run with the baseline. A failing test counts as known only if the baseline named it failing. */
+export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): SuiteVerdict {
+  if (run.outcome === 'passed') return { state: 'passed', newFailures: [], known: [] };
+  if (run.outcome === 'error' || !run.complete) return { state: 'unknown', newFailures: [], known: [] };
+  if (!baseline || baseline.command !== run.command || baseline.outcome === 'error' || !baseline.complete) return { state: 'unknown', newFailures: [], known: [] };
+  const before = new Set(baseline.failing);
+  const newFailures = run.failing.filter((f) => !before.has(f));
+  const known = run.failing.filter((f) => before.has(f));
+  return { state: newFailures.length ? 'new-failures' : 'known-failures', newFailures, known };
+}
+
+/**
+ * Runs of the same command on the same tree that disagree: the suite is flaky there. Returns the
+ * tests that failed in one run and passed in another ("the whole suite" when the runs can't be
+ * compared test by test).
+ */
+export function flakyTests(records: SuiteRecord[]): string[] {
+  const groups = new Map<string, SuiteRecord[]>();
+  for (const r of records) {
+    if (r.outcome === 'error') continue;
+    const k = `${r.tree}\0${r.command}`;
+    groups.set(k, [...(groups.get(k) ?? []), r]);
+  }
+  const out = new Set<string>();
+  for (const runs of groups.values()) {
+    if (runs.length < 2) continue;
+    const sets = runs.map((r) => new Set(r.failing));
+    const comparable = runs.every((r) => r.complete);
+    const disagree = runs.some((r) => r.outcome !== runs[0].outcome) || (comparable && sets.some((s) => s.size !== sets[0].size || [...s].some((f) => !sets[0].has(f))));
+    if (!disagree) continue;
+    if (!comparable) {
+      out.add(`${runs[0].command} (the whole suite)`);
+      continue;
+    }
+    const all = new Set(sets.flatMap((s) => [...s]));
+    for (const f of all) if (!sets.every((s) => s.has(f))) out.add(f);
+  }
+  return [...out].sort();
+}
+
+/**
+ * The evidence a check on `tree` may reuse: the latest run of exactly `command` on exactly that
+ * tree, if it passed (apart from tests that already failed before the run) and no other run of it
+ * there disagreed. Null otherwise: then the check runs the tests itself.
+ */
+export function reusableEvidence(records: SuiteRecord[], tree: string, command: string, baseline: SuiteRecord | null): { record: SuiteRecord; verdict: SuiteVerdict } | null {
+  const same = records.filter((r) => r.tree === tree && r.command === command);
+  if (!same.length) return null;
+  if (flakyTests(same).length) return null;
+  const record = same[same.length - 1];
+  const verdict = judgeSuite(record, baseline);
+  return verdict.state === 'passed' || verdict.state === 'known-failures' ? { record, verdict } : null;
+}
+
+/** "933 passed, 7 failed" */
+export function countsText(c: SuiteCounts | null): string {
+  if (!c) return 'no counts printed';
+  const parts = [c.passed !== null ? `${c.passed} passed` : '', c.failed ? `${c.failed} failed` : '', c.errors ? `${c.errors} error${c.errors === 1 ? '' : 's'}` : '', c.skipped ? `${c.skipped} skipped` : ''].filter(Boolean);
+  return parts.join(', ') || 'no tests';
+}
+
+// ---------------------------------------------------------------------------
+// Recognising the command in what an agent ran
+
+/** One tool call of an agent's turn, in order. Providers that can tell fill these in. */
+export interface ToolStep {
+  tool: string;
+  /** For a shell command: the command line. */
+  command?: string;
+  /** For a shell command: true when it exited with an error. */
+  failed?: boolean;
+  /** For a shell command: what it printed (the end of it, when long). */
+  output?: string;
+  /** For a shell command: it was cut off (timeout). */
+  interrupted?: boolean;
+}
+
+const squash = (s: string) => s.trim().replace(/\s+/g, ' ');
+
+/**
+ * Is `ran` exactly the project's test command, run from the project's top folder? A leading
+ * `cd <that folder> &&` and a trailing `2>&1` are allowed; anything else (other flags, a pipe,
+ * a subset of the tests) is a different command.
+ */
+export function sameCommand(ran: string, command: string, cwd: string): boolean {
+  let c = squash(ran);
+  const want = squash(command);
+  const dirs = new Set(['.', './', cwd, `${cwd}/`]);
+  try {
+    dirs.add(realpathSync(cwd));
+  } catch {
+    // not there
+  }
+  for (;;) {
+    const m = /^cd\s+("([^"]+)"|'([^']+)'|(\S+))\s*&&\s*/.exec(c);
+    if (!m) break;
+    const dir = m[2] ?? m[3] ?? m[4];
+    if (!dirs.has(dir) && !dirs.has(resolve(cwd, dir))) return false;
+    c = c.slice(m[0].length);
+  }
+  c = c.replace(/\s+2>&1$/, '');
+  return c === want;
+}
+
+const READ_ONLY = new Set(['cat', 'head', 'tail', 'ls', 'grep', 'egrep', 'fgrep', 'rg', 'wc', 'pwd', 'echo', 'printf', 'sort', 'uniq', 'cut', 'tr', 'nl', 'file', 'stat', 'which', 'diff', 'cmp', 'true', 'test', '[', 'date', 'du', 'tree', 'basename', 'dirname', 'realpath', 'cd']);
+const GIT_READ_ONLY = new Set(['diff', 'status', 'log', 'show', 'rev-parse', 'blame', 'ls-files', 'grep']);
+
+/**
+ * A shell command that only looks: it can't have changed a file. Deliberately strict; anything
+ * it doesn't know (a script, an interpreter, a redirect into a file) counts as a change.
+ */
+export function readOnlyCommand(cmd: string): boolean {
+  // Redirects other than into /dev/null or stderr-to-stdout could write a file.
+  const noRedirects = cmd.replace(/\d?>&\d/g, '').replace(/\d?>\s*\/dev\/null/g, '');
+  if (/[>`]|\$\(/.test(noRedirects)) return false;
+  for (const part of noRedirects.split(/&&|\|\||[|;\n]/)) {
+    const words = part.trim().split(/\s+/).filter(Boolean);
+    if (!words.length) continue;
+    const [w, ...rest] = words;
+    if (w === 'git') {
+      if (!GIT_READ_ONLY.has(rest.find((x) => !x.startsWith('-')) ?? '')) return false;
+      if (rest.some((x) => /^--output/.test(x))) return false;
+      continue;
+    }
+    if (w === 'sed') {
+      if (!rest.includes('-n') || rest.some((x) => /^-[a-zA-Z]*i/.test(x) || x === '--in-place')) return false;
+      continue;
+    }
+    if (w === 'find') {
+      if (rest.some((x) => /^-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)$/.test(x))) return false;
+      continue;
+    }
+    if (!READ_ONLY.has(w)) return false;
+  }
+  return true;
+}
+
+/**
+ * The test-command run that tells about the code a turn left behind: the last step that ran
+ * exactly `command`, if nothing after it could have changed a file. Null when there is none.
+ */
+export function finalSuiteStep(steps: ToolStep[], command: string, cwd: string): ToolStep | null {
+  for (let i = steps.length - 1; i >= 0; i--) {
+    const s = steps[i];
+    if (s.tool === 'Bash' && s.command && sameCommand(s.command, command, cwd)) return s;
+    if (CHANGES_FILES(s)) return null;
+  }
+  return null;
+}
+
+const LOOKS = new Set(['Read', 'Glob', 'Grep', 'TodoWrite', 'LS', 'WebFetch', 'WebSearch']);
+const CHANGES_FILES = (s: ToolStep) => (s.tool === 'Bash' ? !s.command || !readOnlyCommand(s.command) : !LOOKS.has(s.tool));
+
+// ---------------------------------------------------------------------------
+// Running the suite in Orchez's own sandbox (the baseline)
+
+export interface SuiteRunRequest {
+  command: string;
+  /** The folder it runs in; the only place it may write, with `tmp`. */
+  cwd: string;
+  /** A private temp folder for the command. */
+  tmp: string;
+  /** Folders outside `cwd` it may read (a project's installed dependencies). */
+  allowRead: string[];
+  /** Folders it may never read (the Orchez home). `cwd` may be inside one. */
+  denyRead: string[];
+  /** Folders it may never write even inside `cwd` (its `.git` pointer). */
+  denyWrite: string[];
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface SuiteRunResult {
+  ok: boolean;
+  output: string;
+  timedOut: boolean;
+  ms: number;
+}
+
+/** Runs a test command in a sandbox. Null where Orchez has no sandbox of its own. */
+export interface SuiteRunner {
+  run(req: SuiteRunRequest): Promise<SuiteRunResult>;
+}
+
+const real = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+const q = (p: string) => JSON.stringify(p);
+
+/**
+ * A Seatbelt profile (macOS) with the same rules as a sandboxed check turn: reads everywhere
+ * except the home folder, the Orchez home, other temp folders and credentials; writes only in the
+ * folder and its temp folder; no network; no keychain. In Seatbelt the last matching rule wins,
+ * so the order below is the policy.
+ */
+export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allowRead' | 'denyRead' | 'denyWrite'>, opts: { home?: string; pathVar?: string } = {}): string {
+  const home = real(opts.home ?? homedir());
+  const cwd = real(req.cwd);
+  const tmp = real(req.tmp);
+  const sensitive = [...SENSITIVE_HOME_PATHS.map((p) => join(home, p)), '/Library/Keychains'];
+  const sharedTemp = real(tmpdir());
+  const closedReads = [home, ...req.denyRead.map(real), ...(sharedTemp === '/private/tmp' || sharedTemp === '/tmp' ? [] : [sharedTemp]), ...tempRootCandidates().map(real)];
+  const openReads = [cwd, tmp, ...toolchainReadPaths(opts.pathVar ?? process.env.PATH ?? '', home), ...req.allowRead.map(real)];
+  const sub = (paths: string[]) => [...new Set(paths)].map((p) => `(subpath ${q(p)})`).join(' ');
+  return [
+    '(version 1)',
+    '(allow default)',
+    '(deny network*)',
+    // The keychain is reached through a system service, not a file.
+    '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.security.agent") (global-name "com.apple.secd"))',
+    `(deny file-read* ${sub(closedReads)})`,
+    `(allow file-read* ${sub(openReads)})`,
+    `(deny file-read* ${sub(sensitive)})`,
+    '(deny file-write*)',
+    `(allow file-write* ${sub([cwd, tmp])} (literal "/dev/null") (literal "/dev/tty") (literal "/dev/dtracehelper") (subpath "/dev/fd"))`,
+    ...(req.denyWrite.length ? [`(deny file-write* ${req.denyWrite.map((p) => `(subpath ${q(real(p))}) (literal ${q(p)})`).join(' ')})`] : []),
+    '',
+  ].join('\n');
+}
+
+const SANDBOX_EXEC = '/usr/bin/sandbox-exec';
+
+/** Orchez's own sandbox for test runs: Seatbelt on macOS. Elsewhere there is none yet (null). */
+export function defaultSuiteRunner(platform: NodeJS.Platform = process.platform): SuiteRunner | null {
+  if (platform !== 'darwin' || !existsSync(SANDBOX_EXEC)) return null;
+  return {
+    async run(req) {
+      mkdirSync(req.tmp, { recursive: true, mode: 0o700 });
+      const env: NodeJS.ProcessEnv = { ...process.env, TMPDIR: `${real(req.tmp)}/`, CI: '1', PYTHONDONTWRITEBYTECODE: '1', NO_COLOR: '1', FORCE_COLOR: '0' };
+      for (const name of secretEnvNames(env)) delete env[name];
+      const started = Date.now();
+      let timedOut = false;
+      const ac = new AbortController();
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ac.abort();
+      }, req.timeoutMs);
+      const onAbort = () => ac.abort();
+      req.signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        const r = await runProcess({ cmd: SANDBOX_EXEC, args: ['-p', seatbeltProfile(req), '/bin/sh', '-c', req.command], cwd: req.cwd, env, signal: ac.signal, killGraceMs: 2000 });
+        const output = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ''}`;
+        return { ok: r.code === 0 && !r.aborted, output: output.length > 400_000 ? output.slice(-400_000) : output, timedOut, ms: Date.now() - started };
+      } finally {
+        clearTimeout(timer);
+        req.signal?.removeEventListener('abort', onAbort);
+      }
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// What agents are told
+
+const short = (sha: string) => sha.slice(0, 7);
+
+/** For every turn in a project run: how the suite stood before the run started. */
+export function baselineBriefing(command: string, baseline: SuiteRecord | null, pending: boolean): string | null {
+  const head = '## Tests before this run';
+  if (!baseline) return pending ? `${head}\nOrchez is still running \`${command}\` on the starting commit; the result isn't in yet.` : null;
+  if (baseline.outcome === 'error') {
+    return `${head}\nOrchez could not run \`${command}\` on the starting commit (${baseline.why ?? 'it did not run'}). So nobody can tell which failures were there before this run; say so if you see failures you can't explain.`;
+  }
+  if (baseline.outcome === 'passed') return `${head}\nOrchez ran \`${command}\` on the starting commit, before any change: ${countsText(baseline.counts)}, nothing failing.`;
+  const list = baseline.failing.slice(0, 30).map((f) => `- ${f}`);
+  return [
+    `${head}\nOrchez ran \`${command}\` on the starting commit, before any change: ${countsText(baseline.counts)}.`,
+    baseline.failing.length
+      ? `Already failing before this run (not caused by this run; leave them alone unless your task is about them):\n${list.join('\n')}${baseline.failing.length > 30 ? `\n- …and ${baseline.failing.length - 30} more` : ''}`
+      : 'Some tests already failed then, but the output did not name them.',
+  ].join('\n');
+}
+
+/** For a review or a check: the recorded run it may rely on, or why there is none. */
+export function evidenceBriefing(command: string, evidence: { record: SuiteRecord; verdict: SuiteVerdict } | null, byName: (id: string) => string, verb: 'reviewing' | 'checking'): string {
+  const head = '## Test results Orchez recorded';
+  if (!evidence) return `${head}\nNo run of the whole suite is recorded for exactly this code (or the last one had failures that weren't there before). Run \`${command}\` yourself, exactly that, from the top folder, before you approve.`;
+  const { record, verdict } = evidence;
+  const known = verdict.state === 'known-failures' ? `; the ${verdict.known.length} failure${verdict.known.length === 1 ? '' : 's'} already failed before this run` : '';
+  return [
+    `${head}\n${byName(record.by)} ran \`${command}\` on commit ${short(record.commit)}, the exact code you are ${verb}, after its last change: ${countsText(record.counts)}${known}.`,
+    'Orchez recorded that run itself, so you don’t need to run the whole suite again: spend your turn on the change. Run the new or changed tests, or a quick reproduction, if you have a doubt.',
+    'If you rely on this run, report "verified" as "executed" and say so in "how".',
+  ].join('\n');
+}

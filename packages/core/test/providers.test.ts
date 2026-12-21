@@ -47,6 +47,30 @@ test('claude-cli: drives the CLI headless with isolation flags and never --bare'
   }
 });
 
+test('claude-cli: reports every tool step in order, with what each command printed and whether it failed', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'suite';
+  const dir = mkdtempSync(join(tmpdir(), 'pg-claude-'));
+  try {
+    const res = await new ClaudeCliProvider(FAKE).run({ system: 's', prompt: 'p', cwd: dir });
+    assert.equal(res.commandsRun, 3);
+    assert.deepEqual(
+      res.steps?.map((s) => [s.tool, s.command ?? null, s.failed ?? null]),
+      [
+        ['Edit', null, null],
+        ['Bash', 'python -m pytest', true],
+        ['Bash', 'python -m pytest', false],
+        ['Bash', 'git diff', false],
+        ['Write', null, null],
+      ],
+    );
+    assert.match(res.steps![2].output!, /3 passed in 0.1s/);
+    assert.match(res.steps![1].output!, /1 failed/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('claude-cli: planner calls get no tools; shell only when allowed', () => {
   const p = new ClaudeCliProvider(FAKE);
   const plan = p.buildArgs({ system: 's', prompt: 'p', textOnly: true });

@@ -43,6 +43,11 @@ export interface TurnReport {
   verified: Verification | null;
   /** A question for the person: the task waits until they answer. Null when there is none. */
   question: string | null;
+  /**
+   * What a check that passes still wants the person to know before they merge: a change in
+   * behaviour, an edge case that still fails, something it couldn't confirm. Empty when none.
+   */
+  concerns: string[];
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
 }
@@ -104,6 +109,7 @@ export function protocolInstructions(
       ? [
           '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
           '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
+          '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary.',
         ]
       : []),
     '- Be honest. Never claim something works if you did not check it.',
@@ -137,6 +143,8 @@ export function buildBriefing(input: {
   reviewRetry?: boolean;
   /** Orchez's report on the web page it opened (render.ts), or why it couldn't. */
   pageCheck?: string | null;
+  /** The project's test suite: before the run, and a recorded run a check may rely on (suite.ts). */
+  tests?: string | null;
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -203,6 +211,7 @@ export function buildBriefing(input: {
     }
     if (inbox.some((m) => m.from === 'user')) out.push('Messages from the user take priority over everything else.');
   }
+  if (input.tests) out.push('', input.tests);
   out.push('', '## Project files', input.workspace || '(empty so far)');
   if (input.pageCheck) out.push('', input.pageCheck);
   out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);
@@ -285,6 +294,7 @@ export function parseReport(text: string): TurnReport {
       review: null,
       verified: null,
       question: null,
+      concerns: [],
       wellFormed: false,
     };
   }
@@ -334,8 +344,18 @@ export function parseReport(text: string): TurnReport {
     review,
     verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified),
     question,
+    concerns: parseConcerns(r.concerns ?? r.reservations ?? (r.review as Record<string, unknown> | undefined)?.concerns),
     wellFormed,
   };
+}
+
+function parseConcerns(v: unknown): string[] {
+  const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+  return list
+    .map((x) => (typeof x === 'string' ? x : typeof x === 'number' ? String(x) : ''))
+    .map((x) => x.trim().slice(0, 500))
+    .filter(Boolean)
+    .slice(0, 8);
 }
 
 /** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */

@@ -54,6 +54,17 @@ if (process.env.FAKE_CLAUDE_MODE === 'error') {
   out({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached' });
   process.exit(1);
 }
+if (process.env.FAKE_CLAUDE_MODE === 'suite') {
+  // A turn that edits, runs the tests (one failing run, then a passing one), then only looks.
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'e1', name: 'Edit', input: { file_path: join(process.cwd(), 'a.py') } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'e1', content: 'ok' }] } });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'python -m pytest' } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b1', is_error: true, content: 'Error: Exit code 1\n1 failed in 0.1s' }] }, tool_use_result: 'Error: Exit code 1\n1 failed in 0.1s' });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b2', name: 'Bash', input: { command: 'python -m pytest' } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b2', is_error: false, content: '3 passed in 0.1s' }] }, tool_use_result: { stdout: '...\n3 passed in 0.1s', stderr: '', interrupted: false } });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b3', name: 'Bash', input: { command: 'git diff' } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b3', content: 'diff' }] } });
+}
 writeFileSync(join(process.cwd(), 'hello.txt'), 'hi\n');
 out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: join(process.cwd(), 'hello.txt') } }] } });
 out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } });

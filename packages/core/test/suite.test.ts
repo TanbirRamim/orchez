@@ -1,0 +1,207 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  defaultSuiteRunner,
+  finalSuiteStep,
+  flakyTests,
+  judgeSuite,
+  parseTestOutput,
+  readOnlyCommand,
+  reusableEvidence,
+  sameCommand,
+  suiteOutcome,
+  type SuiteRecord,
+} from '../src/suite.ts';
+
+const PYTEST = `........F.....
+=========================== short test summary info ============================
+FAILED tests/test_syntax.py::test_python_render - AssertionError: assert '\\x...
+FAILED tests/test_card.py::test_card_render - AssertionError: assert '\\x1b[3m...
+ERROR tests/test_x.py::test_boom
+2 failed, 926 passed, 25 skipped, 1 error, 1 warning in 4.28s`;
+
+test('pytest output: counts and the failing tests, with or without the === rule', () => {
+  const p = parseTestOutput(PYTEST)!;
+  assert.deepEqual(p.counts, { passed: 926, failed: 2, errors: 1, skipped: 25 });
+  assert.deepEqual(p.failing, ['tests/test_syntax.py::test_python_render', 'tests/test_card.py::test_card_render', 'tests/test_x.py::test_boom']);
+  assert.equal(p.complete, true);
+  const ruled = parseTestOutput('== 3 passed in 0.10s ==')!;
+  assert.deepEqual(ruled.counts, { passed: 3, failed: 0, errors: 0, skipped: 0 });
+  // Piped through `tail -1`: counts only, so the failures can't be compared one by one.
+  const tail = parseTestOutput('7 failed, 926 passed, 25 skipped, 1 warning in 3.91s')!;
+  assert.equal(tail.counts.failed, 7);
+  assert.equal(tail.complete, false);
+});
+
+test('other runners: vitest, jest, node --test, cargo, go', () => {
+  assert.deepEqual(parseTestOutput(' FAIL  src/a.test.ts > adds\n      Tests  1 failed | 10 passed (11)')!.counts, { passed: 10, failed: 1, errors: 0, skipped: 0 });
+  assert.deepEqual(parseTestOutput('  ● sum › adds\nTests:       1 failed, 2 skipped, 10 passed, 13 total')!.failing, ['sum › adds']);
+  const node = parseTestOutput('not ok 2 - adds\n# pass 4\n# fail 1\n# skipped 0')!;
+  assert.deepEqual([node.counts.passed, node.counts.failed, node.failing], [4, 1, ['adds']]);
+  const cargo = parseTestOutput('test tests::a ... ok\ntest tests::b ... FAILED\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured')!;
+  assert.deepEqual([cargo.counts.passed, cargo.counts.failed, cargo.counts.skipped, cargo.failing], [4, 1, 1, ['tests::b']]);
+  const go = parseTestOutput('--- FAIL: TestAdd (0.00s)\nFAIL\nFAIL\texample.com/m\t0.01s')!;
+  assert.deepEqual(go.failing, ['TestAdd']);
+  assert.equal(parseTestOutput('hello world'), null);
+});
+
+test('an outcome is "error" when the suite did not really run', () => {
+  assert.equal(suiteOutcome('3 passed in 0.1s', true).outcome, 'passed');
+  assert.equal(suiteOutcome(PYTEST, false).outcome, 'failed');
+  const crash = suiteOutcome('ModuleNotFoundError: No module named pytest', false);
+  assert.equal(crash.outcome, 'error');
+  assert.match(crash.why!, /No module named pytest/);
+  assert.equal(suiteOutcome('no tests ran in 0.01s', false).outcome, 'error');
+  assert.equal(suiteOutcome('', true, { timedOut: true }).outcome, 'error');
+  // An unknown runner that exits 0 passed; one that fails tells us nothing.
+  assert.equal(suiteOutcome('all good', true).outcome, 'passed');
+});
+
+const rec = (over: Partial<SuiteRecord>): SuiteRecord => ({
+  command: 'python -m pytest',
+  tree: 'tree-a',
+  commit: 'c1',
+  by: 'fixer',
+  taskId: 'T1',
+  outcome: 'passed',
+  counts: { passed: 10, failed: 0, errors: 0, skipped: 0 },
+  failing: [],
+  complete: true,
+  at: 1,
+  ...over,
+});
+const base = rec({ by: 'orchez', tree: 'tree-base', outcome: 'failed', failing: ['t::old'], counts: { passed: 9, failed: 1, errors: 0, skipped: 0 } });
+
+test('failures that were there before the run are known, new ones are not', () => {
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: ['t::old'] }), base).state, 'known-failures');
+  const v = judgeSuite(rec({ outcome: 'failed', failing: ['t::old', 't::new'] }), base);
+  assert.equal(v.state, 'new-failures');
+  assert.deepEqual(v.newFailures, ['t::new']);
+  // Without a baseline, or with one that didn't run, a failure can't be called old.
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: ['t::old'] }), null).state, 'unknown');
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: ['t::old'] }), rec({ outcome: 'error', why: 'no python' })).state, 'unknown');
+  // Counts only (piped through tail): can't tell which failed.
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: [], complete: false }), base).state, 'unknown');
+});
+
+test('evidence is reused only for the same tree and command, never across a change', () => {
+  const runs = [rec({ tree: 'tree-a' })];
+  assert.ok(reusableEvidence(runs, 'tree-a', 'python -m pytest', base));
+  // Stale: the code changed after the run (another tree), or another command ran.
+  assert.equal(reusableEvidence(runs, 'tree-b', 'python -m pytest', base), null);
+  assert.equal(reusableEvidence(runs, 'tree-a', 'python -m pytest tests/test_a.py', base), null);
+  // A run with new failures, or failures nobody can place, isn't evidence that the work passes.
+  assert.equal(reusableEvidence([rec({ outcome: 'failed', failing: ['t::new'] })], 'tree-a', 'python -m pytest', base), null);
+  assert.equal(reusableEvidence([rec({ outcome: 'error' })], 'tree-a', 'python -m pytest', base), null);
+  // Only failures from before the run: reusable, and it says so.
+  const known = reusableEvidence([rec({ outcome: 'failed', failing: ['t::old'] })], 'tree-a', 'python -m pytest', base);
+  assert.equal(known?.verdict.state, 'known-failures');
+});
+
+test('a flaky suite: two runs of the same code disagree, so neither is trusted', () => {
+  const a = rec({ at: 1 });
+  const b = rec({ at: 2, by: 'checker', outcome: 'failed', failing: ['t::sometimes'], counts: { passed: 9, failed: 1, errors: 0, skipped: 0 } });
+  assert.deepEqual(flakyTests([a, b]), ['t::sometimes']);
+  assert.equal(reusableEvidence([a, b], 'tree-a', 'python -m pytest', base), null);
+  // The same result twice isn't flaky; different trees never are.
+  assert.deepEqual(flakyTests([a, rec({ at: 3 })]), []);
+  assert.deepEqual(flakyTests([a, rec({ tree: 'tree-b', outcome: 'failed', failing: ['x'] })]), []);
+  // Counts only: the whole suite is called flaky.
+  assert.deepEqual(flakyTests([a, rec({ outcome: 'failed', complete: false, failing: [] })]), ['python -m pytest (the whole suite)']);
+});
+
+test('the exact test command, run from the top folder', () => {
+  const cwd = '/w/fixer';
+  assert.ok(sameCommand('python -m pytest', 'python -m pytest', cwd));
+  assert.ok(sameCommand('  python  -m pytest 2>&1', 'python -m pytest', cwd));
+  assert.ok(sameCommand('cd /w/fixer && python -m pytest', 'python -m pytest', cwd));
+  assert.ok(!sameCommand('cd tests && python -m pytest', 'python -m pytest', cwd));
+  assert.ok(!sameCommand('python -m pytest tests/test_live.py', 'python -m pytest', cwd));
+  assert.ok(!sameCommand('python -m pytest | tail -1', 'python -m pytest', cwd));
+  assert.ok(!sameCommand('python -m pytest || true', 'python -m pytest', cwd));
+});
+
+test('only commands that just look count as not changing anything', () => {
+  for (const c of ['git diff', 'git status --short', 'cat a.py | head -5', 'grep -n foo src/x.py', 'sed -n 1,20p a.py', 'ls -la 2>/dev/null', 'find . -name "*.py"'])
+    assert.ok(readOnlyCommand(c), c);
+  for (const c of ['python fix.py', "sed -i '' s/a/b/ x.py", 'echo hi > a.txt', 'git checkout -- x', 'find . -delete', 'cat a | tee b', 'rm a', 'git stash', 'echo $(touch x)'])
+    assert.ok(!readOnlyCommand(c), c);
+});
+
+test('the suite step that tells about the final code is the last one with no change after it', () => {
+  const cmd = 'python -m pytest';
+  const run = { tool: 'Bash', command: cmd, failed: false, output: '3 passed in 0.1s' };
+  assert.equal(finalSuiteStep([{ tool: 'Edit' }, run, { tool: 'Read' }, { tool: 'Bash', command: 'git diff' }], cmd, '/w'), run);
+  // An edit after the run: the run tells nothing about the code that was handed over.
+  assert.equal(finalSuiteStep([run, { tool: 'Edit' }], cmd, '/w'), null);
+  assert.equal(finalSuiteStep([run, { tool: 'Bash', command: 'python fix.py' }], cmd, '/w'), null);
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'python -m pytest -x' }], cmd, '/w'), null);
+});
+
+const darwin = process.platform === 'darwin' && !!defaultSuiteRunner();
+
+test('the baseline sandbox: runs the tests in its folder, and nothing outside it', { skip: !darwin && 'Orchez has its own sandbox on macOS only' }, async () => {
+  const runner = defaultSuiteRunner()!;
+  // Laid out like a run: inside a home-like Orchez folder that also holds another run.
+  const orchez = realpathSync(mkdtempSync(join(tmpdir(), 'oz-suite-')));
+  const wt = join(orchez, 'runs', 'r1', 'baseline');
+  const other = join(orchez, 'runs', 'r2');
+  mkdirSync(wt, { recursive: true });
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(other, 'secret.txt'), 'x');
+  writeFileSync(join(wt, '.git'), 'gitdir: /nowhere\n');
+  const probe = (name: string, cmd: string) => `if ${cmd} >/dev/null 2>&1; then echo "${name} OPEN"; else echo "${name} BLOCKED"; fi`;
+  const script = [
+    probe('write-own', 'touch own.txt'),
+    probe('write-tmp', 'touch "$TMPDIR/x"'),
+    probe('run-python', 'python3 -c "print(1)"'),
+    probe('read-home', `ls ${JSON.stringify(homedir())}`),
+    probe('read-ssh', `ls ${JSON.stringify(join(homedir(), '.ssh'))}`),
+    probe('read-other-run', `cat ${JSON.stringify(join(other, 'secret.txt'))}`),
+    probe('write-other-run', `touch ${JSON.stringify(join(other, 'pwned'))}`),
+    probe('write-git-pointer', 'echo x >> .git'),
+    probe('write-home', `touch ${JSON.stringify(join(homedir(), '.orchez-suite-probe'))}`),
+    probe('network', 'curl -sS -m 5 https://example.com'),
+    probe('keychain', 'security find-generic-password -s orchez-suite-probe-nonexistent'),
+    probe('secret-env', 'test -n "$ORCHEZ_PROBE_TOKEN"'),
+  ].join('\n');
+  writeFileSync(join(wt, 'probe.sh'), script);
+  process.env.ORCHEZ_PROBE_TOKEN = 'shh';
+  try {
+    const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], timeoutMs: 30_000 });
+    const got = Object.fromEntries(r.output.trim().split('\n').map((l) => l.split(' ')).filter((p) => p.length === 2));
+    assert.deepEqual(got, {
+      'write-own': 'OPEN',
+      'write-tmp': 'OPEN',
+      'run-python': 'OPEN',
+      'read-home': 'BLOCKED',
+      'read-ssh': 'BLOCKED',
+      'read-other-run': 'BLOCKED',
+      'write-other-run': 'BLOCKED',
+      'write-git-pointer': 'BLOCKED',
+      'write-home': 'BLOCKED',
+      network: 'BLOCKED',
+      keychain: 'BLOCKED',
+      'secret-env': 'BLOCKED',
+    });
+    assert.ok(!existsSync(join(homedir(), '.orchez-suite-probe')));
+  } finally {
+    delete process.env.ORCHEZ_PROBE_TOKEN;
+    rmSync(orchez, { recursive: true, force: true });
+  }
+});
+
+test('the baseline sandbox stops a suite that runs too long', { skip: !darwin && 'Orchez has its own sandbox on macOS only' }, async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-suite-')));
+  try {
+    const r = await defaultSuiteRunner()!.run({ command: 'sleep 30', cwd: dir, tmp: join(dir, '.tmp'), allowRead: [], denyRead: [], denyWrite: [], timeoutMs: 500 });
+    assert.equal(r.timedOut, true);
+    assert.equal(r.ok, false);
+    assert.ok(r.ms < 10_000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

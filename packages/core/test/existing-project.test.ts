@@ -135,9 +135,11 @@ test('a run in an existing project: planned against the code, built in a copy, h
     // Every cost, planning included, adds up.
     const u = runUsage(t.store, run.id);
     assert.equal(u.planning.costUsd, 0.05);
-    assert.equal(Number(u.costUsd!.toFixed(2)), 0.45);
-    assert.equal(u.turns, 3);
-    assert.deepEqual(u.agents.map((a) => `${a.agentId}:${a.turns}`), ['fixer:1', 'checker:2']);
+    // The review ran the tests on exactly this code, so the one-task job's final check was skipped.
+    assert.equal(Number(u.costUsd!.toFixed(2)), 0.35);
+    assert.equal(u.turns, 2);
+    assert.deepEqual(u.agents.map((a) => `${a.agentId}:${a.turns}`), ['fixer:1', 'checker:1']);
+    assert.match(t.store.getTask(run.id, 'T2')!.note!, /Skipped: Checker's review of T1 already ran the work on this exact code/);
   } finally {
     await t.cleanup();
     p.done();

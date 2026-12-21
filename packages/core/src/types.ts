@@ -61,6 +61,11 @@ export interface Run {
    * "Done, not tested". Null while the run isn't done.
    */
   tested: boolean | null;
+  /**
+   * For a finished run: how many notes its finish has (a check's reservations, new or flaky test
+   * failures). More than 0 shows as "Done, with notes". Null while the run isn't done.
+   */
+  notes: number | null;
   /** The person's own project the run works in, or null for a run that starts from an empty folder. */
   project: ProjectRef | null;
 }
@@ -193,7 +198,9 @@ export type EventType =
   | 'task.updated'
   | 'message'
   | 'git.merged'
-  | 'git.conflict';
+  | 'git.conflict'
+  | 'suite.baseline'
+  | 'suite.run';
 
 export interface RunEvent {
   seq: number;

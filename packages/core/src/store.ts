@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS runs (
   owner TEXT,
   heartbeat_at INTEGER,
   tested INTEGER,
+  notes INTEGER,
   project TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
@@ -150,6 +151,7 @@ function rowToRun(r: Row): Run {
     owner: str(r.owner),
     heartbeatAt: r.heartbeat_at === null ? null : num(r.heartbeat_at),
     tested: r.tested === null || r.tested === undefined ? null : num(r.tested) === 1,
+    notes: r.notes === null || r.notes === undefined ? null : num(r.notes),
     project: parseProject(r.project),
   };
 }
@@ -267,6 +269,7 @@ export class Store {
     if (!cols('tasks').has('kind')) this.db.exec("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'work'");
     // 0.2.0: whether a finished run's checks ran the work or opened the page.
     if (!cols('runs').has('tested')) this.db.exec('ALTER TABLE runs ADD COLUMN tested INTEGER');
+    if (!cols('runs').has('notes')) this.db.exec('ALTER TABLE runs ADD COLUMN notes INTEGER');
     // After 0.2.0: a task's open question to the person, and the person's answers.
     if (!cols('tasks').has('question')) this.db.exec('ALTER TABLE tasks ADD COLUMN question TEXT');
     if (!cols('tasks').has('answers')) this.db.exec("ALTER TABLE tasks ADD COLUMN answers TEXT NOT NULL DEFAULT '[]'");
@@ -335,7 +338,7 @@ export class Store {
 
   updateRun(
     id: string,
-    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested' | 'project'>>,
+    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested' | 'notes' | 'project'>>,
   ): Run {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -351,6 +354,7 @@ export class Store {
     if (patch.model !== undefined) set('model', patch.model);
     if (patch.settings !== undefined) set('settings', JSON.stringify(patch.settings));
     if (patch.tested !== undefined) set('tested', patch.tested === null ? null : patch.tested ? 1 : 0);
+    if (patch.notes !== undefined) set('notes', patch.notes);
     if (patch.project !== undefined) set('project', patch.project ? JSON.stringify(patch.project) : null);
     set('updated_at', Date.now());
     this.db.prepare(`UPDATE runs SET ${cols.join(', ')} WHERE id = ?`).run(...vals, id);
