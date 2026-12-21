@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Work in an existing project. Point Orchez at a git repository (**Work in an existing project** in the app, `--project <folder>` in the CLI) and the team works on a copy of its last commit. The planner sees the file tree, README, build files, CONTRIBUTING.md and the test command Orchez found. When the run is done, the changes come back as one commit on a new branch `orchez/<job>` in your repository; your checked-out branch and files are never touched. The Result tab shows only the changed files, with diffs, and the commands to merge or delete the branch. `orchez handback <run>` hands back a paused or stopped run's work. A dirty repository, a folder that isn't one, a repository mid-merge and projects outside your home folder (or `ORCHEZ_PROJECT_ROOTS`) are refused with what to do. An ignored `node_modules` or venv is linked into the agents' folders, read-only, so tests run.
+- The run's cost: planning plus every agent turn, with tokens and a per-agent breakdown, in the Result tab and the CLI summary.
+
+### Changed
+
+- Makers run code too. With Claude Code and checks on, every agent gets the sandboxed `Bash` that reviews and checks had, so work is run before it's handed over, not first by the reviewer. `--no-verify` still turns it off for everyone.
+- The CLI's cost line now includes planning.
+
 ### Fixed
 
 - A question to you stays open until you answer it. An agent that asks you something and reports its task done in the same turn no longer closes the question: the task waits under "Needs you". Your answer is recorded on the task and every later turn in the run sees it, so the reviewer and the final check no longer reject work because "the answer isn't written down". Agents can also ask with a `question` field in their report.
