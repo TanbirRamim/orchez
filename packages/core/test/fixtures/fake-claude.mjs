@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stands in for the real `claude` binary in tests. Records how it was called and
 // prints a stream-json transcript like Claude Code does.
+import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -75,6 +76,21 @@ if (process.env.FAKE_CLAUDE_MODE === 'batched') {
 writeFileSync(join(process.cwd(), 'hello.txt'), 'hi\n');
 out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: join(process.cwd(), 'hello.txt') } }] } });
 out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } });
+if (process.env.FAKE_CLAUDE_MODE === 'unfinished') {
+  // An answer without a report, then waiting on a background command forever.
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'Waiting for the tests to finish.', total_cost_usd: 0.01, num_turns: 2, usage: { input_tokens: 10, output_tokens: 5 } });
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
 const report = '<report>{"status":"done","summary":"Wrote hello.txt"}</report>';
 out({ type: 'assistant', message: { content: [{ type: 'text', text: `All set.\n${report}` }] } });
 out({ type: 'result', subtype: 'success', is_error: false, result: `All set.\n${report}`, total_cost_usd: 0.01, num_turns: 2, usage: { input_tokens: 10, output_tokens: 5 } });
+if (process.env.FAKE_CLAUDE_MODE === 'linger') {
+  // Like Claude Code with a hung background command: the answer is out, but the CLI stays alive
+  // for it. One command stays in the CLI's process group, one moved to a group of its own.
+  const same = spawn('sleep', ['9999'], { stdio: 'ignore' });
+  const own = spawn('sleep', ['9999'], { stdio: 'ignore', detached: true });
+  if (process.env.FAKE_CLAUDE_PIDS) writeFileSync(process.env.FAKE_CLAUDE_PIDS, JSON.stringify([same.pid, own.pid]));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}

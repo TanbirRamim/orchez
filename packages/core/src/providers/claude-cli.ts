@@ -79,6 +79,11 @@ export class ClaudeCliProvider implements Provider {
     private timeoutMs = 20 * 60_000,
     /** Whether Claude Code's sandbox can run on this machine. Tests replace it. */
     private sandboxAvailable: () => boolean = claudeSandboxAvailable,
+    /**
+     * How long Claude Code may stay alive after its final answer. Past that, only what it left
+     * running (a hung background test run) keeps it alive, so the turn ends and those are stopped.
+     */
+    private lingerMs = 5_000,
   ) {}
 
   codeAccess({ allowShell, sandbox }: { allowShell: boolean; sandbox: boolean }): CodeAccess {
@@ -148,6 +153,10 @@ export class ClaudeCliProvider implements Provider {
     const byId = new Map<string, ToolStep>();
     let result: Record<string, unknown> | null = null;
     let apiKeyWarning = false;
+    // Claude Code stays alive after its answer while commands it started in the background run.
+    // Once the answer with the report is out, the turn's work is done: it ends instead of waiting.
+    const end = new AbortController();
+    let lingerTimer: NodeJS.Timeout | undefined;
     const emit = (a: ProviderActivity) => req.onActivity?.(a);
 
     const env = subscriptionEnv();
@@ -175,6 +184,9 @@ export class ClaudeCliProvider implements Provider {
           return;
         }
         if (ev.type === 'system' && ev.subtype === 'init') {
+          // A new turn after the answer (a background command finished and Claude Code went on): let it finish too.
+          if (lingerTimer) clearTimeout(lingerTimer);
+          lingerTimer = undefined;
           const src = ev.apiKeySource as string | undefined;
           if (src && src !== 'none' && !apiKeyWarning) {
             apiKeyWarning = true;
@@ -212,19 +224,33 @@ export class ClaudeCliProvider implements Provider {
           }
         } else if (ev.type === 'result') {
           result = ev;
+          if (lingerTimer) clearTimeout(lingerTimer);
+          lingerTimer = undefined;
+          if (!ev.is_error && typeof ev.result === 'string' && ev.result.includes('<report>')) {
+            lingerTimer = setTimeout(() => {
+              emit({ kind: 'status', summary: 'Claude Code answered; Orchez stopped the commands it left running' });
+              end.abort();
+            }, this.lingerMs);
+          }
         }
       },
+      end: end.signal,
     })
       .catch((err: Error) => {
         throw new ProviderError(`Could not start Claude Code: ${err.message}`, this.id);
       })
-      .finally(() => rmSync(dir, { recursive: true, force: true }));
+      .finally(() => {
+        if (lingerTimer) clearTimeout(lingerTimer);
+        rmSync(dir, { recursive: true, force: true });
+      });
 
-    if (proc.aborted && !req.signal?.aborted) {
-      throw new ProviderError(`Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped.`, this.id, true);
-    }
-    if (proc.aborted) throw new ProviderError('Stopped', this.id);
+    if (proc.aborted && req.signal?.aborted) throw new ProviderError('Stopped', this.id);
     const res = result as Record<string, unknown> | null;
+    if (proc.aborted) {
+      // Out of time. An answer it already gave is the turn's work: keep it rather than lose it.
+      if (!res || res.is_error) throw new ProviderError(`Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped.`, this.id, true);
+      emit({ kind: 'status', summary: `Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s; Orchez kept the answer it had given` });
+    }
     if (!res) {
       const why = proc.stderr.trim() || proc.stdout.trim().slice(-500) || `exit code ${proc.code}`;
       if (this.sandboxed(req) && /sandbox/i.test(why)) {
@@ -242,7 +268,8 @@ export class ClaudeCliProvider implements Provider {
       throw new ProviderError(`Claude Code reported an error: ${shorten(String(msg), 400)}`, this.id, /limit|overloaded|rate/i.test(String(msg)));
     }
     if (subtype === 'error_max_turns') emit({ kind: 'status', summary: 'Hit the step limit for this turn' });
-    const text = typeof res.result === 'string' && res.result.includes('<report>') ? res.result : texts.join('\n\n');
+    const final = typeof res.result === 'string' ? res.result : '';
+    const text = final.includes('<report>') ? final : texts.join('\n\n') || final;
     return {
       text,
       commandsRun: commands,

@@ -132,6 +132,55 @@ test('claude-cli: a hung CLI is killed at the timeout with a clear error', async
   }
 });
 
+const alive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+test('claude-cli: an answer is kept when a background command it left running would keep Claude Code alive', async () => {
+  // B-Q3-r2 in the quality benchmark: the maker answered, a hung background pytest kept the CLI
+  // alive, and the turn limit then threw the finished work away.
+  const dir = mkdtempSync(join(tmpdir(), 'pg-claude-'));
+  process.env.FAKE_CLAUDE_MODE = 'linger';
+  process.env.FAKE_CLAUDE_PIDS = join(dir, 'pids.json');
+  try {
+    const acts: ProviderActivity[] = [];
+    const started = Date.now();
+    // A 60 s turn limit: the turn must end long before it, soon after the answer.
+    const res = await new ClaudeCliProvider(FAKE, 60_000, () => false, 300).run({ system: 's', prompt: 'p', cwd: dir, onActivity: (a) => acts.push(a) });
+    assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started} ms`);
+    assert.match(res.text, /<report>\{"status":"done"/);
+    assert.ok(existsSync(join(dir, 'hello.txt')), 'the work is there');
+    assert.ok(acts.some((a) => /answered; Orchez stopped the commands it left running/.test(a.summary)));
+    const pids = JSON.parse(readFileSync(join(dir, 'pids.json'), 'utf8')) as number[];
+    // Both background commands are gone: the one in Claude Code's group and the one that left it.
+    const t0 = Date.now();
+    while (pids.some(alive) && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
+    for (const pid of pids) assert.ok(!alive(pid), `sleep ${pid} still runs`);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+    delete process.env.FAKE_CLAUDE_PIDS;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('claude-cli: out of time after an answer, the answer is kept instead of an error', async () => {
+  // No report yet, so Orchez waits for the background work, but the turn limit still keeps what was said.
+  process.env.FAKE_CLAUDE_MODE = 'unfinished';
+  try {
+    const acts: ProviderActivity[] = [];
+    const res = await new ClaudeCliProvider(FAKE, 800).run({ system: 's', prompt: 'p', cwd: tmpdir(), onActivity: (a) => acts.push(a) });
+    assert.match(res.text, /Waiting for the tests to finish/);
+    assert.ok(acts.some((a) => /kept the answer it had given/.test(a.summary)));
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+  }
+});
+
 test('claude-cli: a crash without a result is a ProviderError that includes stderr', async () => {
   process.env.FAKE_CLAUDE_MODE = 'crash';
   try {
