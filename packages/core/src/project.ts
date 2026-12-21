@@ -1,0 +1,644 @@
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import type { HandBack, ProjectEnv, ProjectRef, Run, Task } from './types.ts';
+import { GitError, git } from './git.ts';
+import { slugify } from './prompt.ts';
+
+/**
+ * Working in the person's own project. A run never works in their checkout: Orchez clones the
+ * repository's last commit into the run's `main/`, the team works there as in any run, and the
+ * result goes back as a new branch in their repository (`orchez/<name>`). Their checked-out
+ * branch, working tree and index are never touched, so throwing the work away is one
+ * `git branch -D`.
+ */
+
+/** A project Orchez can't (or won't) open, with what to do about it in plain words. */
+export class ProjectError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ProjectError';
+  }
+}
+
+/** What Orchez found in a folder the person picked. */
+export interface ProjectInfo {
+  root: string;
+  name: string;
+  subdir: string | null;
+  head: string;
+  branch: string | null;
+  /** Files git tracks. */
+  files: number;
+  /** Untracked files, which the run won't have (it starts from the last commit). */
+  untracked: number;
+  submodules: string[];
+  envs: ProjectEnv[];
+  testCommand: string | null;
+  /** Things the person should know before starting; none of them stop the run. */
+  warnings: string[];
+}
+
+export interface InspectOptions {
+  /** Folders a project may be in. Default: the home folder. */
+  roots?: string[];
+  /** Folders a project may never be in (the Orchez home). */
+  forbidden?: string[];
+  /** Above this many tracked files the project is refused. */
+  maxFiles?: number;
+  /** Above this many a warning says copies take a while. */
+  bigFiles?: number;
+}
+
+export const MAX_PROJECT_FILES = 100_000;
+const BIG_PROJECT_FILES = 20_000;
+
+const real = (p: string) => {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+};
+
+const inside = (child: string, parent: string) => {
+  const rel = relative(parent, child);
+  return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
+};
+
+const tilde = (p: string, home = homedir()) => (inside(p, home) ? `~${p.slice(home.length) || ''}` : p);
+
+const listOf = (items: string[], max = 3) => items.slice(0, max).join(', ') + (items.length > max ? ` and ${items.length - max} more` : '');
+
+/** Expand `~`, then make the path absolute. A relative path needs a base (the CLI's working folder). */
+export function expandPath(input: string, base?: string): string {
+  const p = input.trim();
+  if (!p) throw new ProjectError('Type the path of your project folder.');
+  if (p.includes('\0')) throw new ProjectError('That is not a folder path.');
+  const home = homedir();
+  const expanded = p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p;
+  if (isAbsolute(expanded)) return resolve(expanded);
+  if (!base) throw new ProjectError('Give the full path of the folder, starting with / or ~/.');
+  return resolve(base, expanded);
+}
+
+/**
+ * Look at a folder the person picked and say whether a run can work in it. It has to be a
+ * git repository inside the home folder, with at least one commit and no uncommitted changes
+ * to tracked files (the run starts from the last commit, and changes nobody committed would
+ * silently be left out). Throws a ProjectError that says what to do otherwise.
+ */
+export async function inspectProject(input: string, opts: InspectOptions & { cwd?: string } = {}): Promise<ProjectInfo> {
+  const home = real(homedir());
+  const roots = (opts.roots ?? [home]).map(real);
+  const forbidden = (opts.forbidden ?? []).map(real);
+  const picked = expandPath(input, opts.cwd);
+  if (!existsSync(picked)) throw new ProjectError(`There's no folder at ${tilde(picked)}.`);
+  // Links are followed once, here: from now on everything uses the real folder.
+  const dir = real(picked);
+  if (!statSync(dir).isDirectory()) throw new ProjectError(`${tilde(picked)} is a file. Pick the project's folder.`);
+  const allowedPlace = (p: string, shown: string) => {
+    if (!roots.some((r) => inside(p, r))) {
+      throw new ProjectError(
+        roots.length === 1 && roots[0] === home
+          ? `Orchez only opens projects inside your home folder, and ${shown} is outside it.`
+          : `Orchez only opens projects inside ${roots.map((r) => tilde(r)).join(' or ')}, and ${shown} is outside.`,
+      );
+    }
+    if (roots.includes(p)) throw new ProjectError(`Pick the project's own folder, not ${p === home ? 'your whole home folder' : tilde(p)}.`);
+    if (forbidden.some((f) => inside(p, f))) throw new ProjectError(`${shown} is part of Orchez's own data. Pick your project's folder.`);
+  };
+  allowedPlace(dir, tilde(picked));
+
+  const top = await git(dir, ['rev-parse', '--show-toplevel'], { allowFail: true });
+  if (top.code !== 0) {
+    if (/bare repository|must be run in a work tree/i.test(top.stderr)) {
+      throw new ProjectError(`${tilde(picked)} is a bare repository, with no files checked out. Pick a folder with a normal checkout.`);
+    }
+    throw new ProjectError(
+      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: cd ${shellQuote(tilde(picked))} && git init && git add -A && git commit -m "Start"`,
+    );
+  }
+  const root = real(top.stdout.trim());
+  // A folder inside a repository means that repository; a repository above the home folder isn't one we open.
+  allowedPlace(root, `the repository around it (${tilde(root)})`);
+  const subdir = root === dir ? null : relative(root, dir).split(sep).join('/');
+
+  const head = await git(root, ['rev-parse', '-q', '--verify', 'HEAD^{commit}'], { allowFail: true });
+  if (head.code !== 0) throw new ProjectError(`${tilde(root)} has no commits yet. Commit your files first, then pick it again.`);
+  for (const [path, what] of [
+    ['rebase-merge', 'a rebase'],
+    ['rebase-apply', 'a rebase'],
+    ['MERGE_HEAD', 'a merge'],
+    ['CHERRY_PICK_HEAD', 'a cherry-pick'],
+  ]) {
+    const p = (await git(root, ['rev-parse', '--git-path', path])).stdout.trim();
+    if (existsSync(isAbsolute(p) ? p : join(root, p))) throw new ProjectError(`${tilde(root)} is in the middle of ${what}. Finish it or abort it first.`);
+  }
+  const branchOut = await git(root, ['symbolic-ref', '-q', '--short', 'HEAD'], { allowFail: true });
+  const branch = branchOut.code === 0 ? branchOut.stdout.trim() || null : null;
+
+  const status = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=normal']);
+  const changed: string[] = [];
+  let untracked = 0;
+  const entries = status.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.length < 4) continue;
+    if (e.startsWith('??')) {
+      untracked++;
+      continue;
+    }
+    if (e[0] === 'R' || e[0] === 'C') i++;
+    changed.push(e.slice(3));
+  }
+  if (changed.length) {
+    throw new ProjectError(
+      `${tilde(root)} has uncommitted changes (${listOf(changed)}). Orchez starts from your last commit, so commit them or put them aside with "git stash", then try again.`,
+    );
+  }
+
+  const tracked = (await git(root, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean);
+  const maxFiles = opts.maxFiles ?? MAX_PROJECT_FILES;
+  if (tracked.length > maxFiles) {
+    throw new ProjectError(
+      `${tilde(root)} is too big for Orchez: ${tracked.length.toLocaleString('en')} files, and the limit is ${maxFiles.toLocaleString('en')}. Every agent gets its own copy of the project, so big ones take too long and too much disk.`,
+    );
+  }
+  const warnings: string[] = [];
+  if (tracked.length > (opts.bigFiles ?? BIG_PROJECT_FILES)) {
+    warnings.push(`A big project (${tracked.length.toLocaleString('en')} files): every agent gets its own copy, so setting up takes a while.`);
+  }
+  if (untracked) {
+    warnings.push(`${untracked} untracked file${untracked === 1 ? ' isn’t' : 's aren’t'} included: the team starts from your last commit.`);
+  }
+  const submodules = await submodulesOf(root);
+  if (submodules.length) {
+    warnings.push(`Submodules (${listOf(submodules)}) stay empty in the team's copy, so agents can't read or change them.`);
+  }
+  const trackedSet = new Set(tracked.map((f) => f.split('/')[0]));
+  const envs = findEnvs(root, trackedSet);
+  const testCommand = detectTestCommand(root, envs);
+  if (subdir) warnings.push(`That folder is inside the repository ${tilde(root)}; the team works on the whole repository and is told to focus on ${subdir}.`);
+  return {
+    root,
+    name: basename(root),
+    subdir,
+    head: head.stdout.trim(),
+    branch,
+    files: tracked.length,
+    untracked,
+    submodules,
+    envs,
+    testCommand,
+    warnings,
+  };
+}
+
+async function submodulesOf(root: string): Promise<string[]> {
+  if (!existsSync(join(root, '.gitmodules'))) return [];
+  const r = await git(root, ['config', '-f', '.gitmodules', '--get-regexp', '^submodule\\..*\\.path$'], { allowFail: true });
+  return r.stdout
+    .split('\n')
+    .map((l) => l.split(' ').slice(1).join(' ').trim())
+    .filter(Boolean);
+}
+
+const PY_ENVS = ['.venv', 'venv', 'env'];
+
+/**
+ * The interpreter a venv was made from, from its pyvenv.cfg (`home = /path/to/bin`). Outside the
+ * home folder a sandboxed command can read it anyway; inside it (pyenv, uv, mise), its install
+ * folder has to be opened too. Never the home folder itself or a shallow folder such as ~/.local.
+ */
+function venvBase(venv: string): string[] {
+  let cfg = '';
+  try {
+    cfg = readFileSync(join(venv, 'pyvenv.cfg'), 'utf8');
+  } catch {
+    return [];
+  }
+  const m = /^\s*home\s*=\s*(.+?)\s*$/m.exec(cfg);
+  if (!m || !isAbsolute(m[1])) return [];
+  const home = real(homedir());
+  const bin = real(m[1]);
+  const depth = (p: string) => (inside(p, home) ? relative(home, p).split(sep).filter(Boolean).length : 0);
+  return [bin, dirname(bin)].filter((p) => depth(p) >= 3);
+}
+
+/**
+ * The project's installed dependencies: a Python virtual environment or node_modules at its
+ * top. They are never committed, so the team's copy doesn't have them; Orchez links them into
+ * each agent's folder instead. Folders git tracks are part of the copy already and left alone.
+ */
+export function findEnvs(root: string, tracked: Set<string> = new Set()): ProjectEnv[] {
+  const out: ProjectEnv[] = [];
+  const dirAt = (name: string): string | null => {
+    if (tracked.has(name)) return null;
+    const p = join(root, name);
+    try {
+      lstatSync(p);
+      const r = realpathSync(p);
+      return statSync(r).isDirectory() ? r : null;
+    } catch {
+      return null;
+    }
+  };
+  for (const name of PY_ENVS) {
+    const p = dirAt(name);
+    if (p && existsSync(join(p, 'pyvenv.cfg'))) out.push({ name, kind: 'python', path: p, readPaths: [...new Set([p, ...venvBase(p)])] });
+  }
+  const nm = dirAt('node_modules');
+  if (nm) out.push({ name: 'node_modules', kind: 'node', path: nm, readPaths: [nm] });
+  return out;
+}
+
+const readText = (p: string, max = 200_000): string | null => {
+  try {
+    const st = lstatSync(p);
+    if (!st.isFile() || st.size > max) return null;
+    return readFileSync(p, 'utf8');
+  } catch {
+    return null;
+  }
+};
+
+/** How the project runs its tests, from the files at its top. Null when nothing says. */
+export function detectTestCommand(root: string, envs: ProjectEnv[] = []): string | null {
+  const has = (f: string) => existsSync(join(root, f));
+  const pkg = readText(join(root, 'package.json'));
+  if (pkg) {
+    try {
+      const test = (JSON.parse(pkg) as { scripts?: Record<string, unknown> }).scripts?.test;
+      if (typeof test === 'string' && test.trim() && !/no test specified/.test(test)) {
+        const pm = has('pnpm-lock.yaml') ? 'pnpm' : has('yarn.lock') ? 'yarn' : has('bun.lockb') || has('bun.lock') ? 'bun' : 'npm';
+        return `${pm} test`;
+      }
+    } catch {
+      // not JSON: try the others
+    }
+  }
+  const py = envs.find((e) => e.kind === 'python');
+  const python = py ? `${py.name}/bin/python` : 'python3';
+  const pyproject = readText(join(root, 'pyproject.toml')) ?? '';
+  const setupCfg = readText(join(root, 'setup.cfg')) ?? '';
+  const tox = readText(join(root, 'tox.ini')) ?? '';
+  const testsDir = ['tests', 'test'].some((d) => {
+    try {
+      return readdirSync(join(root, d)).some((f) => /^test_.*\.py$|_test\.py$/.test(f));
+    } catch {
+      return false;
+    }
+  });
+  if (/\[tool\.pytest|pytest/.test(pyproject) || /\[tool:pytest\]/.test(setupCfg) || /\[pytest\]/.test(tox) || has('pytest.ini') || has('conftest.py') || testsDir) {
+    return `${python} -m pytest`;
+  }
+  if (has('Cargo.toml')) return 'cargo test';
+  if (has('go.mod')) return 'go test ./...';
+  const make = readText(join(root, 'Makefile'));
+  if (make && /^test\s*:/m.test(make)) return 'make test';
+  return null;
+}
+
+/** For a command line shown to the person: quote a path that needs it. */
+export function shellQuote(s: string): string {
+  if (/^[\w@%+=:,./~-]+$/.test(s)) return s;
+  return `'${s.replace(/'/g, `'\\''`)}'`;
+}
+
+/** Store form of what was inspected. */
+export function projectRef(info: ProjectInfo): ProjectRef {
+  return {
+    root: info.root,
+    name: info.name,
+    subdir: info.subdir,
+    base: info.head,
+    branch: info.branch,
+    testCommand: info.testCommand,
+    envs: info.envs,
+    submodules: info.submodules,
+    handback: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The team's copy
+
+/** Names the team's copy must never commit: the linked environments. Added to the clone's info/exclude. */
+export function envExcludes(project: ProjectRef): string[] {
+  return project.envs.map((e) => `/${e.name}`);
+}
+
+/**
+ * Make the run's `main/` a copy of the project's last commit, on a branch called `main`. It is
+ * a clone, not a worktree of the person's repository: nothing the team does (branches,
+ * worktrees, commits) is written into their `.git`. The clone keeps no remote, so nothing in it
+ * points back at their repository.
+ */
+export async function cloneProject(project: ProjectRef, repo: string): Promise<void> {
+  if (existsSync(join(repo, '.git'))) return;
+  const parent = dirname(repo);
+  // Local clones are the "file" protocol, which Orchez's git otherwise never allows.
+  const r = await git(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--', project.root, basename(repo)], { allowFail: true });
+  if (r.code !== 0) throw new ProjectError(`Couldn't copy ${tilde(project.root)}: ${r.stderr.trim().split('\n').pop() ?? 'git clone failed'}`);
+  await git(repo, ['checkout', '-q', '-B', 'main', project.base]);
+  await git(repo, ['remote', 'remove', 'origin'], { allowFail: true });
+  // Only `main` and the agents' branches belong here; the clone's other local branch goes.
+  const heads = (await git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'])).stdout.split('\n').filter((b) => b && b !== 'main');
+  for (const b of heads) await git(repo, ['branch', '-q', '-D', b], { allowFail: true });
+}
+
+/**
+ * Link the project's environments into an agent's folder, so its tests can import what the
+ * person installed. Links that are already right stay; anything else at that name (the agent
+ * made its own folder there) is left alone. Returns the names it linked.
+ */
+export function linkEnvs(dir: string, envs: ProjectEnv[]): string[] {
+  const made: string[] = [];
+  for (const e of envs) {
+    if (!existsSync(e.path)) continue;
+    const at = join(dir, e.name);
+    let st;
+    try {
+      st = lstatSync(at);
+    } catch {
+      st = null;
+    }
+    if (st) {
+      if (st.isSymbolicLink() && readlinkSync(at) === e.path) continue;
+      continue;
+    }
+    symlinkSync(e.path, at, process.platform === 'win32' ? 'junction' : 'dir');
+    made.push(e.name);
+  }
+  return made;
+}
+
+// ---------------------------------------------------------------------------
+// What the planner and the agents are told
+
+const OVERVIEW_FILES = 220;
+const README_CHARS = 3_000;
+const KEY_FILE_CHARS = 1_500;
+const KEY_FILES = ['package.json', 'pyproject.toml', 'setup.cfg', 'Cargo.toml', 'go.mod', 'Makefile', 'CONTRIBUTING.md'];
+
+/** A file list for a prompt: every file of a small project, folders with counts for a big one. */
+export function fileTree(files: string[], max = OVERVIEW_FILES): string {
+  if (files.length <= max) return files.map((f) => `- ${f}`).join('\n');
+  const counts = new Map<string, number>();
+  const top: string[] = [];
+  for (const f of files) {
+    const parts = f.split('/');
+    if (parts.length === 1) {
+      top.push(f);
+      continue;
+    }
+    // Two levels deep: src/, src/components/
+    for (const depth of [1, 2]) {
+      if (parts.length > depth) {
+        const d = `${parts.slice(0, depth).join('/')}/`;
+        counts.set(d, (counts.get(d) ?? 0) + 1);
+      }
+    }
+  }
+  const dirs = [...counts].sort((a, b) => a[0].localeCompare(b[0]));
+  const lines = [...top.slice(0, 60).map((f) => `- ${f}`), ...(top.length > 60 ? [`- (and ${top.length - 60} more files at the top)`] : [])];
+  for (let i = 0; i < dirs.length; i++) {
+    if (lines.length >= max) {
+      lines.push(`- (and ${dirs.length - i} more folders)`);
+      break;
+    }
+    const [d, n] = dirs[i];
+    lines.push(`- ${d} (${n} file${n === 1 ? '' : 's'})`);
+  }
+  return lines.join('\n');
+}
+
+/**
+ * What Orchez tells the planner about the project: the file tree, the README and the files that
+ * say how it's built and tested. The planner can't open files, so this is all it sees; the
+ * agents read the rest themselves.
+ */
+export async function projectOverview(project: ProjectRef, repo: string): Promise<string> {
+  const files = (await git(repo, ['ls-files', '-z'])).stdout.split('\0').filter(Boolean);
+  const lines = [
+    `The project is ${project.name}, a git repository with ${files.length} files. The team works on a copy of its last commit (${project.base.slice(0, 7)}${project.branch ? ` on ${project.branch}` : ''}); the person merges the result themselves.`,
+  ];
+  if (project.subdir) lines.push(`The person picked the folder ${project.subdir}/, so the job is most likely about that part.`);
+  lines.push(
+    project.testCommand
+      ? `Tests run with \`${project.testCommand}\` from the project's top folder.`
+      : 'Orchez found no test command. The README or the build files may say how tests run.',
+  );
+  if (project.envs.length) {
+    lines.push(`Installed dependencies are linked into every agent's folder, read-only: ${project.envs.map((e) => `${e.name} (${e.kind === 'python' ? 'Python' : 'Node'})`).join(', ')}.`);
+  }
+  if (project.submodules.length) lines.push(`Submodules are empty in the copy: ${listOf(project.submodules, 6)}.`);
+  lines.push('', '### Files', fileTree(files));
+  const readme = files.find((f) => /^readme(\.(md|rst|txt))?$/i.test(f));
+  if (readme) {
+    const text = readText(join(repo, readme));
+    if (text) lines.push('', `### ${readme}${text.length > README_CHARS ? ` (the first ${README_CHARS.toLocaleString('en')} characters)` : ''}`, text.slice(0, README_CHARS).trim());
+  }
+  for (const f of KEY_FILES) {
+    if (!files.includes(f)) continue;
+    const text = readText(join(repo, f));
+    if (!text) continue;
+    lines.push('', `### ${f}${text.length > KEY_FILE_CHARS ? ' (start)' : ''}`, text.slice(0, KEY_FILE_CHARS).trim());
+  }
+  return lines.join('\n');
+}
+
+/** The part of every agent's system prompt that is about working in someone's project. */
+export function projectRules(project: ProjectRef): string {
+  const lines = [
+    '## Working in an existing project',
+    `Your folder is a copy of the person's project ${project.name}. Read the code around a change before you make it, and follow the project's own style.`,
+    '- Change only what your task needs. Don’t reformat files, rename things or tidy up code you aren’t asked to touch: the person reviews every changed line.',
+    '- Add or update a test for every change in behaviour, next to the project’s existing tests.',
+    project.testCommand
+      ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change before you report.`
+      : '- Find out how the project runs its tests (README, build files) and use that.',
+    '- Don’t commit build output, caches or installed dependencies.',
+  ];
+  if (project.subdir) lines.push(`- The person pointed at ${project.subdir}/; stay there unless the task needs more.`);
+  if (project.envs.length) lines.push(`- ${project.envs.map((e) => e.name).join(' and ')} ${project.envs.length === 1 ? 'is' : 'are'} the person's installed dependencies, linked in read-only. Don’t change or reinstall them.`);
+  return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// Changes and the hand-back
+
+/** Paths Orchez itself writes into the team's copy; never part of what goes back. */
+const OWN_PATHS = ['.team'];
+
+export interface ChangedFile {
+  path: string;
+  /** A added, M modified, D deleted, T type changed (a file became a link, say). */
+  status: 'A' | 'M' | 'D' | 'T';
+  additions: number | null;
+  deletions: number | null;
+}
+
+const exclude = OWN_PATHS.map((p) => `:(exclude)${p}`);
+
+/** What the team changed since the run started: the files, with lines added and removed. */
+export async function projectChanges(repo: string, base: string, ref = 'main'): Promise<ChangedFile[]> {
+  const names = (await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
+  const stats = (await git(repo, ['diff', '--no-renames', '--numstat', '-z', base, ref, '--', '.', ...exclude])).stdout.split('\0');
+  const counts = new Map<string, [number | null, number | null]>();
+  for (const s of stats) {
+    const m = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(s);
+    if (m) counts.set(m[3], [m[1] === '-' ? null : Number(m[1]), m[2] === '-' ? null : Number(m[2])]);
+  }
+  const out: ChangedFile[] = [];
+  for (let i = 0; i + 1 < names.length; i += 2) {
+    const status = names[i].trim()[0] as ChangedFile['status'];
+    const path = names[i + 1];
+    if (!path) continue;
+    const [additions, deletions] = counts.get(path) ?? [null, null];
+    out.push({ path, status: (['A', 'M', 'D', 'T'] as const).includes(status as never) ? status : 'M', additions, deletions });
+  }
+  return out;
+}
+
+/** The diff of one changed file, as text. Only files in the change list can be asked for. */
+export async function projectFileDiff(repo: string, base: string, path: string, maxBytes = 512 * 1024): Promise<{ path: string; diff: string | null; reason?: string }> {
+  const changes = await projectChanges(repo, base);
+  if (!changes.some((c) => c.path === path)) throw new ProjectError(`${path} has no changes.`);
+  const d = (await git(repo, ['diff', '--no-renames', '--no-color', '--no-ext-diff', base, 'main', '--', `:(literal)${path}`])).stdout;
+  if (d.length > maxBytes) return { path, diff: null, reason: 'too large to show here' };
+  return { path, diff: d };
+}
+
+/** The steps the person follows to look at, take or throw away the work, as shell commands. */
+export function handBackSteps(project: ProjectRef): string[] {
+  const hb = project.handback;
+  if (!hb) return [];
+  return [
+    `cd ${shellQuote(tilde(project.root))}`,
+    `git diff ${project.base.slice(0, 7)} ${hb.branch}   # see every change`,
+    `git merge ${hb.branch}   # take it into the branch you're on`,
+    `git branch -D ${hb.branch}   # or throw it away`,
+  ];
+}
+
+/** The branch name for a run's hand-back: orchez/<title>. */
+export function handBackName(run: Pick<Run, 'id' | 'title'>): string {
+  const slug = slugify(run.title).replace(/[^a-z0-9-]/g, '').replace(/^-+|-+$/g, '').slice(0, 48).replace(/-+$/, '');
+  return slug || run.id;
+}
+
+async function refAt(root: string, ref: string): Promise<string | null> {
+  const r = await git(root, ['rev-parse', '-q', '--verify', `${ref}^{commit}`], { allowFail: true });
+  return r.code === 0 ? r.stdout.trim() : null;
+}
+
+/** Branches checked out in the person's repository or any of its worktrees: never written. */
+async function checkedOut(root: string): Promise<Set<string>> {
+  const out = (await git(root, ['worktree', 'list', '--porcelain'], { allowFail: true })).stdout;
+  return new Set([...out.matchAll(/^branch (.+)$/gm)].map((m) => m[1].trim()));
+}
+
+export interface HandBackResult {
+  /** Null when the team changed nothing, so there was nothing to hand back. */
+  handback: HandBack | null;
+  steps: string[];
+}
+
+/**
+ * Give the team's work back to the person: one commit on top of the commit the run started
+ * from, with every change except Orchez's own `.team/` folder, as a new branch in their
+ * repository. Only `refs/heads/<branch>` is written there; the branch they have checked out,
+ * their files and their index stay as they were. A later hand-back of the same run moves the
+ * same branch, unless the person moved it, checked it out or deleted it, in which case it
+ * gets a new name (or the same name again, if it was deleted).
+ */
+export async function handBackProject(run: Run, opts: { tasks?: Task[] } = {}): Promise<HandBackResult> {
+  const project = run.project;
+  if (!project) throw new ProjectError('This run doesn’t work in a project of yours.');
+  const repo = join(run.workspace, 'main');
+  if (!existsSync(join(repo, '.git'))) throw new ProjectError('The team hasn’t started on a copy of your project yet.');
+  if (!(await refAt(repo, project.base))) throw new ProjectError('The run’s copy doesn’t have the commit it started from any more.');
+
+  // The result's tree, minus Orchez's own folder (put back the way the project had it, if it had one).
+  const index = join(run.workspace, 'handback.index');
+  rmSync(index, { force: true });
+  const env = { GIT_INDEX_FILE: index };
+  await git(repo, ['read-tree', 'main'], { env });
+  await git(repo, ['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', ...OWN_PATHS], { env });
+  const theirs = (await git(repo, ['ls-tree', '-r', '-z', project.base, '--', ...OWN_PATHS])).stdout.split('\0').filter(Boolean);
+  for (const line of theirs) {
+    const m = /^(\d+) \w+ ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
+    if (m) await git(repo, ['update-index', '--add', '--cacheinfo', `${m[1]},${m[2]},${m[3]}`], { env });
+  }
+  const tree = (await git(repo, ['write-tree'], { env })).stdout.trim();
+  rmSync(index, { force: true });
+  const baseTree = (await git(repo, ['rev-parse', `${project.base}^{tree}`])).stdout.trim();
+  if (tree === baseTree) return { handback: null, steps: [] };
+
+  const root = project.root;
+  if (!existsSync(root) || (await git(root, ['rev-parse', '--git-dir'], { allowFail: true })).code !== 0) {
+    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} is gone or isn't a git repository any more. The work is still in ${tilde(repo)}.`);
+  }
+  if ((await git(root, ['rev-parse', '--is-shallow-repository'], { allowFail: true })).stdout.trim() === 'true' && !(await refAt(root, project.base))) {
+    throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} no longer has the commit the run started from. The work is still in ${tilde(repo)}.`);
+  }
+
+  // The person's own name on the commit, as for anything they make with a tool on their computer.
+  const who = async (key: string) => (await git(root, ['config', '--get', key], { allowFail: true })).stdout.trim();
+  const name = (await who('user.name')) || 'Orchez';
+  const email = (await who('user.email')) || 'orchez@localhost';
+  const tasks = (opts.tasks ?? []).filter((t) => t.status === 'done' && t.kind === 'work');
+  const message = [
+    run.title,
+    '',
+    `Made by an Orchez team (run ${run.id}) on top of ${project.base.slice(0, 7)}.`,
+    ...(tasks.length ? ['', ...tasks.map((t) => `- ${t.title}`)] : []),
+    '',
+  ].join('\n');
+  const commit = (
+    await git(repo, ['-c', `user.name=${name}`, '-c', `user.email=${email}`, 'commit-tree', tree, '-p', project.base, '-m', message])
+  ).stdout.trim();
+  await git(repo, ['update-ref', 'refs/orchez/handback', commit]);
+
+  // Pick the branch: the one this run made before if the person left it alone, else a new name.
+  const busy = await checkedOut(root);
+  const prefix = (await refAt(root, 'refs/heads/orchez')) ? 'orchez-' : 'orchez/';
+  const prev = project.handback;
+  let branch: string | null = null;
+  let force = false;
+  if (prev && !busy.has(`refs/heads/${prev.branch}`)) {
+    const at = await refAt(root, `refs/heads/${prev.branch}`);
+    if (at === prev.sha || at === null) {
+      branch = prev.branch;
+      force = at !== null;
+    }
+  }
+  if (!branch) {
+    const stem = `${prefix}${handBackName(run)}`;
+    for (let i = 1; i < 100 && !branch; i++) {
+      const candidate = i === 1 ? stem : `${stem}-${i}`;
+      const ok = (await git(root, ['check-ref-format', '--branch', candidate], { allowFail: true })).code === 0;
+      if (!ok) continue;
+      if (busy.has(`refs/heads/${candidate}`) || (await refAt(root, `refs/heads/${candidate}`))) continue;
+      // A branch named like a folder of this one (orchez/fix/x vs orchez/fix) can't be made either.
+      const clash = (await git(root, ['for-each-ref', '--count=1', '--format=%(refname)', `refs/heads/${candidate}/`])).stdout.trim();
+      if (!clash) branch = candidate;
+    }
+    if (!branch) throw new ProjectError('Couldn’t find a free branch name in your repository.');
+  }
+
+  const f = await git(
+    root,
+    ['-c', 'protocol.file.allow=always', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--', repo, `${force ? '+' : ''}refs/orchez/handback:refs/heads/${branch}`],
+    { allowFail: true },
+  );
+  if (f.code !== 0) {
+    throw new ProjectError(`Couldn't create the branch ${branch} in ${tilde(root)}: ${f.stderr.trim().split('\n').pop() ?? 'git fetch failed'}. The work is still in ${tilde(repo)}.`);
+  }
+  if ((await refAt(root, `refs/heads/${branch}`)) !== commit) throw new GitError(`the branch ${branch} doesn't point at the work after the hand-back`, '', null);
+  const files = (await projectChanges(repo, project.base, commit)).length;
+  const handback: HandBack = { branch, sha: commit, files, at: Date.now() };
+  return { handback, steps: handBackSteps({ ...project, handback }) };
+}

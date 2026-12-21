@@ -16,6 +16,20 @@ import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { doneNote, runReport } from './report.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
+import {
+  ProjectError,
+  cloneProject,
+  envExcludes,
+  handBackProject,
+  inspectProject,
+  projectChanges,
+  projectFileDiff,
+  projectOverview,
+  projectRef,
+  type ChangedFile,
+  type HandBackResult,
+  type ProjectInfo,
+} from './project.ts';
 
 /** The largest turn budget a run can have (the same limit as the settings). */
 const MAX_BUDGET = 1000;
@@ -36,6 +50,8 @@ export interface EngineOptions {
    * installed. Null turns the page check off (tests use a stand-in).
    */
   renderer?: PageRenderer | null;
+  /** Folders a run's project may be in. Default: the home folder. */
+  projectRoots?: string[];
 }
 
 /**
@@ -59,11 +75,13 @@ export class Engine {
   private pollMs: number;
   private shuttingDown = false;
   readonly renderer: PageRenderer | null;
+  private projectRoots: string[] | undefined;
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
     this.providers = opts.providers;
     this.home = opts.home;
+    this.projectRoots = opts.projectRoots;
     this.pollMs = opts.pollMs ?? 400;
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
   }
@@ -72,7 +90,8 @@ export class Engine {
   abilities(provider: Provider, settings: RunSettings): TeamAbilities {
     return {
       checksRunCode: codeAccessOf(provider, { allowShell: settings.allowShell, sandbox: settings.verify }),
-      workRunsCode: codeAccessOf(provider, { allowShell: settings.allowShell, sandbox: false }),
+      // Makers get the same sandbox as checks, so they run their tests before handing work over.
+      workRunsCode: codeAccessOf(provider, { allowShell: settings.allowShell, sandbox: settings.verify }),
       pageCheck: settings.verify && !!this.renderer,
     };
   }
@@ -93,12 +112,24 @@ export class Engine {
   // ---------------------------------------------------------------------------
   // Creating and planning
 
+  /**
+   * Can a run work in this folder? What Orchez found there, or a ProjectError that says why not.
+   * `cwd` resolves a relative path (the CLI's working folder).
+   */
+  inspectProject(path: string, opts: { cwd?: string } = {}): Promise<ProjectInfo> {
+    return inspectProject(path, { roots: this.projectRoots, forbidden: [this.home], cwd: opts.cwd });
+  }
+
   async createRun(input: {
     task: string;
     providerId: string;
     model?: string | null;
     settings?: Partial<RunSettings>;
     teamSize?: number;
+    /** Work in this folder of the person's (a git repository) instead of an empty one. */
+    project?: string | null;
+    /** Resolves a relative project path. */
+    cwd?: string;
     /** Plan in the background and return immediately (daemon), or wait (CLI). */
     wait?: boolean;
   }): Promise<Run> {
@@ -110,6 +141,8 @@ export class Engine {
     // turned on is the caller's decision (it needs the user's consent on this machine).
     const settings = validateSettings(input.settings, { allowShell: true });
     const teamSize = validateTeamSize(input.teamSize);
+    // Checked before the run exists: a folder Orchez can't use never becomes a failed run.
+    const project = input.project?.trim() ? projectRef(await this.inspectProject(input.project, { cwd: input.cwd })) : null;
     const id = newRunId();
     const run = this.store.createRun({
       id,
@@ -122,8 +155,14 @@ export class Engine {
       status: 'planning',
       // Planning holds the lease from the first moment, so no sweep mistakes it for abandoned.
       owner: this.ownerId,
+      project,
     });
-    this.emit(run.id, 'run.created', { task: goal, providerId: run.providerId, ...(teamSize ? { teamSize } : {}) });
+    this.emit(run.id, 'run.created', {
+      task: goal,
+      providerId: run.providerId,
+      ...(teamSize ? { teamSize } : {}),
+      ...(project ? { project: { root: project.root, base: project.base, branch: project.branch } } : {}),
+    });
     const planning = this.track(this.plan(run.id, teamSize));
     if (input.wait === false) {
       planning.catch(() => undefined);
@@ -183,13 +222,23 @@ export class Engine {
       return r?.status === 'planning' && r.owner === this.ownerId;
     };
     try {
-      await this.ws(run).init(run.task);
+      const ws = this.ws(run);
+      let overview: string | null = null;
+      if (run.project) {
+        const project = run.project;
+        this.store.updateRun(runId, { statusNote: `Copying ${project.name} from its last commit` });
+        await ws.initFrom((repo) => cloneProject(project, repo), envExcludes(project));
+        overview = await projectOverview(project, ws.repo);
+      } else {
+        await ws.init(run.task);
+      }
       const provider = this.providers.get(run.providerId);
       this.store.updateRun(runId, { statusNote: `Planning a team with ${provider.label}` });
       const res = await planTeam(provider, run.task, {
         teamSize,
         maxTurns: run.settings.maxTurns,
         abilities: this.abilities(provider, run.settings),
+        project: overview,
         model: run.model,
         signal: ac.signal,
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
@@ -207,7 +256,7 @@ export class Engine {
         status: 'draft',
         statusNote: fit ?? 'Review the team, then start the run.',
       });
-      this.emit(runId, 'run.planned', { agents: res.plan.agents.length, tasks: res.plan.tasks.length, fallback: res.fallback, turns: estimate });
+      this.emit(runId, 'run.planned', { agents: res.plan.agents.length, tasks: res.plan.tasks.length, fallback: res.fallback, turns: estimate, usage: res.usage });
       this.emit(runId, 'run.status', { status: 'draft' });
     } catch (err) {
       if (!stillMine()) return;
@@ -791,7 +840,8 @@ export class Engine {
           if (!inflight.size) {
             // Done says what was really checked: a run where nothing was run or opened is "not tested".
             const report = runReport(this.store, runId);
-            this.store.updateRun(runId, { status: 'done', statusNote: doneNote(report), tested: report.tested });
+            const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
+            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested });
             this.emit(runId, 'run.status', { status: 'done', tested: report.tested });
             break;
           }
@@ -869,6 +919,55 @@ export class Engine {
       clearInterval(hb);
       this.aborts.delete(runId);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Runs in the person's project
+
+  /**
+   * Give the work back as a branch in the person's repository (see `handBackProject`). Any run
+   * in a project can do it, finished or not; the run itself goes on as it was.
+   */
+  async handBack(runId: string): Promise<HandBackResult> {
+    const run = this.mustRun(runId);
+    if (!run.project) throw new ProjectError('This run doesn’t work in a project of yours, so there is no branch to make. Its result is in its folder.');
+    const res = await this.lock(runId).run(() => handBackProject(this.mustRun(runId), { tasks: this.store.getTasks(runId) }));
+    if (res.handback) {
+      const latest = this.mustRun(runId).project!;
+      this.store.updateRun(runId, { project: { ...latest, handback: res.handback } });
+      this.emit(runId, 'run.handback', { branch: res.handback.branch, sha: res.handback.sha, files: res.handback.files, repo: latest.root });
+    }
+    return res;
+  }
+
+  /** At the end of a run: hand the work back and say where it went, or why it couldn't go. Never throws. */
+  private async handBackAtEnd(runId: string): Promise<string> {
+    try {
+      const { handback } = await this.handBack(runId);
+      return handback
+        ? `Your project has a new branch, ${handback.branch}, with the changes (${handback.files} file${handback.files === 1 ? '' : 's'}). Review it and merge it yourself.`
+        : 'The team changed nothing in your project, so there is no branch.';
+    } catch (err) {
+      const message = scrubSecrets((err as Error).message);
+      this.emit(runId, 'run.warning', { message });
+      return message;
+    }
+  }
+
+  /** The files the team changed in the project so far. */
+  async projectChanges(runId: string): Promise<{ base: string; files: ChangedFile[] }> {
+    const run = this.mustRun(runId);
+    if (!run.project) throw new ProjectError('This run doesn’t work in a project of yours.');
+    const ws = this.ws(run);
+    if (!existsSync(join(ws.repo, '.git'))) return { base: run.project.base, files: [] };
+    return { base: run.project.base, files: await projectChanges(ws.repo, run.project.base) };
+  }
+
+  /** The diff of one changed file. */
+  projectFileDiff(runId: string, path: string) {
+    const run = this.mustRun(runId);
+    if (!run.project) throw new ProjectError('This run doesn’t work in a project of yours.');
+    return projectFileDiff(this.ws(run).repo, run.project.base, path);
   }
 
   /** Worktrees of removed agents whose turn was cut off by a crash. */

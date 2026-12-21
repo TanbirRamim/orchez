@@ -8,7 +8,8 @@ export function setup(opts: { mock?: MockOptions; extra?: Provider[]; renderer?:
   const store = new Store(join(home, 'state.db'));
   const mock = new MockProvider({ latencyMs: 0, ...opts.mock });
   const providers = new ProviderRegistry([mock, ...(opts.extra ?? [])]);
-  const engine = new Engine({ store, providers, home, pollMs: 20, renderer: opts.renderer ?? null });
+  // Test projects live in the temp folder, not the home folder.
+  const engine = new Engine({ store, providers, home, pollMs: 20, renderer: opts.renderer ?? null, projectRoots: [tmpdir()] });
   return {
     home,
     store,

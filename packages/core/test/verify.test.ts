@@ -391,6 +391,10 @@ test('a database from 0.1 gets the new columns and its runs and tasks keep worki
       assert.equal(store.getTasks('r1')[0].kind, 'work');
       store.updateRun('r1', { tested: false });
       assert.equal(store.getRun('r1')!.tested, false);
+      assert.equal(store.getRun('r1')!.project, null, 'an old run started from an empty folder');
+      const project = { root: '/p', name: 'p', subdir: null, base: 'abc', branch: 'main', testCommand: null, envs: [], submodules: [], handback: null };
+      store.updateRun('r1', { project });
+      assert.deepEqual(store.getRun('r1')!.project, project);
     } finally {
       store.close();
     }

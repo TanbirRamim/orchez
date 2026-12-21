@@ -25,6 +25,8 @@ export interface SandboxPolicy {
   denyRead: string[];
   /** Folders that must never be written, even if the sandbox would allow them (the run's main/ and its .git). */
   denyWrite: string[];
+  /** Folders outside the worktree it may read, never write: a project's linked dependencies. */
+  allowRead?: string[];
 }
 
 /**
@@ -150,7 +152,7 @@ export function claudeSandboxSettings(policy: SandboxPolicy, opts: { env?: NodeJ
       allowUnsandboxedCommands: false,
       filesystem: {
         denyRead: [`${real(home)}/`, ...policy.denyRead.map(real), ...sensitive, ...(temp ? [temp] : []), ...tempRootCandidates().map(real)],
-        allowRead: [root, ...toolchainReadPaths(env.PATH, home)],
+        allowRead: [root, ...toolchainReadPaths(env.PATH, home), ...(policy.allowRead ?? []).map(real)],
         denyWrite: policy.denyWrite.map(real),
       },
       network: { allowedDomains: [], strictAllowlist: true },

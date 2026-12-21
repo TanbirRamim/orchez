@@ -20,10 +20,12 @@ const CODE: Record<CodeAccess, string> = {
   unconfined: 'can run shell commands with the shell access the person turned on',
 };
 
-export function plannerAbilities(a: TeamAbilities): string {
+export function plannerAbilities(a: TeamAbilities, opts: { project?: boolean } = {}): string {
   const lines = [
     'What the agents can and cannot do in this run:',
-    '- Every agent can read and write files in the project folder. The folder starts empty except for GOAL.md, so there is no existing code or document to study.',
+    opts.project
+      ? '- Every agent can read and write files in its own copy of the person\'s project. They read the existing code themselves before changing it.'
+      : '- Every agent can read and write files in the project folder. The folder starts empty except for GOAL.md, so there is no existing code or document to study.',
   ];
   if (a.checksRunCode === a.workRunsCode) {
     lines.push(`- Every agent ${CODE[a.workRunsCode]}.`);
@@ -37,7 +39,9 @@ export function plannerAbilities(a: TeamAbilities): string {
     '- Nobody can use the internet: no web search, no downloads, no installing packages. Facts come from the model’s own knowledge and must be presented as such.',
     'Only give agents duties they can carry out with these abilities. Never ask anyone to "try it in a browser", "click through", "check on a phone", "look up current prices" or "install" something.',
   );
-  if (a.checksRunCode !== 'none') {
+  if (a.workRunsCode !== 'none') {
+    lines.push('Mark a task as a check ("check": true) when it tests or checks work instead of producing it. Makers run their own code and tests before they hand work over; reviews and check tasks run them again.');
+  } else if (a.checksRunCode !== 'none') {
     lines.push('Mark a task as a check ("check": true) when it tests or checks work instead of producing it. Check tasks and reviews are where code gets run.');
   } else {
     lines.push('Mark a task as a check ("check": true) when it checks work instead of producing it. Checks can only read the work, so ask for checks that reading can settle.');
