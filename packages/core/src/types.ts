@@ -214,7 +214,8 @@ export type EventType =
   | 'suite.baseline'
   | 'suite.run'
   | 'toolchain.ready'
-  | 'hygiene.checked';
+  | 'hygiene.checked'
+  | 'tests.proof';
 
 export interface RunEvent {
   seq: number;

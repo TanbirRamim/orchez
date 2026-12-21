@@ -21,6 +21,7 @@ import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSu
 import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
 import { toolchainRules } from './toolchains.ts';
 import { diffHygiene, secondLookBriefing } from './hygiene.ts';
+import { proofBriefing, proveTests, provesWithPytest, type TestProof } from './proof.ts';
 
 export interface TurnContext {
   store: Store;
@@ -268,6 +269,12 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id)).catch(() => []);
       secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check');
     }
+    // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
+    if (verifying && secondLook !== null) {
+      const proofs = store.eventsOfType(runId, 'tests.proof').filter((e) => (task.kind === 'check' ? true : e.taskId === task.id));
+      const latest = [...new Map(proofs.map((e) => [e.taskId, e.data as unknown as TestProof])).values()];
+      if (latest.length) secondLook = [...latest.map(proofBriefing), secondLook].join('\n\n');
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -383,6 +390,29 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           if (!owns()) throw new LeaseLost();
           if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id, ...(settingsChanged.length ? { settingsChanged } : {}) } as unknown as Record<string, unknown>, ref);
         }
+      }
+    }
+    // Do the maker's new tests fail without the change? Orchez tries them on the starting code.
+    if (run.project && provesWithPytest(testCommand) && ctx.suiteRunner && run.settings.verify && !run.settings.allowShell && pick.kind !== 'review' && task.kind === 'work' && report.status === 'done' && merge.merged && !signal.aborted) {
+      const branch = ws.branch(agent.id);
+      const commit = await ctx.gitLock.run(() => ws.head(branch));
+      const known = store.eventsOfType(runId, 'tests.proof').some((e) => e.data.commit === commit);
+      if (!known) {
+        const baseline = suiteBaseline(store, runId);
+        const proof = await proveTests({
+          repo: ws.repo,
+          project: run.project,
+          commit,
+          runner: ctx.suiteRunner,
+          scratch: join(run.workspace, 'proof', agent.id),
+          denyRead: [ctx.home],
+          denyPorts: ctx.closedPorts?.() ?? [],
+          timeoutMs: Math.min(300_000, Math.max(60_000, (baseline?.ms ?? 0) * 2)),
+          signal,
+          lock: (fn) => ctx.gitLock.run(fn),
+        }).catch(() => null);
+        if (!owns()) throw new LeaseLost();
+        if (proof) emit(runId, 'tests.proof', { ...proof, by: 'orchez' } as unknown as Record<string, unknown>, ref);
       }
     }
     if (!owns()) throw new LeaseLost();

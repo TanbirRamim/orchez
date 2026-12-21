@@ -3,6 +3,7 @@ import type { RunEvent, Task } from './types.ts';
 import type { VerifyMethod } from './protocol.ts';
 import { countsText, flakyTests, judgeSuite, type SuiteRecord, type SuiteVerdict } from './suite.ts';
 import type { Toolchain } from './toolchains.ts';
+import { proofState, type TestProof } from './proof.ts';
 
 /**
  * The finish: what the team checked and how, what nobody checked, and what it asks of the
@@ -29,7 +30,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene' | 'proof';
   taskId?: string;
   by?: string;
   text: string;
@@ -149,6 +150,12 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   const finalTree = opts.finalTree ?? (store.eventsOfType(runId, 'run.status').filter((e) => e.data.status === 'done' && typeof e.data.tree === 'string').at(-1)?.data.tree as string | undefined);
   if (hygiene && Array.isArray(hygiene.data.findings) && (!finalTree || hygiene.data.tree === finalTree)) {
     for (const f of hygiene.data.findings as { text: string }[]) notes.push({ kind: 'hygiene', text: f.text });
+  }
+  // New tests that pass on the starting code too can't tell the change from no change.
+  const proofs = new Map(store.eventsOfType(runId, 'tests.proof').map((e) => [e.taskId, e.data as unknown as TestProof]));
+  for (const [taskId, p] of proofs) {
+    if (proofState(p) !== 'unproven' || !tasks.some((t) => t.id === taskId && t.status === 'done')) continue;
+    notes.push({ kind: 'proof', ...(taskId ? { taskId } : {}), text: `None of the new or changed tests (${p.files.join(', ')}) fail on the starting code, so none of them shows the change is needed.` });
   }
   const acceptance = acceptanceOf(store, runId, events);
   for (const a of acceptance) {

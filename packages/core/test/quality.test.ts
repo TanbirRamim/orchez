@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
+import { proofState, type TestProof } from '../src/proof.ts';
+import type { SuiteRunner } from '../src/suite.ts';
 import { setup } from './helpers.ts';
 
 // The fixes that came out of the quality benchmark (benchmark/quality/RESULTS.md).
@@ -97,7 +99,10 @@ class Scripted implements Provider {
   billing = 'subscription-cli' as const;
   defaultModel = null;
   readonly requests: ProviderRequest[] = [];
-  constructor(private ticks: { review: unknown; check: unknown }) {}
+  constructor(
+    private ticks: { review: unknown; check: unknown },
+    private testBody = 'def test_greeting():\n    assert True\n',
+  ) {}
   async available() {
     return { ok: true, detail: '' };
   }
@@ -132,7 +137,7 @@ class Scripted implements Provider {
       return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Checked.', verified: { method: 'executed', how: 'ran the cli' }, acceptance: this.ticks.check })}</report>`, commandsRun: 1 };
     }
     writeFileSync(join(req.cwd!, 'src', 'app.py'), 'print("hello")\n');
-    writeFileSync(join(req.cwd!, 'tests', 'test_greeting.py'), 'def test_greeting():\n    assert True\n');
+    writeFileSync(join(req.cwd!, 'tests', 'test_greeting.py'), this.testBody);
     return { text: '<report>{"status":"done","summary":"Done, with a test."}</report>', commandsRun: 2 };
   }
 }
@@ -516,5 +521,58 @@ test('the second look: reviews of code in a project get it, and what the final c
   } finally {
     await t.cleanup();
     p.done();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Proven tests (the essence of S1): do the new tests fail on the unfixed code?
+
+/** Stands in for Orchez's sandboxed pytest: a test asserting "hello" fails where src/app.py says "hi". */
+const fakePytest: SuiteRunner = {
+  async run(req) {
+    const app = readFileSync(join(req.cwd, 'src', 'app.py'), 'utf8');
+    const t = existsSync(join(req.cwd, 'tests', 'test_greeting.py')) ? readFileSync(join(req.cwd, 'tests', 'test_greeting.py'), 'utf8') : '';
+    const asked = req.command.includes('tests/test_greeting.py');
+    if (asked && /hello/.test(t) && !/hello/.test(app)) return { ok: false, output: 'FAILED tests/test_greeting.py::test_greeting - AssertionError\n1 failed in 0.01s\n', timedOut: false, ms: 5 };
+    return { ok: true, output: `${asked ? 1 : 2} passed in 0.01s\n`, timedOut: false, ms: 5 };
+  },
+};
+
+test('proven tests: Orchez runs the maker’s new tests on the starting code; a test that passes there too is a note', async () => {
+  for (const [body, proven] of [
+    ['import pathlib\n\ndef test_greeting():\n    assert "hello" in pathlib.Path("src/app.py").read_text()\n', true],
+    ['def test_greeting():\n    assert True\n', false],
+  ] as const) {
+    const agent = new Scripted({ review: [], check: [] }, body);
+    const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
+    const store = new Store(join(home, 'state.db'));
+    const engine = new Engine({ store, providers: new ProviderRegistry([agent]), home, pollMs: 20, renderer: null, projectRoots: [tmpdir()], suiteRunner: fakePytest, provisionToolchain: null });
+    const p = await project();
+    try {
+      const run = await engine.createRun({ task: 'Say hello', providerId: 'scripted', project: p.dir });
+      assert.equal(run.project!.testCommand, 'python3 -m pytest');
+      await engine.start(run.id);
+      await engine.waitForLoop(run.id);
+      const proof = store.eventsOfType(run.id, 'tests.proof')[0];
+      assert.ok(proof, 'Orchez tried the new tests');
+      assert.deepEqual(proof.data.files, ['tests/test_greeting.py']);
+      assert.equal(proof.taskId, 'T1');
+      const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
+      assert.match(review.prompt, /## Do the new tests prove the change\?/);
+      const notes = runReport(store, run.id).notes.filter((n) => n.kind === 'proof');
+      if (proven) {
+        assert.equal(proofState(proof.data as unknown as TestProof), 'proven');
+        assert.match(review.prompt, /1 test failed there: tests\/test_greeting\.py::test_greeting\. Those catch what the change fixes\./);
+        assert.deepEqual(notes, []);
+      } else {
+        assert.match(review.prompt, /All 1 passed there too, so none of them can tell the change from no change/);
+        assert.deepEqual(notes.map((n) => n.text), ['None of the new or changed tests (tests/test_greeting.py) fail on the starting code, so none of them shows the change is needed.']);
+      }
+    } finally {
+      await engine.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+      p.done();
+    }
   }
 });
