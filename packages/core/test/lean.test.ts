@@ -614,3 +614,24 @@ test('tests failing on the final code with nothing to compare against are a note
     await t.cleanup();
   }
 });
+
+test('nobody ran the suite on the final code: that is a note too', async () => {
+  // A slow suite, so Orchez doesn't run it after the maker; the maker and the review ran other things.
+  const p = new Scripted({
+    fix: [fixTurn()],
+    review: [review('approve', { steps: [{ tool: 'Bash', command: 'python3 src/app.py', failed: false, output: 'hello' }] })],
+    check: [readCheck],
+  });
+  const t = await setupLean(p, new FakeRunner({ ms: 150_000 }));
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    assert.equal(run.tested, true);
+    const report = runReport(t.store, run.id);
+    assert.equal(report.suite?.final, null);
+    assert.ok(report.notes.some((n) => n.kind === 'untested' && /Nobody ran `python3 -m pytest` on the final code/.test(n.text)), JSON.stringify(report.notes));
+    assert.equal(run.notes, report.notes.length);
+  } finally {
+    await t.cleanup();
+  }
+});

@@ -104,7 +104,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result: a check's reservation, flaky or new test failures. */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
   taskId?: string;
   by?: string;
   text: string;

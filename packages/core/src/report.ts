@@ -28,7 +28,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
   taskId?: string;
   by?: string;
   text: string;
@@ -45,6 +45,8 @@ export interface SuiteSummary {
   final: { record: SuiteRecord; verdict: SuiteVerdict } | null;
   /** Tests that gave different results on the same code. */
   flaky: string[];
+  /** The tree the run ended on, once it has finished (or when the caller says). */
+  finalTree?: string;
 }
 
 export interface RunReport {
@@ -120,6 +122,11 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
           : `Tests fail on the final code${r.failing.length ? ` (${listOf(r.failing)})` : ` (${countsText(r.counts)})`}, and Orchez can’t tell whether they failed before this run.`,
     });
   }
+  if (suite && !final && suite.finalTree && suite.finalTree !== suite.baseline?.tree && verified.length) {
+    // The checks ran something, but not the whole suite on the code the run ends with. (A run
+    // that ran nothing at all is "not tested" already.)
+    notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
+  }
   const requests = openQuestions(tasks);
   return { tested: verified.length > 0, verified, notVerified, requests, notes, suite };
 }
@@ -161,6 +168,7 @@ export function suiteSummary(store: Store, runId: string, finalTreeNow?: string)
     alreadyFailing: baseline && baseline.outcome === 'failed' ? baseline.failing : [],
     final: last ? { record: last, verdict: judgeSuite(last, baseline) } : null,
     flaky: flakyTests([...(baseline ? [baseline] : []), ...records]),
+    ...(finalTree ? { finalTree } : {}),
   };
 }
 
