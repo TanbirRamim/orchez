@@ -22,6 +22,7 @@ import {
 } from '@orchez/core';
 import { clock, formatDuration, relativeTime, StatusLine, table, tildify, warn, wrap, type Cell, type Printer, type Ui } from './ui.ts';
 import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { OPENER } from './open.ts';
 
 export interface Ctx {
@@ -362,7 +363,7 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   const hb = run.project?.handback;
   if (run.project) rows.push(['Project', tildify(run.project.root)]);
   if (hb) rows.push(['Branch', `${hb.branch} (${hb.files} changed file${hb.files === 1 ? '' : 's'}; your checked-out branch wasn't touched)`]);
-  rows.push(['Result', tildify(`${run.workspace}/main`)]);
+  rows.push(['Result', tildify(join(run.workspace, 'main'))]);
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;

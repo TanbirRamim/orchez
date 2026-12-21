@@ -195,7 +195,7 @@ export function runJson(r: Run) {
     createdAt: new Date(r.createdAt).toISOString(),
     updatedAt: new Date(r.updatedAt).toISOString(),
     folder: r.workspace,
-    result: `${r.workspace}/main`,
+    result: join(r.workspace, 'main'),
     project: r.project
       ? { root: r.project.root, base: r.project.base, branch: r.project.branch, testCommand: r.project.testCommand, handback: r.project.handback }
       : null,
