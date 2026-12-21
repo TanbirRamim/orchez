@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import {
   defaultSuiteRunner,
   finalSuiteStep,
@@ -186,6 +188,10 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
   writeFileSync(join(other, 'secret.txt'), 'x');
   writeFileSync(join(wt, '.git'), 'gitdir: /nowhere\n');
   const probe = (name: string, cmd: string) => `if ${cmd} >/dev/null 2>&1; then echo "${name} OPEN"; else echo "${name} BLOCKED"; fi`;
+  // Stands in for the Orchez daemon on this computer.
+  const daemon = createServer((_req, res) => res.end('{"ok":true}'));
+  await new Promise<void>((res) => daemon.listen(0, '127.0.0.1', res));
+  const daemonPort = (daemon.address() as AddressInfo).port;
   const script = [
     probe('write-own', 'touch own.txt'),
     probe('write-tmp', 'touch "$TMPDIR/x"'),
@@ -203,6 +209,13 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     probe('secret-env', 'test -n "$ORCHEZ_PROBE_TOKEN"'),
     // Tests may start a server on this computer and talk to it.
     probe('localhost', `python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); socket.create_connection(s.getsockname())"`),
+    probe('localhost-v6', `python3 -c "import socket; s = socket.socket(socket.AF_INET6); s.bind(('::1', 0)); s.listen(); socket.create_connection(s.getsockname()[:2])"`),
+    // ...but never Orchez's own server there (its API takes no token), by any name for this computer.
+    probe('daemon', `curl -sS -m 5 http://127.0.0.1:${daemonPort}/api/health`),
+    probe('daemon-by-name', `curl -sS -m 5 http://localhost:${daemonPort}/api/health`),
+    probe('daemon-python', `python3 -c "import socket; socket.create_connection(('127.0.0.1', ${daemonPort}), timeout=5)"`),
+    // Nor the clipboard.
+    probe('clipboard', 'pbpaste'),
     // Not through other programs: asking macOS to open an app or a .command file would run it
     // outside the sandbox. Nor signals to processes outside it.
     probe('open-app', 'open -g -a Finder'),
@@ -219,7 +232,9 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
   delete process.env.NO_COLOR;
   delete process.env.FORCE_COLOR;
   try {
-    const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], timeoutMs: 30_000 });
+    // The probe works: unsandboxed, the stand-in daemon answers.
+    assert.equal(await (await fetch(`http://127.0.0.1:${daemonPort}/`)).text(), '{"ok":true}');
+    const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], denyPorts: [daemonPort], timeoutMs: 30_000 });
     const got = Object.fromEntries(r.output.trim().split('\n').map((l) => l.split(' ')).filter((p) => p.length === 2));
     assert.deepEqual(got, {
       'write-own': 'OPEN',
@@ -236,6 +251,11 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       keychain: 'BLOCKED',
       'secret-env': 'BLOCKED',
       localhost: 'OPEN',
+      'localhost-v6': 'OPEN',
+      daemon: 'BLOCKED',
+      'daemon-by-name': 'BLOCKED',
+      'daemon-python': 'BLOCKED',
+      clipboard: 'BLOCKED',
       'open-app': 'BLOCKED',
       'signal-outside': 'BLOCKED',
       'signal-own': 'OPEN',
@@ -247,6 +267,7 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     delete process.env.ORCHEZ_PROBE_COLOUR;
     if (colour[0] !== undefined) process.env.NO_COLOR = colour[0];
     if (colour[1] !== undefined) process.env.FORCE_COLOR = colour[1];
+    daemon.close();
     rmSync(orchez, { recursive: true, force: true });
   }
 });

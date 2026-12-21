@@ -372,8 +372,15 @@ export interface SuiteRunRequest {
   denyRead: string[];
   /** Folders it may never write even inside `cwd` (its `.git` pointer). */
   denyWrite: string[];
+  /**
+   * Ports on this computer the tests must never connect to: Orchez's own server, its page
+   * servers and the DevTools port of a Chrome it drives. Every other localhost port stays open.
+   */
+  denyPorts?: number[];
   timeoutMs: number;
   signal?: AbortSignal;
+  /** Reports the sandboxed process's pid, so it can be recorded and stopped after a crash. */
+  onSpawn?: (pid: number) => void;
 }
 
 export interface SuiteRunResult {
@@ -400,11 +407,11 @@ const q = (p: string) => JSON.stringify(p);
 /**
  * A Seatbelt profile (macOS) with the same rules as a sandboxed check turn: reads everywhere
  * except the home folder, the Orchez home, other temp folders and credentials; writes only in the
- * folder and its temp folder; no network beyond this computer; no keychain; no opening apps or
- * sending Apple Events; no signals to processes outside it. In Seatbelt the last matching rule wins,
- * so the order below is the policy.
+ * folder and its temp folder; no network beyond this computer, and not Orchez's own ports on it;
+ * no keychain or clipboard; no opening apps or sending Apple Events; no signals to processes
+ * outside it. In Seatbelt the last matching rule wins, so the order below is the policy.
  */
-export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allowRead' | 'denyRead' | 'denyWrite'>, opts: { home?: string; pathVar?: string } = {}): string {
+export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allowRead' | 'denyRead' | 'denyWrite' | 'denyPorts'>, opts: { home?: string; pathVar?: string } = {}): string {
   const home = real(opts.home ?? homedir());
   const cwd = real(req.cwd);
   const tmp = real(req.tmp);
@@ -413,12 +420,17 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
   const closedReads = [home, ...req.denyRead.map(real), ...(sharedTemp === '/private/tmp' || sharedTemp === '/tmp' ? [] : [sharedTemp]), ...tempRootCandidates().map(real)];
   const openReads = [cwd, tmp, ...toolchainReadPaths(opts.pathVar ?? process.env.PATH ?? '', home), ...req.allowRead.map(real)];
   const sub = (paths: string[]) => [...new Set(paths)].map((p) => `(subpath ${q(p)})`).join(' ');
+  const ports = [...new Set(req.denyPorts ?? [])].filter((p) => Number.isInteger(p) && p > 0 && p < 65536);
   return [
     '(version 1)',
     '(allow default)',
     '(deny network*)',
     // Except this computer: tests start servers and talk to them.
     '(allow network* (local ip "localhost:*") (remote ip "localhost:*"))',
+    // But not Orchez's own servers there: its API takes no token, so a test that reached it could
+    // message agents or start runs; Chrome's DevTools port would drive a browser outside the sandbox.
+    // ("localhost" covers 127.0.0.1 and ::1; tests can still listen on and reach any other port.)
+    ...(ports.length ? [`(deny network-outbound ${ports.map((p) => `(remote ip "localhost:${p}")`).join(' ')})`] : []),
     // Nothing through other programs: asking macOS to open an app or a .command file, or to send
     // one an Apple Event, would run code outside the sandbox. No signals outside it either.
     '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))',
@@ -426,6 +438,8 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
     '(allow signal (target same-sandbox))',
     // The keychain is reached through a system service, not a file.
     '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.security.agent") (global-name "com.apple.secd"))',
+    // Nor the clipboard: it can hold a password the person just copied.
+    '(deny mach-lookup (global-name-prefix "com.apple.pasteboard"))',
     `(deny file-read* ${sub(closedReads)})`,
     `(allow file-read* ${sub(openReads)})`,
     // Looking up a path's details (not its contents or a folder's list) stays possible everywhere:
@@ -461,7 +475,7 @@ export function defaultSuiteRunner(platform: NodeJS.Platform = process.platform)
       const onAbort = () => ac.abort();
       req.signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        const r = await runProcess({ cmd: SANDBOX_EXEC, args: ['-p', seatbeltProfile(req), '/bin/sh', '-c', req.command], cwd: req.cwd, env, signal: ac.signal, killGraceMs: 2000 });
+        const r = await runProcess({ cmd: SANDBOX_EXEC, args: ['-p', seatbeltProfile(req), '/bin/sh', '-c', req.command], cwd: req.cwd, env, signal: ac.signal, killGraceMs: 2000, onSpawn: req.onSpawn });
         const output = `${r.stdout}${r.stderr ? `\n${r.stderr}` : ''}`;
         return { ok: r.code === 0 && !r.aborted, output: output.length > 400_000 ? output.slice(-400_000) : output, timedOut, ms: Date.now() - started };
       } finally {

@@ -43,6 +43,12 @@ export function findChrome(
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** DevTools ports of the Chromes this process has running, so Orchez's test sandbox can close them. */
+const liveDevToolsPorts = new Set<number>();
+export function devToolsPorts(): number[] {
+  return [...liveDevToolsPorts];
+}
+
 type Listener = (params: any) => void;
 
 /** One DevTools session on one page. */
@@ -158,7 +164,9 @@ export async function launchChrome(
   child.stderr!.on('data', (d: Buffer) => (log = (log + d.toString()).slice(-2000)));
   child.once('exit', (code, signal) => (exited = `exited (${signal ?? code})`));
   child.once('error', (e) => (exited = `could not be started (${e.message})`));
+  let devPort = 0;
   const stop = async () => {
+    liveDevToolsPorts.delete(devPort);
     if (child.pid && !exited) {
       signalGroup(child.pid, 'SIGKILL');
       const until = Date.now() + 3000;
@@ -181,6 +189,8 @@ export async function launchChrome(
       await sleep(30);
     }
     const port = readFileSync(portFile, 'utf8').split('\n')[0];
+    devPort = Number(port);
+    liveDevToolsPorts.add(devPort);
     const targets = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()) as { type: string; webSocketDebuggerUrl: string }[];
     const target = targets.find((t) => t.type === 'page');
     if (!target) throw new Error('Chrome started without a page');

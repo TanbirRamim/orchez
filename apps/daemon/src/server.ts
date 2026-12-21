@@ -128,12 +128,21 @@ export function openFolder(path: string): Promise<void> {
  */
 export class SiteServers {
   private servers = new Map<string, Promise<SiteServer>>();
+  private bound = new Map<string, number>();
+
+  /** The ports of the page servers that are up. */
+  ports(): number[] {
+    return [...this.bound.values()];
+  }
 
   open(runId: string, folder: string): Promise<SiteServer> {
     let s = this.servers.get(runId);
     if (!s) {
       s = startSiteServer(folder);
-      s.catch(() => this.servers.delete(runId));
+      const started = s;
+      started.then((x) => {
+        if (this.servers.get(runId) === started) this.bound.set(runId, x.port);
+      }, () => this.servers.delete(runId));
       this.servers.set(runId, s);
     }
     return s;
@@ -144,6 +153,7 @@ export class SiteServers {
     for (const id of ids) {
       const s = this.servers.get(id);
       this.servers.delete(id);
+      this.bound.delete(id);
       await s?.then((x) => x.close()).catch(() => undefined);
     }
   }
@@ -546,12 +556,15 @@ export async function startDaemon(
 ): Promise<DaemonHandle> {
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
-  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots });
-  const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
   const sites = new SiteServers();
   const streams = new EventStreams();
-  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites, streams });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
+  let boundPort = port;
+  // The test sandbox closes these: a project's tests must never reach Orchez's own API or pages.
+  const protectedPorts = () => [boundPort, ...sites.ports()];
+  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots, protectedPorts });
+  const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
+  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites, streams });
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
     s.on('error', rej);
@@ -562,6 +575,7 @@ export async function startDaemon(
     throw err;
   });
   const bound = server.address() as { address: string; port: number };
+  boundPort = bound.port;
   // Job-card and planner folders left in the temp folder by a daemon that was killed.
   sweepTempDirs();
   const resumed = engine.recover();

@@ -168,10 +168,27 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
     assert.equal(d.host, '127.0.0.1', 'bound to loopback only');
     assert.ok(d.port > 0);
     assert.equal((await fetch(`http://127.0.0.1:${d.port}/api/health`)).status, 200);
+    // A project's tests, run in Orchez's sandbox, may never reach this API.
+    assert.ok(d.engine.closedPorts().includes(d.port));
     await until(() => d!.engine.store.getRun(run.id)!.status === 'done');
     await d!.close();
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('page servers say which ports they listen on while they are up, so test runs can be kept off them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-site-'));
+  const sites = new SiteServers();
+  try {
+    writeFileSync(join(dir, 'index.html'), '<p>hi</p>');
+    const s = await sites.open('r1', dir);
+    assert.deepEqual(sites.ports(), [s.port]);
+    await sites.close('r1');
+    assert.deepEqual(sites.ports(), []);
+  } finally {
+    await sites.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

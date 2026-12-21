@@ -7,6 +7,7 @@ import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
 import type { AddressInfo } from 'node:net';
 import { checkPage, findChrome, formatPageCheck } from '../src/index.ts';
+import { devToolsPorts, launchChrome } from '../src/chrome.ts';
 
 // Opens a real page in a real headless Chrome. Skipped where there is no Chrome (CI runners
 // on Linux have one; set ORCHEZ_CHROME to point at another).
@@ -141,4 +142,17 @@ test('alert() is answered, a slow page says it was too slow, and a stopped check
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('while Orchez drives a Chrome its DevTools port is known, so its test sandbox can close it', { skip: !chrome && 'no Chrome on this machine' }, async () => {
+  const before = devToolsPorts();
+  const c = await launchChrome({ bin: chrome! });
+  try {
+    const open = devToolsPorts().filter((p) => !before.includes(p));
+    assert.equal(open.length, 1);
+    assert.ok(open[0] > 0);
+  } finally {
+    await c.close();
+  }
+  assert.deepEqual(devToolsPorts(), before);
 });

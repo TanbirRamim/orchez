@@ -101,10 +101,10 @@ class FakeRunner implements SuiteRunner {
   }
 }
 
-async function setupLean(provider: Scripted, runner: SuiteRunner | null = new FakeRunner()) {
+async function setupLean(provider: Scripted, runner: SuiteRunner | null = new FakeRunner(), opts: { protectedPorts?: () => number[] } = {}) {
   const home = mkdtempSync(join(TMP, 'oz-lean-'));
   const store = new Store(join(home, 'state.db'));
-  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), provider]), home, pollMs: 20, renderer: null, projectRoots: [TMP], suiteRunner: runner });
+  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), provider]), home, pollMs: 20, renderer: null, projectRoots: [TMP], suiteRunner: runner, ...opts });
   const dir = realpathSync(mkdtempSync(join(TMP, 'oz-lproj-')));
   mkdirSync(join(dir, 'src'));
   mkdirSync(join(dir, 'tests'));
@@ -346,11 +346,13 @@ test('the feed says what the suite showed, which check was skipped and why, and 
 test('Orchez runs the suite on the handed-over code when the maker didn’t, once per change, and the review relies on it', async () => {
   const p = new Scripted({ fix: [fixTurn({ before: [{ tool: 'Bash', command: 'python3 -m pytest tests/test_app.py | tail -1', failed: false, output: '1 passed' }] })], review: [review('approve', { steps: [] })] });
   const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
-  const t = await setupLean(p, runner);
+  const t = await setupLean(p, runner, { protectedPorts: () => [4317, 52011] });
   try {
     const run = await t.go();
     assert.equal(run.status, 'done', run.statusNote ?? '');
     assert.equal(runner.calls.length, 2);
+    // Neither run may reach Orchez's own server or its page servers.
+    assert.deepEqual(runner.calls.map((c) => c.denyPorts), [[4317, 52011], [4317, 52011]]);
     // In the maker's own folder, in the sandbox's rules: never its .git pointer or the run's repository.
     assert.equal(runner.calls[1].cwd, join(run.workspace, 'worktrees', 'fixer'));
     assert.ok(runner.calls[1].denyWrite.includes(join(run.workspace, 'worktrees', 'fixer', '.git')));

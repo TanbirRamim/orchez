@@ -14,6 +14,7 @@ import { runTurn } from './turn.ts';
 import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
+import { devToolsPorts } from './chrome.ts';
 import { doneNote, runReport, suiteBaseline } from './report.ts';
 import { defaultSuiteRunner, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
@@ -59,6 +60,11 @@ export interface EngineOptions {
    * where it has one (macOS). Null: no baseline (the reason is recorded).
    */
   suiteRunner?: SuiteRunner | null;
+  /**
+   * Ports on this computer that Orchez's test runs must never reach: the daemon's own and its
+   * page servers'. Read at every test run, since they are only known once the servers listen.
+   */
+  protectedPorts?: () => number[];
 }
 
 /** How long the suite may take on the starting commit. */
@@ -87,6 +93,7 @@ export class Engine {
   readonly renderer: PageRenderer | null;
   private projectRoots: string[] | undefined;
   private suiteRunner: SuiteRunner | null;
+  private protectedPorts: () => number[];
   /** Baseline test runs in flight, with a way to stop them. */
   private baselines = new Map<string, { ac: AbortController; done: Promise<void> }>();
 
@@ -98,6 +105,7 @@ export class Engine {
     this.pollMs = opts.pollMs ?? 400;
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
     this.suiteRunner = opts.suiteRunner === undefined ? defaultSuiteRunner() : opts.suiteRunner;
+    this.protectedPorts = opts.protectedPorts ?? (() => []);
   }
 
   /** What agents of a run on this provider can do: the planner and the app show it. */
@@ -347,6 +355,7 @@ export class Engine {
           allowRead: [...new Set(project.envs.flatMap((e) => e.readPaths))],
           denyRead: [this.home],
           denyWrite: [join(dir, '.git'), ws.repo],
+          denyPorts: this.closedPorts(),
           timeoutMs: BASELINE_TIMEOUT_MS,
           signal: ac.signal,
         });
@@ -369,6 +378,11 @@ export class Engine {
     };
     const done = work().finally(() => this.baselines.delete(runId));
     this.baselines.set(runId, { ac, done });
+  }
+
+  /** The ports Orchez's test runs may not connect to right now: the daemon's, its page servers', live Chromes' DevTools. */
+  closedPorts(): number[] {
+    return [...new Set([...this.protectedPorts(), ...devToolsPorts()])].filter((p) => p > 0);
   }
 
   /** Resolves once the run's baseline test run (if any) has ended. */
@@ -935,7 +949,7 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner };
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts() };
     // A baseline cut short by a stop or a shutdown runs again now.
     this.startBaseline(runId);
     try {

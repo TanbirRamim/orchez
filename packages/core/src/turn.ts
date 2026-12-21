@@ -35,6 +35,8 @@ export interface TurnContext {
   baselinePending?: (runId: string) => boolean;
   /** Orchez's own sandbox for test runs (suite.ts), or null where it has none. */
   suiteRunner?: SuiteRunner | null;
+  /** Ports Orchez's test runs must not reach (the daemon's, its page servers', Chrome's DevTools). */
+  closedPorts?: () => number[];
 }
 
 /** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
@@ -449,6 +451,7 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
       allowRead: [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))],
       denyRead: [ctx.home],
       denyWrite: [join(wt, '.git'), ws.repo],
+      denyPorts: ctx.closedPorts?.() ?? [],
       // A few times what the starting commit took, at least a minute, at most ten.
       timeoutMs: Math.min(600_000, Math.max(60_000, (baseline.ms ?? 0) * 3)),
       signal,
