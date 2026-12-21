@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, posix, relative, sep } from 'node:path';
 import { READ_CHECK, UnsafePathError, openNoFollow, resolveInside, writeFilesInside } from './safe-path.ts';
 import { findExecutable, gitPlatformConfig, looksLikePath } from './platform/index.ts';
 
@@ -26,7 +26,7 @@ const gitPaths = new Map<string, string>();
 export function gitCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
   const name = env.ORCHEZ_GIT || 'git';
   // A relative ORCHEZ_GIT means a file under Orchez's own folder, never one in the agent's.
-  if (platform !== 'win32') return looksLikePath(name, platform) ? resolve(name) : name;
+  if (platform !== 'win32') return looksLikePath(name, platform) && !posix.isAbsolute(name) ? posix.resolve(name) : name;
   const key = `${name}\0${env.PATH ?? env.Path ?? ''}`;
   let found: string | null | undefined = gitPaths.get(key);
   if (found === undefined) {
