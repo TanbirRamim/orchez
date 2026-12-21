@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join, win32 } from 'node:path';
-import { gitCommand } from '../src/git.ts';
+import { join, posix as posixPath, win32 } from 'node:path';
+import { canonicalPath, gitCommand } from '../src/git.ts';
 import { READ_CHECK, resolveInside, writeFilesInside } from '../src/safe-path.ts';
 import {
   cmdQuote,
@@ -50,9 +50,38 @@ test('findExecutable skips relative PATH entries, which would name another file 
 test('gitCommand is a full path on Windows, and one that fails like a missing git when git is not on PATH', () => {
   assert.equal(gitCommand('linux', { PATH: '/usr/bin' }), 'git');
   assert.equal(gitCommand('linux', { PATH: '/usr/bin', ORCHEZ_GIT: '/opt/git' }), '/opt/git');
+  assert.equal(gitCommand('linux', { PATH: '/usr/bin', ORCHEZ_GIT: 'tools/git' }), posixPath.resolve('tools/git'), 'never relative to an agent folder');
   const missing = gitCommand('win32', { Path: 'Z:\\nowhere-orchez-test', PATHEXT: '.EXE', SystemRoot: 'C:\\Windows' });
   assert.ok(win32.isAbsolute(missing), missing);
   assert.match(missing, /git\.exe$/);
+});
+
+test('gitCommand on Windows takes git.exe, never a git.cmd wrapper earlier on PATH (it would need a shell)', { skip: process.platform !== 'win32' && 'needs real Windows paths' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchez-gitcmd-'));
+  try {
+    mkdirSync(join(root, 'a'));
+    mkdirSync(join(root, 'b'));
+    writeFileSync(join(root, 'a', 'git.cmd'), '@echo off');
+    writeFileSync(join(root, 'b', 'git.exe'), '');
+    assert.equal(gitCommand('win32', { Path: `${join(root, 'a')};${join(root, 'b')}`, PATHEXT: '.COM;.EXE;.BAT;.CMD' }), join(root, 'b', 'git.exe'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('canonicalPath: one spelling per folder, and the plain realpath where the native one fails (some Windows volumes)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-canon-'));
+  try {
+    const failing = () => {
+      throw Object.assign(new Error('EISDIR: illegal operation on a directory, realpath'), { code: 'EISDIR' });
+    };
+    assert.equal(canonicalPath(dir, 'linux', failing), realpathSync(dir));
+    assert.equal(canonicalPath(dir, 'linux'), realpathSync.native(dir));
+    // Windows: no case, and backslashes whichever realpath answered
+    assert.equal(canonicalPath(dir, 'win32', () => 'C:/Users/RunnerAdmin/Temp/X'), 'c:\\users\\runneradmin\\temp\\x');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('findExecutable on Windows tries PATHEXT and skips the extensionless sh script npm also installs', () => {
@@ -83,7 +112,9 @@ test('findExecutable: a configured Windows path (backslashes, drive letter) is c
   assert.equal(findExecutable('C:\\Tools\\claude.exe', { platform: 'win32', env, isExecutable }), 'C:\\Tools\\claude.exe');
   assert.equal(findExecutable('C:\\Tools\\claude', { platform: 'win32', env, isExecutable }), 'C:\\Tools\\claude.exe');
   assert.equal(findExecutable('C:\\Missing\\claude.exe', { platform: 'win32', env, isExecutable }), null);
-  assert.equal(findExecutable('tools\\claude.exe', { platform: 'win32', env, isExecutable: winFiles('tools\\claude.exe') }), 'tools\\claude.exe');
+  // relative: checked from Orchez's folder and returned as a full path from there, so it can't
+  // become a file in the agent's folder when the CLI starts there
+  assert.equal(findExecutable('tools\\claude.exe', { platform: 'win32', env, isExecutable: winFiles('tools\\claude.exe') }), win32.resolve('tools\\claude.exe'));
 });
 
 test('findExecutable on Windows accepts a configured node script path (it runs with node, see planSpawn)', () => {
@@ -186,8 +217,11 @@ test('planSpawn on Windows: .exe runs directly; a .js/.mjs script runs with node
   assert.throws(() => planSpawn('nope', ['x'], { platform: 'win32', env, isExecutable }), (err: NodeJS.ErrnoException) => err.code === 'ENOENT' && /spawn nope ENOENT/.test(err.message));
 });
 
-test('planSpawn on POSIX changes nothing', () => {
+test('planSpawn on POSIX changes nothing, except that a relative path is made full from Orchez\'s folder', () => {
   assert.deepEqual(planSpawn('claude', ['-p', ''], { platform: 'linux' }), { command: 'claude', args: ['-p', ''], windowsVerbatimArguments: false, via: 'direct' });
+  assert.equal(planSpawn('/opt/claude', [], { platform: 'linux' }).command, '/opt/claude');
+  // started in an agent's folder, `tools/claude` would be a file the agent could have written
+  assert.equal(planSpawn('tools/claude', [], { platform: 'linux' }).command, posixPath.resolve('tools/claude'));
 });
 
 /** What cmd.exe does to an escaped line: drop one level of ^ escapes. */
@@ -502,6 +536,25 @@ test('onShutdown: SIGINT and SIGTERM everywhere, SIGBREAK on Windows, and an IPC
   onShutdown(() => k++, { platform: 'win32', proc: orphan });
   orphan.emit('disconnect');
   assert.equal(k, 1);
+});
+
+test('onShutdown: a host that went away while we were starting (before anyone listened) still stops us, once', async () => {
+  const gone = new FakeProc() as FakeProc & { connected?: boolean };
+  gone.send = () => undefined;
+  gone.connected = false;
+  let n = 0;
+  onShutdown(() => n++, { platform: 'win32', proc: gone });
+  assert.equal(n, 0, 'not from inside the call');
+  await Promise.resolve();
+  assert.equal(n, 1);
+  // removed before it ran: nothing happens
+  const early = new FakeProc() as FakeProc & { connected?: boolean };
+  early.send = () => undefined;
+  early.connected = false;
+  let e = 0;
+  onShutdown(() => e++, { platform: 'win32', proc: early })();
+  await Promise.resolve();
+  assert.equal(e, 0);
 });
 
 // ---------------------------------------------------------------------------

@@ -2,6 +2,7 @@ interface Proc {
   on(event: string, listener: (...args: unknown[]) => void): unknown;
   off(event: string, listener: (...args: unknown[]) => void): unknown;
   send?: unknown;
+  connected?: boolean;
 }
 
 /**
@@ -17,6 +18,7 @@ export function onShutdown(stop: () => void, opts: { platform?: NodeJS.Platform;
   // A second Ctrl-C means "stop now", so signals always go through. A host that sent
   // `shutdown` and then exits closes the channel too; that is not a second request.
   let asked = false;
+  let removed = false;
   const onSignal = () => {
     asked = true;
     stop();
@@ -32,8 +34,11 @@ export function onShutdown(stop: () => void, opts: { platform?: NodeJS.Platform;
   if (ipc) {
     proc.on('message', onMessage);
     proc.on('disconnect', onDisconnect);
+    // The parent may have gone while we were starting, before anyone listened.
+    if (proc.connected === false) queueMicrotask(() => removed || onDisconnect());
   }
   return () => {
+    removed = true;
     for (const s of signals) proc.off(s, onSignal);
     if (ipc) {
       proc.off('message', onMessage);

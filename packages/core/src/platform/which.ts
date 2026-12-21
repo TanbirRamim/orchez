@@ -69,7 +69,12 @@ export function findExecutable(cmd: string, opts: FindOptions = {}): string | nu
   const ok = opts.isExecutable ?? realCheck(platform);
   const path = platform === 'win32' ? win32 : posix;
   if (!cmd) return null;
-  if (looksLikePath(cmd, platform)) return candidates(cmd, platform, env).find(ok) ?? null;
+  if (looksLikePath(cmd, platform)) {
+    // Checked against Orchez's own folder, so return it as a full path from there: started
+    // as `tools\x.exe` from the agent's folder it would be another file.
+    const found = candidates(cmd, platform, env).find(ok);
+    return found ? path.resolve(found) : null;
+  }
   const sep = platform === 'win32' ? ';' : ':';
   const dirs = (envValue(env, 'PATH', platform) ?? '')
     .split(sep)

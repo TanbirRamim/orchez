@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from 'node:fs';
-import { win32 } from 'node:path';
+import { posix, win32 } from 'node:path';
 import { envValue, findExecutable, looksLikePath, type FindOptions } from './which.ts';
 
 /**
@@ -80,6 +80,10 @@ function viaCmd(file: string, args: string[], env: NodeJS.ProcessEnv, platform: 
 /** Decide how to spawn `cmd` with `args`. On POSIX nothing changes. */
 export function planSpawn(cmd: string, args: string[], opts: SpawnPlanOptions = {}): SpawnPlan {
   const platform = opts.platform ?? process.platform;
+  // A relative path (ORCHEZ_CLAUDE_BIN=tools/claude) means a file under Orchez's own folder:
+  // the child starts in an agent's folder, where the same name could be a file the agent wrote.
+  const paths = platform === 'win32' ? win32 : posix;
+  if (looksLikePath(cmd, platform) && !paths.isAbsolute(cmd)) cmd = paths.resolve(cmd);
   const direct: SpawnPlan = { command: cmd, args, windowsVerbatimArguments: false, via: 'direct' };
   if (platform !== 'win32') return direct;
   const env = opts.env ?? process.env;
