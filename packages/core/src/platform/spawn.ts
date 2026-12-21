@@ -23,6 +23,8 @@ export interface SpawnPlan {
 export interface SpawnPlanOptions extends FindOptions {
   /** Reads a shim. Defaults to the file system. */
   readFile?: (path: string) => string;
+  /** This process's executable. Defaults to process.execPath. */
+  execPath?: string;
 }
 
 const SCRIPT = new Set(['.js', '.mjs', '.cjs']);
@@ -96,7 +98,12 @@ export function planSpawn(cmd: string, args: string[], opts: SpawnPlanOptions = 
 
   // A script path (ORCHEZ_CLAUDE_BIN=...\cli.mjs, the test fakes) runs with node.
   if (looksLikePath(cmd, platform) && SCRIPT.has(win32.extname(cmd).toLowerCase()) && ok(cmd)) {
-    return { command: node() ?? process.execPath, args: [cmd, ...args], windowsVerbatimArguments: false, via: 'node' };
+    // This process is node only when run as node: inside the desktop app's single executable
+    // it is orchez-host, which would start another host. With no node at all, plan `node`
+    // and let spawn report ENOENT.
+    const self = opts.execPath ?? process.execPath;
+    const command = node() ?? (/^node(\.exe)?$/i.test(win32.basename(self)) ? self : 'node');
+    return { command, args: [cmd, ...args], windowsVerbatimArguments: false, via: 'node' };
   }
   const resolved = findExecutable(cmd, find);
   // Never hand Windows a bare name: CreateProcess would look in the child's folder (an
