@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type { HandBack, ProjectEnv, ProjectRef, Run, Task } from './types.ts';
-import { GitError, git } from './git.ts';
+import { GitError, canonicalPath, git } from './git.ts';
 
 /**
  * Working in the person's own project. A run never works in their checkout: Orchez clones the
@@ -64,20 +64,72 @@ export function defaultProjectRoots(env: NodeJS.ProcessEnv = process.env): strin
 }
 const BIG_PROJECT_FILES = 20_000;
 
-const real = (p: string) => {
-  try {
-    return realpathSync(p);
-  } catch {
-    return resolve(p);
+/*
+ * Places. One folder has many spellings: through a link, in another case on Windows and macOS,
+ * and on Windows as an 8.3 short name (C:\Users\TANBIR~1, which the temp folder and the home
+ * folder often come as) or with forward slashes (how git prints C:/Users/tanbir-ramim). Every
+ * check of where something is compares `placeKey`s; what is stored and shown keeps the folder's
+ * own spelling.
+ */
+
+/**
+ * The folder as the file system names it: links followed, short names expanded. A path that
+ * doesn't exist is named from its nearest folder that does.
+ */
+function real(p: string): string {
+  const abs = resolve(p);
+  for (const realpath of [realpathSync.native, realpathSync]) {
+    try {
+      return realpath(abs);
+    } catch {
+      // The native call fails on some Windows volumes where the plain one works; both on a missing path.
+    }
   }
-};
+  const parent = dirname(abs);
+  return parent === abs ? abs : join(real(parent), basename(abs));
+}
 
-const inside = (child: string, parent: string) => {
+/**
+ * One spelling per folder, for comparing (see canonicalPath). A path that doesn't exist is
+ * spelled from its nearest folder that does, so it still compares with the folders around it.
+ */
+function placeKey(p: string): string {
+  const abs = resolve(p);
+  try {
+    return canonicalPath(abs);
+  } catch {
+    // Missing, or the native realpath doesn't work on this volume.
+  }
+  const fold = (s: string) => (process.platform === 'win32' ? s.toLowerCase() : s);
+  try {
+    return fold(realpathSync(abs));
+  } catch {
+    const parent = dirname(abs);
+    return parent === abs ? fold(abs) : join(placeKey(parent), fold(basename(abs)));
+  }
+}
+
+/** Whether `child` is `parent` or inside it, as spelled (no file system access). */
+const within = (child: string, parent: string) => {
   const rel = relative(parent, child);
-  return rel === '' || (!!rel && !rel.startsWith('..') && !isAbsolute(rel));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 };
 
-const tilde = (p: string, home = homedir()) => (inside(p, home) ? `~${p.slice(home.length) || ''}` : p);
+/** Whether the folder at `child` is the one at `parent` or inside it, however each is spelled. */
+const inside = (child: string, parent: string) => within(placeKey(child), placeKey(parent));
+
+const samePlace = (a: string, b: string) => placeKey(a) === placeKey(b);
+
+/**
+ * `~/…` for a path in the home folder, for messages. The path keeps its own spelling when it
+ * starts with the home folder as written; otherwise (a short name, a link) the real one is shown.
+ */
+function tilde(p: string, home = homedir()): string {
+  const shown = (rel: string) => (rel ? join('~', rel) : '~');
+  if (within(resolve(p), resolve(home))) return shown(relative(resolve(home), resolve(p)));
+  if (inside(p, home)) return shown(relative(real(home), real(p)));
+  return p;
+}
 
 const listOf = (items: string[], max = 3) => items.slice(0, max).join(', ') + (items.length > max ? ` and ${items.length - max} more` : '');
 
@@ -88,12 +140,12 @@ const listOf = (items: string[], max = 3) => items.slice(0, max).join(', ') + (i
 function checkPlace(p: string, shown: string, roots: string[], forbidden: string[], home: string): void {
   if (!roots.some((r) => inside(p, r))) {
     throw new ProjectError(
-      roots.length === 1 && roots[0] === home
+      roots.length === 1 && samePlace(roots[0], home)
         ? `Orchez only opens projects inside your home folder, and ${shown} is outside it.`
         : `Orchez only opens projects inside ${roots.map((r) => tilde(r)).join(' or ')}, and ${shown} is outside.`,
     );
   }
-  if (roots.includes(p)) throw new ProjectError(`Pick the project's own folder, not ${p === home ? 'your whole home folder' : tilde(p)}.`);
+  if (roots.some((r) => samePlace(r, p))) throw new ProjectError(`Pick the project's own folder, not ${samePlace(p, home) ? 'your whole home folder' : tilde(p)}.`);
   if (forbidden.some((f) => inside(p, f))) throw new ProjectError(`${shown} is part of Orchez's own data. Pick your project's folder.`);
   const held = forbidden.find((f) => inside(f, p));
   if (held) throw new ProjectError(`Orchez's own data is inside ${shown} (${tilde(held)}). Pick a project that doesn't hold it, or move Orchez's data elsewhere with ORCHEZ_HOME.`);
@@ -142,7 +194,7 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
   const root = real(top.stdout.trim());
   // A folder inside a repository means that repository; a repository above the home folder isn't one we open.
   allowedPlace(root, `the repository around it (${tilde(root)})`);
-  const subdir = root === dir ? null : relative(root, dir).split(sep).join('/');
+  const subdir = samePlace(root, dir) ? null : relative(root, dir).split(sep).join('/');
 
   const head = await git(root, ['rev-parse', '-q', '--verify', 'HEAD^{commit}'], { allowFail: true });
   if (head.code !== 0) throw new ProjectError(`${tilde(root)} has no commits yet. Commit your files first, then pick it again.`);
@@ -266,7 +318,7 @@ function venvBase(venv: string): string[] {
   if (!m || !isAbsolute(m[1])) return [];
   const home = real(homedir());
   const bin = real(m[1]);
-  const depth = (p: string) => (inside(p, home) ? relative(home, p).split(sep).filter(Boolean).length : 0);
+  const depth = (p: string) => (inside(p, home) ? relative(placeKey(home), placeKey(p)).split(sep).filter(Boolean).length : 0);
   return [bin, dirname(bin)].filter((p) => depth(p) >= 3);
 }
 
@@ -288,7 +340,7 @@ export function findEnvs(root: string, tracked: Set<string> = new Set(), opts: {
     const p = join(root, name);
     try {
       lstatSync(p);
-      const r = realpathSync(p);
+      const r = real(p);
       if (!statSync(r).isDirectory()) return null;
       if (tooWide(r)) {
         opts.skipped?.push(name);
@@ -449,22 +501,35 @@ export async function cloneProject(project: ProjectRef, repo: string): Promise<v
   for (const b of heads) await git(repo, ['branch', '-q', '-D', b], { allowFail: true });
 }
 
-/**
- * Link the project's environments into an agent's folder, so its tests can import what the
- * person installed. Links that are already right stay; anything else at that name (the agent
- * made its own folder there) is left alone. Returns the names it linked.
- */
+/** Take out the links linkEnvs made; anything else at those names stays. */
 export function unlinkEnvs(dir: string, envs: ProjectEnv[]): void {
   for (const e of envs) {
     const at = join(dir, e.name);
     try {
-      if (lstatSync(at).isSymbolicLink() && readlinkSync(at) === e.path) rmSync(at);
+      if (linksTo(at, e.path)) rmSync(at);
     } catch {
       // not there
     }
   }
 }
 
+/**
+ * Whether `at` is a link to the folder `target`. Compared as places: on Windows the link is a
+ * junction, and what it reads back as may be spelled differently from what it was made with.
+ */
+function linksTo(at: string, target: string): boolean {
+  try {
+    return lstatSync(at).isSymbolicLink() && samePlace(resolve(dirname(at), readlinkSync(at)), target);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Link the project's environments into an agent's folder, so its tests can import what the
+ * person installed. Links that are already right stay; anything else at that name (the agent
+ * made its own folder there) is left alone. Returns the names it linked.
+ */
 export function linkEnvs(dir: string, envs: ProjectEnv[]): string[] {
   const made: string[] = [];
   for (const e of envs) {
@@ -476,10 +541,9 @@ export function linkEnvs(dir: string, envs: ProjectEnv[]): string[] {
     } catch {
       st = null;
     }
-    if (st) {
-      if (st.isSymbolicLink() && readlinkSync(at) === e.path) continue;
-      continue;
-    }
+    // Already linked, or something else of the agent's own is there: left as it is.
+    if (st) continue;
+    // A junction on Windows: unlike a folder link, making one needs no special rights.
     symlinkSync(e.path, at, process.platform === 'win32' ? 'junction' : 'dir');
     made.push(e.name);
   }
@@ -744,7 +808,7 @@ export async function handBackProject(run: Run, opts: { tasks?: Task[]; roots?: 
   // .git, git would find a repository around it (a dotfiles repository in the home folder).
   const root = project.root;
   const top = existsSync(root) ? await git(root, ['rev-parse', '--show-toplevel'], { allowFail: true }) : null;
-  if (!top || top.code !== 0 || real(top.stdout.trim()) !== real(root)) {
+  if (!top || top.code !== 0 || !samePlace(top.stdout.trim(), root)) {
     throw new ProjectError(`Couldn't hand the work back: ${tilde(root)} is gone or isn't a git repository any more. ${still}`);
   }
   checkPlace(real(root), tilde(root), (opts.roots ?? defaultProjectRoots()).map(real), (opts.forbidden ?? []).map(real), real(homedir()));

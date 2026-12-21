@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import {
   ProjectError,
   Workspace,
@@ -28,12 +29,14 @@ import {
   type Run,
 } from '../src/index.ts';
 
-const TMP = realpathSync(tmpdir());
+// The native realpath, as Orchez uses: on Windows the plain one keeps 8.3 short names
+// (C:\Users\RUNNER~1), and Orchez names a project by its real, long name.
+const TMP = realpathSync.native(tmpdir());
 const roots = [TMP];
 
 /** A small git repository with one commit, in its own temp folder. */
 async function repo(files: Record<string, string> = { 'README.md': '# Demo\n\nA demo project.\n', 'src/app.py': 'print("hi")\n', 'tests/test_app.py': 'def test_ok():\n    assert True\n' }) {
-  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-proj-')));
+  const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-proj-')));
   for (const [f, text] of Object.entries(files)) {
     mkdirSync(join(dir, f, '..'), { recursive: true });
     writeFileSync(join(dir, f), text);
@@ -56,7 +59,7 @@ const rejects = async (p: Promise<unknown>, re: RegExp) => {
 
 /** A run as handBackProject sees it, with the team's copy cloned and one change merged into main. */
 async function runFor(info: ProjectInfo, change: (main: string) => void | Promise<void>): Promise<Run> {
-  const root = realpathSync(mkdtempSync(join(TMP, 'oz-run-')));
+  const root = realpathSync.native(mkdtempSync(join(TMP, 'oz-run-')));
   const project = projectRef(info);
   const ws = new Workspace(root);
   await ws.initFrom((r) => cloneProject(project, r), envExcludes(project));
@@ -135,11 +138,11 @@ test('missing folders, files, empty and bare repositories, and half-done merges 
   const r = await repo();
   try {
     await rejects(inspectProject(join(r.dir, 'README.md'), { roots }), /is a file/);
-    const empty = realpathSync(mkdtempSync(join(TMP, 'oz-empty-')));
+    const empty = realpathSync.native(mkdtempSync(join(TMP, 'oz-empty-')));
     await git(empty, ['init', '-q']);
     await rejects(inspectProject(empty, { roots }), /has no commits yet/);
     rmSync(empty, { recursive: true, force: true });
-    const bare = realpathSync(mkdtempSync(join(TMP, 'oz-bare-')));
+    const bare = realpathSync.native(mkdtempSync(join(TMP, 'oz-bare-')));
     await git(bare, ['init', '-q', '--bare']);
     await rejects(inspectProject(bare, { roots }), /bare repository/);
     rmSync(bare, { recursive: true, force: true });
@@ -163,15 +166,65 @@ test('only folders inside the allowed place, never the place itself or Orchez’
     // A relative path needs a base; ~ is the home folder.
     await rejects(inspectProject('some/folder', { roots }), /full path/);
     assert.equal(expandPath('~/x'), join(homedir(), 'x'));
-    assert.equal(expandPath('x', '/base'), '/base/x');
+    assert.equal(expandPath('x', '/base'), resolve('/base', 'x'));
   } finally {
     r.done();
   }
 });
 
+/** The 8.3 short name Windows has for a path, or the path itself where the volume keeps none. */
+function shortName(p: string): string {
+  const out = spawnSync('cmd.exe', ['/d', '/s', '/c', `"for %I in ("${p}") do @echo %~sI"`], { windowsVerbatimArguments: true, encoding: 'utf8' });
+  return out.stdout.trim() || p;
+}
+
+test('the allowed place and the project match in any spelling: a link, other case, forward slashes, a Windows short name', async () => {
+  const r = await repo();
+  const links = realpathSync.native(mkdtempSync(join(TMP, 'oz-spell-')));
+  // A folder whose name starts with two dots is inside, not above.
+  const dots = await repo();
+  const dotted = join(TMP, `..oz-dots-${Math.random().toString(36).slice(2)}`);
+  try {
+    symlinkSync(TMP, join(links, 'tmp-link'), 'junction');
+    const spellings = [join(links, 'tmp-link'), tmpdir()];
+    if (process.platform === 'win32') spellings.push(TMP.toUpperCase(), TMP.replace(/\\/g, '/'), shortName(TMP));
+    for (const place of spellings) {
+      const info = await inspectProject(r.dir, { roots: [place] });
+      assert.equal(info.root, r.dir, place);
+      assert.equal(info.subdir, null, place);
+      // The place itself is still not a project, and Orchez's data is still found in it.
+      await rejects(inspectProject(TMP, { roots: [place] }), /Pick the project's own folder/);
+      await rejects(inspectProject(r.dir, { roots: [place], forbidden: [join(place, r.dir.slice(TMP.length + 1))] }), /part of Orchez's own data/);
+    }
+    if (process.platform === 'win32') {
+      // Picked by its short name, or with forward slashes: the same project, named by its real name.
+      for (const picked of [shortName(r.dir), r.dir.replace(/\\/g, '/'), r.dir.toUpperCase()]) {
+        const info = await inspectProject(picked, { roots });
+        assert.equal(info.root, r.dir, picked);
+        assert.equal(info.subdir, null, picked);
+      }
+    }
+    // Messages name places from the home folder, whichever way the two are spelled.
+    const home = realpathSync.native(homedir());
+    if (r.dir.toLowerCase().startsWith(home.toLowerCase() + sep)) {
+      await assert.rejects(inspectProject(r.dir, { roots: [join(tmpdir(), 'oz-elsewhere')] }), (err: Error) => {
+        assert.ok(err.message.includes(`inside ~${sep}`) && err.message.includes(`and ~${sep}`), err.message);
+        return true;
+      });
+    }
+    renameSync(dots.dir, dotted);
+    assert.equal((await inspectProject(dotted, { roots })).root, dotted);
+  } finally {
+    r.done();
+    dots.done();
+    rmSync(dotted, { recursive: true, force: true });
+    rmSync(links, { recursive: true, force: true });
+  }
+});
+
 test('a link to a project is followed once, to the real folder; a subfolder means its repository', async () => {
   const r = await repo();
-  const links = realpathSync(mkdtempSync(join(TMP, 'oz-links-')));
+  const links = realpathSync.native(mkdtempSync(join(TMP, 'oz-links-')));
   try {
     symlinkSync(r.dir, join(links, 'proj'));
     const info = await inspectProject(join(links, 'proj'), { roots });
@@ -181,7 +234,7 @@ test('a link to a project is followed once, to the real folder; a subfolder mean
     assert.equal(sub.subdir, 'src');
     assert.match(sub.warnings.join(' '), /focus on src/);
     // A link that leads out of the allowed place is refused by where it leads.
-    const outside = realpathSync(mkdtempSync(join(TMP, 'oz-outside-')));
+    const outside = realpathSync.native(mkdtempSync(join(TMP, 'oz-outside-')));
     symlinkSync(outside, join(r.dir, 'escape'));
     await rejects(inspectProject(join(r.dir, 'escape'), { roots: [r.dir] }), /only opens projects inside/);
     rmSync(outside, { recursive: true, force: true });
@@ -437,7 +490,7 @@ test('looking at a project never writes its index; a copy cut short is made agai
     const info = await inspectProject(r.dir, { roots });
     assert.equal(statSync(idx).mtimeMs, before);
 
-    const dest = realpathSync(mkdtempSync(join(TMP, 'oz-half-')));
+    const dest = realpathSync.native(mkdtempSync(join(TMP, 'oz-half-')));
     const repoDir = join(dest, 'main');
     mkdirSync(join(repoDir, '.git'), { recursive: true });
     await cloneProject(projectRef(info), repoDir);
@@ -508,7 +561,7 @@ test('branch names: the whole title in words, cut at a word, never empty', () =>
 });
 
 test('test commands are found from the project’s own files', () => {
-  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-tc-')));
+  const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-tc-')));
   const write = (f: string, s: string) => {
     mkdirSync(join(dir, f, '..'), { recursive: true });
     writeFileSync(join(dir, f), s);
@@ -533,7 +586,7 @@ test('test commands are found from the project’s own files', () => {
 });
 
 test('the overview has the tree, README and build files, never follows links, and stays short for big projects', async () => {
-  const outside = realpathSync(mkdtempSync(join(TMP, 'oz-secret-')));
+  const outside = realpathSync.native(mkdtempSync(join(TMP, 'oz-secret-')));
   writeFileSync(join(outside, 'secret.txt'), 'TOP-SECRET\n');
   const r = await repo({ 'README.md': '# Demo\n\nHow to use it.\n', 'pyproject.toml': '[project]\nname = "demo"\n', 'src/a.py': '' });
   try {
@@ -749,7 +802,7 @@ test('a huge repository is refused before git looks at its working files', async
 
 test('dependency links that lead to the home folder, above it, around the project or into Orchez’s data are not used', async () => {
   const r = await repo({ 'README.md': '# x\n' });
-  const data = realpathSync(mkdtempSync(join(TMP, 'oz-data-')));
+  const data = realpathSync.native(mkdtempSync(join(TMP, 'oz-data-')));
   try {
     const nm = join(r.dir, 'node_modules');
     const forbiddenInside = join(data, 'orchez');
@@ -808,7 +861,7 @@ test('a project that uses Git LFS is refused, with the reason', async () => {
 });
 
 test('a Windows virtual environment runs its tests with Scripts\\python.exe', () => {
-  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-win-')));
+  const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-win-')));
   try {
     mkdirSync(join(dir, '.venv', 'Scripts'), { recursive: true });
     writeFileSync(join(dir, '.venv', 'pyvenv.cfg'), 'home = C:\\Python312\n');

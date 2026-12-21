@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { PLANNER_MARKER, ProjectError, Workspace, claudeSandboxSettings, describeEvent, git, runUsage, sandboxPolicy, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
-const TMP = realpathSync(tmpdir());
+const TMP = realpathSync.native(tmpdir());
 
 /**
  * An agentic provider with a sandbox, like Claude Code: it edits files in its folder and says
@@ -58,7 +58,7 @@ class Agentic implements Provider {
 }
 
 async function project() {
-  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-eproj-')));
+  const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-eproj-')));
   mkdirSync(join(dir, 'src'));
   mkdirSync(join(dir, 'tests'));
   writeFileSync(join(dir, 'README.md'), '# Greeter\n\nSays hi. PROJECT-README-MARKER\n');
@@ -114,8 +114,8 @@ test('a run in an existing project: planned against the code, built in a copy, h
     const fix = agentic.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
     assert.ok(fix.sandbox, 'the maker gets the sandbox');
     assert.equal(fix.sandbox!.root, join(run.workspace, 'worktrees', 'fixer'));
-    assert.deepEqual(fix.sandbox!.allowRead, [realpathSync(join(p.dir, 'node_modules'))]);
-    assert.ok(fix.sandbox!.denyWrite.includes(realpathSync(join(p.dir, 'node_modules'))), 'and never writable');
+    assert.deepEqual(fix.sandbox!.allowRead, [realpathSync.native(join(p.dir, 'node_modules'))]);
+    assert.ok(fix.sandbox!.denyWrite.includes(realpathSync.native(join(p.dir, 'node_modules'))), 'and never writable');
     assert.match(fix.system, /node_modules is the person's installed dependencies, linked in read-only/);
     assert.match(fix.system, /## Working in an existing project/);
     assert.match(fix.system, /Run code: yes, with your Bash tool, inside a sandbox/);
@@ -228,7 +228,7 @@ test('the work can be handed back before the run ends, and again later', async (
 });
 
 test('sandbox settings: a project’s linked dependencies are readable, never writable, by Bash or by Write and Edit', () => {
-  const deps = realpathSync(mkdtempSync(join(TMP, 'oz-deps-')));
+  const deps = realpathSync.native(mkdtempSync(join(TMP, 'oz-deps-')));
   try {
     const ws = new Workspace('/runs/r1');
     const s = claudeSandboxSettings(sandboxPolicy('/o', ws, 'maker', [deps]), { env: {}, home: '/home/u' });
