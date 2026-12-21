@@ -25,6 +25,10 @@ Needs Node 22.13 or newer and git. Then open http://localhost:4317. Orchez uses 
 5. Checks run the work. With Claude Code, reviewers run commands in a sandbox, and Orchez opens web pages in a headless browser for them. Each check says whether it ran the work, looked at the page or only read it.
 6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how.
 
+Today a run starts from an empty folder, so Orchez builds new things. It can't open an existing project or repo yet; that's being built.
+
+A team is slower and costs more than one agent. On six small bug fixes in a real repo, an Orchez run with Claude Code took about 5 times as long and cost about 4 times as much as a single Claude Code prompt, and the fixes passed the same tests. What the extra time bought: every run added a regression test, and a separate checker ran the work before calling it tested. For a quick fix you'll check yourself, one agent is the better tool.
+
 Orchez does not promise a good result. What it gives you is work you can see: who is doing what, what got reviewed, what was sent back and why. You can pause, step in with a message, edit a job card, add or remove an agent, and resume.
 
 ## Works with
@@ -76,7 +80,7 @@ Stuck during setup? See [Troubleshooting](docs/troubleshooting.md).
 
 ## The CLI
 
-Everything in the UI also works from a terminal. The examples use a clone (`pnpm orchez`); with the npm package, type `npx orchez` or `orchez` instead:
+Almost everything in the UI also works from a terminal. Answering a team's question under "Needs you" still needs the web UI. The examples use a clone (`pnpm orchez`); with the npm package, type `npx orchez` or `orchez` instead:
 
 ```sh
 pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
@@ -136,6 +140,7 @@ Checked
 
 The two builders worked at the same time, and the checker sent the page back for a real bug: it called functions the maths file didn't have. Checks still don't type into the page, and the checker said so. Opening it afterwards showed 10 km as 6.21 mi and a clear message for "abc". A run where nothing was run or opened ends with "! Done, not tested" instead, and a demo run says it used no AI.
 
+- The cost line is the API-equivalent price of the agents' turns. Planning isn't counted yet, and the web UI doesn't show cost yet.
 - In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops. `-q` prints only the summary, and `-v` adds tool steps.
 - Exit codes: 0 when every task is done, 1 when a run ends any other way or a command fails, 2 for a mistyped command or flag, and 130 after Ctrl-C.
 - `runs`, `status`, `providers` and `log` take `--json`. Piped, `runs` and `providers` print tab-separated rows without colour, so `grep`, `cut` and `jq` work.
