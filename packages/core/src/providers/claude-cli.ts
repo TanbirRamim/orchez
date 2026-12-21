@@ -199,10 +199,13 @@ export class ClaudeCliProvider implements Provider {
           }
         } else if (ev.type === 'user') {
           const content = ((ev.message as Record<string, unknown>)?.content ?? []) as Record<string, unknown>[];
-          for (const block of Array.isArray(content) ? content : []) {
+          const blocks = Array.isArray(content) ? content : [];
+          // tool_use_result is for the event as a whole: it belongs to a result only when it is the only one.
+          const single = blocks.filter((b) => b.type === 'tool_result').length === 1;
+          for (const block of blocks) {
             const step = block.type === 'tool_result' && typeof block.tool_use_id === 'string' ? byId.get(block.tool_use_id) : undefined;
             if (!step || step.tool !== 'Bash') continue;
-            const tur = ev.tool_use_result as Record<string, unknown> | string | undefined;
+            const tur = single ? (ev.tool_use_result as Record<string, unknown> | string | undefined) : undefined;
             step.failed = block.is_error === true;
             step.output = toolOutput(tur, block.content);
             if (tur && typeof tur === 'object' && tur.interrupted === true) step.interrupted = true;

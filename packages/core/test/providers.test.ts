@@ -75,6 +75,19 @@ test('claude-cli: reports every tool step in order, with what each command print
   }
 });
 
+test('claude-cli: results of commands run in parallel each keep their own output', async () => {
+  process.env.FAKE_CLAUDE_MODE = 'batched';
+  const dir = mkdtempSync(join(tmpdir(), 'pg-claude-'));
+  try {
+    const res = await new ClaudeCliProvider(FAKE).run({ system: 's', prompt: 'p', cwd: dir });
+    const bash = res.steps!.filter((s) => s.tool === 'Bash');
+    assert.deepEqual(bash.map((s) => [s.command, s.output]), [['python -m pytest', '5 passed in 0.1s'], ['git status', 'nothing to commit']]);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('claude-cli: planner calls get no tools; shell only when allowed', () => {
   const p = new ClaudeCliProvider(FAKE);
   const plan = p.buildArgs({ system: 's', prompt: 'p', textOnly: true });

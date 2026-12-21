@@ -67,6 +67,11 @@ if (process.env.FAKE_CLAUDE_MODE === 'suite') {
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b3', name: 'Bash', input: { command: 'git diff' } }] } });
   out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b3', content: 'diff' }] } });
 }
+if (process.env.FAKE_CLAUDE_MODE === 'batched') {
+  // Two commands run in parallel: their results come back in one event, whose tool_use_result is only one of them.
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'p1', name: 'Bash', input: { command: 'python -m pytest' } }, { type: 'tool_use', id: 'p2', name: 'Bash', input: { command: 'git status' } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'p1', is_error: false, content: '5 passed in 0.1s' }, { type: 'tool_result', tool_use_id: 'p2', is_error: false, content: 'nothing to commit' }] }, tool_use_result: { stdout: 'nothing to commit', stderr: '', interrupted: false } });
+}
 writeFileSync(join(process.cwd(), 'hello.txt'), 'hi\n');
 out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: join(process.cwd(), 'hello.txt') } }] } });
 out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } });
