@@ -5,6 +5,15 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+/// All keys share one keychain item, so every change is read, edit, write. Two quick saves
+/// (two keys pasted one after the other) must not both read the old item: one would be lost.
+static CHANGE: Mutex<()> = Mutex::new(());
+
+fn change_lock() -> std::sync::MutexGuard<'static, ()> {
+    CHANGE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub const SERVICE: &str = "com.tanbirramim.orchez";
 pub const ACCOUNT: &str = "provider-api-keys";
@@ -138,6 +147,7 @@ pub fn set(store: &dyn SecretStore, env: &str, value: &str) -> Result<(), KeyErr
     if v.len() < 8 || v.len() > 512 || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(KeyError::Invalid("That doesn't look like an API key: it should be one line with no spaces.".into()));
     }
+    let _g = change_lock();
     let mut map = load(store)?;
     map.insert(env.into(), v.into());
     save(store, &map)
@@ -145,6 +155,7 @@ pub fn set(store: &dyn SecretStore, env: &str, value: &str) -> Result<(), KeyErr
 
 pub fn delete(store: &dyn SecretStore, env: &str) -> Result<(), KeyError> {
     known(env)?;
+    let _g = change_lock();
     let mut map = load(store)?;
     if map.remove(env).is_some() {
         save(store, &map)?;
@@ -232,6 +243,41 @@ mod tests {
         assert!(e.to_string().contains("never in a file"));
         assert!(list(&Broken).is_err());
         assert!(env_vars(&Broken).is_err());
+    }
+
+    /// A store as slow as a keychain prompt, shared between threads.
+    #[derive(Default)]
+    struct Slow(std::sync::Mutex<Option<String>>);
+    impl SecretStore for Slow {
+        fn get(&self) -> Result<Option<String>, KeyError> {
+            let v = self.0.lock().unwrap().clone();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            Ok(v)
+        }
+        fn set(&self, v: &str) -> Result<(), KeyError> {
+            *self.0.lock().unwrap() = Some(v.into());
+            Ok(())
+        }
+        fn delete(&self) -> Result<(), KeyError> {
+            *self.0.lock().unwrap() = None;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn two_keys_saved_at_once_are_both_kept() {
+        let store = std::sync::Arc::new(Slow::default());
+        let threads: Vec<_> = [("ANTHROPIC_API_KEY", "sk-ant-11111111"), ("OPENAI_API_KEY", "sk-proj-22222222"), ("GEMINI_API_KEY", "AIzaSy33333333")]
+            .into_iter()
+            .map(|(env, v)| {
+                let s = store.clone();
+                std::thread::spawn(move || set(&*s, env, v).unwrap())
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(env_vars(&*store).unwrap().len(), 3, "no save overwrote another");
     }
 
     /// The real OS keychain, under a throwaway service name. Run with
