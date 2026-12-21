@@ -6,6 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkGit } from '@orchez/core';
 import { CliError, formatDuration, StatusLine, tildify, warn, type Ui } from './ui.ts';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -84,6 +85,8 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
   const providers = (await daemon.engine.providers.describe()).filter((p) => p.billing !== 'none');
   const ready = providers.filter((p) => p.availability.ok).map((p) => p.id);
   const notReady = providers.length - ready.length;
+  // Every run is a git repository: say now if git can't run, instead of when planning fails.
+  const gitCheck = await checkGit();
 
   const p = ui.out;
   const url = `http://localhost:${daemon.port}`;
@@ -100,6 +103,7 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
     : `${p.c.yellow(p.sym.warn)} no AI set up yet. See ${p.cmd(`\`${ui.bin} providers\``)}`;
   p.line(`  ${label('Providers')} ${summary}`);
   p.line();
+  if (!gitCheck.ok) warn(ui, gitCheck.detail);
   if (!daemon.hasWeb) warn(ui, `The web app isn't built, so only the API is served. Run \`${ui.bin} serve\` without --no-build.`);
   if (opts.allowShell) warn(ui, 'Shell access is allowed (--allow-shell): agents in runs that turn it on can run any command on your computer, with your permissions.');
   if (daemon.resumed.length) warn(ui, `Picked up ${daemon.resumed.length} run(s) that were running before: ${daemon.resumed.join(', ')}`);

@@ -28,7 +28,7 @@ export interface RunReport {
   verified: CheckedTask[];
   /** Done tasks that were only read, or that nobody checked at all. */
   notVerified: (Omit<CheckedTask, 'method'> & { method: VerifyMethod | 'none' })[];
-  /** Everything the team said to the person, oldest first. */
+  /** The questions the team still has for the person, one per task. Answered ones are gone. */
   requests: { from: string; taskId: string | null; body: string; at: number }[];
 }
 
@@ -61,11 +61,17 @@ export function runReport(store: Store, runId: string): RunReport {
     // Approved before 0.2.0 recorded methods, or marked done by hand: nobody said how.
     else notVerified.push({ ...base, method: e ? (v?.method ?? 'read') : 'none' });
   }
-  const requests = store
-    .getMessages(runId)
-    .filter((m) => m.to === 'user' && m.from !== 'user')
-    .map((m) => ({ from: m.from, taskId: m.taskId, body: m.body, at: m.createdAt }));
+  const requests = openQuestions(tasks);
   return { tested: verified.length > 0, verified, notVerified, requests };
+}
+
+/** The questions still waiting for the person: asked on a task and not answered yet. */
+export function openQuestions(tasks: Task[]): RunReport['requests'] {
+  // A blocked task without a recorded question (blocked before questions were recorded, or for
+  // another reason) still needs the person: its note says what for.
+  return tasks
+    .filter((t) => t.status !== 'done' && (t.question || (t.status === 'blocked' && t.note)))
+    .map((t) => ({ from: t.assignee ?? 'team', taskId: t.id, body: (t.question ?? t.note)!, at: t.updatedAt }));
 }
 
 /** The status note of a finished run. */

@@ -339,11 +339,9 @@ test('reviews get Orchez’s own look at the page; claims that did not happen ar
     assert.match(report.notVerified[0].downgraded!, /could not run anything/);
     const warnings = t.store.eventsAfter(run.id, 0, 9999).filter((e) => e.type === 'run.warning').map((e) => String(e.data.message));
     assert.ok(warnings.some((w) => /counts as reading only/.test(w)));
-    // what the team asks of the person is part of the finish
-    assert.deepEqual(
-      report.requests.map((r) => [r.from, r.body]),
-      [['checker', 'Please try it on your phone.']],
-    );
+    // the finish lists only open questions: a note to the person that asks nothing isn't one
+    assert.deepEqual(report.requests, []);
+    assert.ok(t.store.getMessages(run.id).some((m) => m.to === 'user' && m.body === 'Please try it on your phone.'), 'the note is still in the activity');
     assert.equal(done.tested, true);
     assert.match(done.statusNote ?? '', /1 task was only read/);
   } finally {

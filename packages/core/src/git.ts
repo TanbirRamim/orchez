@@ -27,6 +27,38 @@ function gitEnv(): NodeJS.ProcessEnv {
   return { ...env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
 }
 
+/**
+ * Git that can't run at all says so in plain words, with what to run. On a Mac, /usr/bin/git
+ * is a stub that needs Apple's Command Line Tools and an accepted Xcode licence; without
+ * them every git command fails before it starts. Null for any other failure.
+ */
+export function explainGitFailure(output: string): string | null {
+  if (/xcodebuild -license|agreed? to the Xcode (and Apple SDKs )?license/i.test(output)) {
+    return 'Git needs the Xcode licence accepted. Run "sudo xcodebuild -license" in Terminal, agree to it, then try again.';
+  }
+  if (/invalid active developer path|missing xcrun|No developer tools were found|requires the command line developer tools|xcode-select --install/i.test(output)) {
+    return 'Git needs Apple\'s Command Line Tools. Run "xcode-select --install" in Terminal, finish the install, then try again.';
+  }
+  return null;
+}
+
+const GIT_MISSING =
+  process.platform === 'darwin'
+    ? 'Git isn\'t installed. Run "xcode-select --install" in Terminal to get it with Apple\'s Command Line Tools, then try again.'
+    : 'Git isn\'t installed, or it isn\'t on the PATH. Install it from https://git-scm.com/downloads, then try again.';
+
+/** Can Orchez run git here? `detail` is git's version, or what to do about it. */
+export function checkGit(): Promise<{ ok: boolean; detail: string }> {
+  return new Promise((res) => {
+    execFile(GIT(), ['--version'], { env: gitEnv(), timeout: 15_000 }, (err, stdout, stderr) => {
+      if (!err) return res({ ok: true, detail: String(stdout).trim() });
+      const missing = (err as NodeJS.ErrnoException).code === 'ENOENT';
+      const why = String(stderr).trim() || err.message;
+      res({ ok: false, detail: missing ? GIT_MISSING : (explainGitFailure(why) ?? `Git doesn't work here: ${why.split('\n')[0].slice(0, 300)}`) });
+    });
+  });
+}
+
 export function git(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((res, rej) => {
     execFile(
@@ -42,7 +74,13 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
       (err, stdout, stderr) => {
         const raw = err ? (err as unknown as { code?: number | string }).code : 0;
         const code = typeof raw === 'number' ? raw : err ? 1 : 0;
-        if (err && !opts.allowFail) {
+        // Git that can't start (not installed, or a Mac without the tools or the licence) fails
+        // the same way every time, even with allowFail: say what to do instead.
+        // ENOENT is also what a missing working folder gives; that one is not about git.
+        const setup = err ? ((err as NodeJS.ErrnoException).code === 'ENOENT' ? (existsSync(cwd) ? GIT_MISSING : null) : explainGitFailure(String(stderr))) : null;
+        if (setup) {
+          rej(new GitError(setup, String(stderr), typeof code === 'number' ? code : 1));
+        } else if (err && !opts.allowFail) {
           rej(new GitError(`git ${args.join(' ')} failed: ${stderr || err.message}`, String(stderr), typeof code === 'number' ? code : 1));
         } else {
           res({ stdout: String(stdout), stderr: String(stderr), code: typeof code === 'number' ? code : 1 });
@@ -351,9 +389,9 @@ export class Workspace {
     return true;
   }
 
-  /** The result folder's files for the app: no .git, no .team/, no links. */
-  listResult(limit = 2000): { path: string; size: number }[] {
-    const out: { path: string; size: number }[] = [];
+  /** The result folder's files for the app (no .git, no .team/, no links), with size and last change, so a window can tell when one changed. */
+  listResult(limit = 2000): { path: string; size: number; mtime: number }[] {
+    const out: { path: string; size: number; mtime: number }[] = [];
     const walk = (d: string) => {
       for (const name of readdirSync(d).sort()) {
         if (out.length >= limit) return;
@@ -362,7 +400,7 @@ export class Workspace {
         const st = lstatSync(p);
         if (st.isSymbolicLink()) continue;
         if (st.isDirectory()) walk(p);
-        else if (st.isFile()) out.push({ path: relative(this.repo, p).split(sep).join('/'), size: st.size });
+        else if (st.isFile()) out.push({ path: relative(this.repo, p).split(sep).join('/'), size: st.size, mtime: Math.round(st.mtimeMs) });
       }
     };
     if (existsSync(this.repo)) walk(this.repo);

@@ -48,13 +48,26 @@ export function useRun(runId: string | null) {
   return { snap, events, live, error, refresh };
 }
 
+export type ToastTone = 'neutral' | 'success' | 'error';
+export type Toast = (msg: string, tone?: ToastTone) => void;
+export interface ToastItem {
+  id: number;
+  msg: string;
+  tone: ToastTone;
+}
+
+/** A short stack of toasts (newest last, three at most), each gone after a few seconds. */
 export function useToast() {
-  const [msg, setMsg] = useState<string | null>(null);
-  const t = useRef<number | undefined>(undefined);
-  const show = useCallback((m: string) => {
-    setMsg(m);
-    window.clearTimeout(t.current);
-    t.current = window.setTimeout(() => setMsg(null), 3500);
-  }, []);
-  return { msg, show };
+  const [items, setItems] = useState<ToastItem[]>([]);
+  const next = useRef(1);
+  const dismiss = useCallback((id: number) => setItems((list) => list.filter((t) => t.id !== id)), []);
+  const show = useCallback(
+    (msg: string, tone: ToastTone = 'neutral') => {
+      const id = next.current++;
+      setItems((list) => [...list.filter((t) => t.msg !== msg), { id, msg, tone }].slice(-3));
+      window.setTimeout(() => dismiss(id), tone === 'error' ? 6000 : 4000);
+    },
+    [dismiss],
+  );
+  return { items, show, dismiss };
 }

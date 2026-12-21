@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import type { Agent, Run, Task, TaskStatus } from './types.ts';
+import type { Agent, Run, Task, TaskAnswer, TaskStatus } from './types.ts';
 import type { Provider } from './providers/types.ts';
 import { ProviderError, canReadFiles, codeAccessOf } from './providers/types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
@@ -268,6 +268,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         });
         emit(runId, 'task.updated', { status: back, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
       }
+      keepQuestion(store, runId, agent, task.id, report, false);
       if (store.getRun(runId)?.status === 'running') pauseRun(store, runId, note, 'dirty');
       emit(runId, 'turn.end', { kind: pick.kind, status: report.status, verdict: null, summary: report.summary, ms: Date.now() - startedAt, usage: result.usage ?? null }, ref);
       return;
@@ -284,6 +285,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       addDiscoveredTasks(store, runId, agent, report);
       applyOutcome(store, run, agent, current, pick.kind, report, merge);
     } else {
+      keepQuestion(store, runId, agent, task.id, report, true);
       emit(
         runId,
         'run.warning',
@@ -377,6 +379,65 @@ function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: T
   }
 }
 
+/**
+ * What the agent asked the person on this turn: its report's "question", and any message to
+ * the person that asks something. A plain note to the person ("try it on your phone") isn't
+ * a question and doesn't hold the task. A question the person already answered on this task
+ * isn't asked again: an answer given while the agent's turn was running reaches it on the next.
+ */
+export function questionsAsked(report: TurnReport, answered: TaskAnswer[] = []): string | null {
+  const asked = questionList(report, answered);
+  return asked.length ? asked.join('\n\n') : null;
+}
+
+function questionList(report: TurnReport, answered: TaskAnswer[] = []): string[] {
+  const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && asksSomething(m.body)).map((m) => m.body)]
+    .map((q) => q?.trim())
+    .filter((q): q is string => !!q && !answered.some((a) => a.question.includes(q)));
+  return [...new Set(asked)];
+}
+
+/** "Want me to add tests too?" offers more work; it doesn't ask for anything the task needs. */
+const OFFER = /^(?:(?:and|or|also|so)\b[,\s]*)?(?:do you want me to|want me to|would you like (?:me|us) to|should i also|shall i|anything else)\b/i;
+
+/**
+ * Does a note to the person ask them something? A sentence that ends in "?", not one inside a
+ * link (http://localhost:5173/?tab=1) or a code span.
+ */
+export function asksSomething(body: string): boolean {
+  const prose = body
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/\b\w+:\/\/\S+/g, ' ');
+  const questions = prose.match(/[^.!?？。\n]*[?？](?=\s|$|["')\]*_])/g) ?? [];
+  return questions.some((q) => !OFFER.test(q.replace(/^[^\p{L}\p{N}]+/u, '')));
+}
+
+/**
+ * A question asked on a turn that doesn't move the task (main/ had unsaved changes, or someone
+ * changed the task meanwhile) is still recorded, and still reaches the person.
+ */
+function keepQuestion(store: Store, runId: string, agent: Agent, taskId: string, report: TurnReport, messagesPosted: boolean) {
+  const cur = store.getTask(runId, taskId);
+  const asked = cur ? questionsAsked(report, cur.answers) : null;
+  if (!asked || !cur || cur.status === 'done') return;
+  const question = addQuestion(cur.question, asked);
+  if (question !== cur.question) store.updateTask(runId, taskId, { question });
+  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : questionList(report, cur.answers);
+  for (const body of unsent) {
+    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId });
+  }
+}
+
+/** An open question plus what was asked now, without saying the same thing twice. */
+function addQuestion(open: string | null, asked: string | null): string | null {
+  if (!asked) return open;
+  if (!open || asked.includes(open)) return asked.slice(0, 4000);
+  if (open.includes(asked)) return open;
+  return `${open}\n\n${asked}`.slice(0, 4000);
+}
+
 /** Move the task on the board according to what kind of turn it was and what the agent reported. */
 export function applyOutcome(
   store: Store,
@@ -388,12 +449,26 @@ export function applyOutcome(
   merge: { conflicts: string[]; markers: string[] },
 ) {
   const runId = run.id;
+  const asked = questionsAsked(report, task.answers);
+  // A question stays open until the person answers it; nothing done on a turn closes it.
+  const question = addQuestion(task.question, asked);
   const set = (status: TaskStatus, extra: Partial<Task> = {}) => {
-    const nt = store.updateTask(runId, task.id, { status, ...extra });
-    store.addEvent(runId, 'task.updated', { status, assignee: nt.assignee, note: nt.note }, { taskId: task.id, agentId: agent.id });
+    const nt = store.updateTask(runId, task.id, { status, ...(question !== task.question ? { question } : {}), ...extra });
+    store.addEvent(runId, 'task.updated', { status, assignee: nt.assignee, note: nt.note, ...(nt.question ? { question: nt.question } : {}) }, { taskId: task.id, agentId: agent.id });
   };
+  // A question nobody saw as a message (the report's "question" field) goes to the person too.
+  const tellPerson = (body: string) => {
+    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId: task.id });
+    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
+  };
+  if (report.question && asked?.includes(report.question.trim()) && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!))) tellPerson(report.question);
+  const waiting = (q: string) => `Waiting for your answer before ${task.id} can be done: ${q}`;
 
   if (kind === 'review') {
+    // Work can't be approved while the person still has a question on it to answer.
+    if (question && (asked || report.review?.verdict === 'approve')) {
+      return set('blocked', { note: report.review?.notes || (report.review?.verdict === 'approve' ? waiting(question) : report.summary) });
+    }
     if (!report.review) {
       // No readable verdict is never approval. The reviewer is asked once more (its briefing
       // says why); a second review without a verdict hands the task to the user.
@@ -435,15 +510,22 @@ export function applyOutcome(
   if (merge.conflicts.length) {
     return set('changes', { note: `Your work conflicts with work already merged (${merge.conflicts.join(', ')}). Bring it in line with the current files.` });
   }
+  if (report.status === 'blocked') {
+    // Being blocked is a question for the person: it stays open until they answer it.
+    // A fix round keeps the reviewer's notes, as below.
+    const nt = store.updateTask(runId, task.id, { status: 'blocked', note: kind === 'fix' ? task.note : report.summary, question: question ?? (report.summary || `${agent.name} is blocked.`) });
+    store.addEvent(runId, 'task.updated', { status: 'blocked', assignee: nt.assignee, note: nt.note, question: nt.question }, { taskId: task.id, agentId: agent.id });
+    if (!asked) tellPerson(`I'm blocked on ${task.id}: ${report.summary}`);
+    return;
+  }
+  if (question) {
+    // Done, or another turn, while the person hasn't answered yet: it waits for them instead.
+    // A fix round keeps the reviewer's notes: they are still what has to change.
+    return set('blocked', { note: kind === 'fix' ? task.note : report.status === 'done' ? waiting(question) : report.summary });
+  }
   if (report.status === 'done') {
     const reviewer = task.reviewer && task.reviewer !== agent.id ? resolveAgent(store, runId, task.reviewer) : null;
     return set(reviewer ? 'review' : 'done', { note: report.summary });
-  }
-  if (report.status === 'blocked') {
-    set('blocked', { note: report.summary });
-    const msg = store.addMessage({ runId, from: agent.id, to: 'user', body: `I'm blocked on ${task.id}: ${report.summary}`, taskId: task.id });
-    store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
-    return;
   }
   // In progress: a fix turn keeps the reviewer's notes; a work turn keeps the agent's own notes for next time.
   if (kind === 'fix') return set('changes');

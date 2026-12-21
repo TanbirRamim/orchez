@@ -468,10 +468,59 @@ export class Engine {
     if (patch.status === 'review' && (!reviewer || !this.store.getAgent(runId, reviewer))) {
       throw new Error(`${taskId} has no reviewer. Pick a reviewer first, or mark it done.`);
     }
-    // Retrying a blocked task resets its review counter.
-    const extra: Partial<Task> = patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {};
+    // Retrying a blocked task resets its review counter. Retrying without an answer, or marking
+    // the task done yourself, closes its question: you chose to go on without answering. The
+    // agent asks again if it still can't go on.
+    const extra: Partial<Task> = {
+      ...(patch.status === 'todo' && t.status === 'blocked' ? { attempts: 0 } : {}),
+      ...((patch.status === 'done' || (patch.status === 'todo' && t.status === 'blocked')) && t.question ? { question: null } : {}),
+    };
     const nt = this.store.updateTask(runId, taskId, { ...patch, ...extra });
     this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user' }, { taskId });
+    this.refreshDraftNote(runId);
+    this.wake(runId);
+    return nt;
+  }
+
+  /**
+   * The person answers the question on a task. The answer is recorded on the task, where every
+   * later briefing in the run shows it (the owner's, the reviewer's and the final check's), and
+   * it goes to the owner as a message. A blocked task goes back to its owner's queue.
+   */
+  answerTask(runId: string, taskId: string, answer: string) {
+    this.mustRun(runId);
+    const t = this.store.getTask(runId, taskId);
+    if (!t) throw new Error(`No task ${taskId}`);
+    const text = answer.trim();
+    if (!text) throw new Error('The answer is empty.');
+    // Only an open question or a blocked task takes an answer: a second click, or a window that
+    // hadn't caught up, must not record the same answer twice.
+    if (!t.question && t.status !== 'blocked') throw new Error(`${taskId} has no open question to answer.`);
+    // A task blocked for another reason (no reviewer, too many review rounds) has no recorded
+    // question: a short label stands in for it in later briefings.
+    const question = t.question ?? `${taskId} was blocked: ${cutAtWord((t.note ?? '').replace(/\s+/g, ' '), 200)}`;
+    // Back where it was: a fix round goes on as a fix round with the reviewer's notes and its
+    // round count; a block from hitting the review limit starts the count again, question or not
+    // (otherwise the next "changes" review would block it again straight away).
+    const back: Task['status'] | null = t.status === 'blocked' ? (t.question && t.attempts > 0 ? 'changes' : 'todo') : null;
+    const atLimit = t.attempts > (this.store.getRun(runId)?.settings.maxFixCycles ?? Infinity);
+    const owner = t.assignee && this.store.getAgent(runId, t.assignee)?.status !== 'removed' ? t.assignee : 'all';
+    const msg = this.store.addMessage({ runId, from: 'user', to: owner, body: `About ${taskId}: ${text}`, taskId });
+    const nt = this.store.updateTask(runId, taskId, {
+      question: null,
+      answers: [...t.answers, { question, answer: text, at: Date.now() }],
+      ...(back ? { status: back, ...(t.question && !atLimit ? {} : { attempts: 0 }) } : {}),
+      ...(t.note?.startsWith('Waiting for your answer') ? { note: `The person answered: ${text}` } : {}),
+    });
+    // A paused run said it was waiting for this answer: say what it waits for now. Before the
+    // events, so a window that reloads on them sees the new note.
+    const run = this.store.getRun(runId);
+    if (run?.status === 'paused' && run.statusNote?.startsWith('Waiting for you')) {
+      const still = stallReason(this.store.getTasks(runId), this.store.getAgents(runId));
+      this.store.updateRun(runId, { statusNote: still.startsWith('Waiting for you') ? still : 'You answered. Resume the run to continue.' });
+    }
+    this.emit(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { taskId });
+    this.emit(runId, 'task.updated', { status: nt.status, assignee: nt.assignee, by: 'user', answered: true }, { taskId });
     this.refreshDraftNote(runId);
     this.wake(runId);
     return nt;

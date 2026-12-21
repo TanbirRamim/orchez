@@ -159,7 +159,7 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
     if (err instanceof UnsafePathError) return c.json({ error: 'That file is not part of the result.' }, 400);
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return c.json({ error: 'No such file.' }, 404);
     const msg = err.message || 'Something went wrong.';
-    const status = /^No (run|agent|task)/.test(msg) ? 404 : /Another (Orchez )?process|Cannot start|already done|already running|largest budget|^Stop the run|changed elsewhere|^Planning failed for this run|^Only a run whose planning failed/.test(msg) ? 409 : 400;
+    const status = /^No (run|agent|task)/.test(msg) ? 404 : /Another (Orchez )?process|Cannot start|already done|already running|largest budget|^Stop the run|changed elsewhere|has no open question|^Planning failed for this run|^Only a run whose planning failed/.test(msg) ? 409 : 400;
     return c.json({ error: msg }, status);
   });
 
@@ -331,6 +331,14 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
         status: status as never,
       }),
     );
+  });
+
+  /** The person answers a task's question: recorded on the task, sent to its owner, task requeued. */
+  app.post('/api/runs/:id/tasks/:taskId/answer', async (c) => {
+    const b = await body(c);
+    const text = str(b.body, 'body', { max: 10_000 })!.trim();
+    if (!text) throw new HttpError(400, 'The answer is empty.');
+    return c.json(engine.answerTask(run(c).id, c.req.param('taskId')!, text));
   });
 
   app.post('/api/runs/:id/messages', async (c) => {

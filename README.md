@@ -219,7 +219,7 @@ Reviews and check tasks (a tester's tests, the final check) don't only read the 
 
 When the result has a web page, Orchez opens it for the reviewer in its own headless Chrome, at a desktop size and a phone size. The page can load only its own files: the internet, name lookups, WebRTC and every other port on your computer are blocked, and `alert()` boxes are answered. The reviewer gets the console errors, blocked requests, the text and controls on the page, layout problems and two screenshots. Orchez clicks nothing, so this shows how the page loads, not whether every button works.
 
-Every check says how it was done: ran it, looked at the page, or read only. Orchez holds the claim against what happened on that turn: "I ran the tests" from a turn that ran no command counts as reading only, and the feed says so. A run where nothing was run or opened finishes as **Done, not tested**, in amber, not green. The Result tab and the CLI summary list what was checked and how, what wasn't, and anything the team asked you to do. `orchez open <run>` and the **Open the page** button serve the result on `127.0.0.1`, read-only, on a port of its own.
+Every check says how it was done: ran it, looked at the page, or read only. Orchez holds the claim against what happened on that turn: "I ran the tests" from a turn that ran no command counts as reading only, and the feed says so. A run where nothing was run or opened finishes as **Done, not tested**, in amber, not green. The Result tab and the CLI summary list what was checked and how, what wasn't, and any question the team still has for you. `orchez open <run>` and the **Open the page** button serve the result on `127.0.0.1`, read-only, on a port of its own.
 
 Only Claude Code gets this sandbox. Codex and Antigravity checks run code only when you turn on shell access for the run, and then in the vendor's own sandbox, which still reads the whole disk. The API-key and Ollama providers can't run anything. With those, checks read the work (they still get Orchez's look at the page), and the finish says so. To turn all of this off for a run, pass `--no-verify`. Linux needs `bubblewrap` and `socat` installed (`sudo apt install bubblewrap socat`); without them, checks read only.
 
@@ -230,6 +230,7 @@ Only Claude Code gets this sandbox. Codex and Antigravity checks run code only w
 3. **Turn.** The agent gets its job card as the system prompt and a briefing with its task, the board, its unread messages and the files. It ends with a short JSON report: what it did, messages to send, and a verdict if it was reviewing.
 4. **Merge.** Its worktree is committed and merged into `main`. If the merge conflicts, the merge is aborted and the task goes back to the agent, who resolves it from its own worktree.
 5. **Review.** A finished task with a reviewer goes to review. "Changes" sends it back with the notes. After too many rounds (2 by default) it goes to "Needs you" on the board.
+   **Questions.** When an agent asks you something, its task waits under "Needs you" until you answer, even if the agent said it was done. Your answer is recorded on the task and shown to every later turn in the run, so the reviewer and the final check see it too.
 6. **Stop.** The run ends when every task is done, the turn budget runs out, or you pause or stop it. "Continue" on a run that used its budget asks how many more turns to add (it suggests what the open tasks are likely to need); `orchez start --more-turns <n>` does the same, and also adds turns to a paused, stopped or draft run. A budget can't go above 1000 turns.
 
 When an AI call fails, crashes or times out, the task is put back and the run pauses with a note saying what happened. The API-key providers retry a rate limit or a server error up to 3 times, and the feed shows each retry. Nothing else is retried behind your back.
@@ -239,7 +240,7 @@ If planning fails (a missing key, a used-up limit, a CLI that isn't signed in), 
 ## Tests
 
 ```sh
-pnpm test         # 354 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
+pnpm test         # 396 tests, all against the mock provider, fake CLIs or a local fake API server; no AI calls
 pnpm typecheck
 ```
 

@@ -1,15 +1,20 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ChevronDown, ExternalLink, RefreshCw, Zap } from 'lucide-react';
 import { DEFAULT_SETTINGS, type Run, type RunSettings } from '@orchez/core/types';
 import { isDemo, preferredProvider } from '@orchez/core/choose';
 import { api, type ProviderInfo } from './api.ts';
-import { BrandMark, MenuButton, Spinner } from './ui.tsx';
+import { BrandMark, Kbd, MenuButton, MOD, Skeleton, Spinner } from './ui.tsx';
 
-const EXAMPLES = [
-  'Make a tic-tac-toe game in a single HTML file',
-  'Write a one-page study guide on photosynthesis with a short quiz',
-  'Plan a 3-day trip to Lisbon on a student budget',
-  'Build a small personal website with an about page and a contact form',
+const EXAMPLES: { label: string; task: string }[] = [
+  { label: 'Tic-tac-toe game', task: 'Make a tic-tac-toe game in a single HTML file' },
+  { label: 'Study guide', task: 'Write a one-page study guide on photosynthesis with a short quiz' },
+  { label: 'Lisbon trip', task: 'Plan a 3-day trip to Lisbon on a student budget' },
+  { label: 'Personal website', task: 'Build a small personal website with an about page and a contact form' },
 ];
+
+/** The daemon refuses longer job descriptions; say so before it does. */
+const MAX_TASK = 20_000;
+const DRAFT_KEY = 'orchez-new-job';
 
 const BILLING: Record<ProviderInfo['billing'], string> = {
   'subscription-cli': 'Your subscription',
@@ -61,12 +66,14 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
   const result = test?.status === 'done' ? test : null;
   const ok = result ? result.ok : av.ok;
   const state = p.billing === 'subscription-cli' && av.state ? STATE[av.state] : null;
+  const tone = ok ? 'green' : result || av.state === 'signed-out' ? 'red' : '';
   return (
     <div className="provider-row">
-      <span className={`dot ${ok ? 'green' : result || av.state === 'signed-out' ? 'red' : ''}`} />
+      <span className={`dot ${tone}`} aria-hidden />
       <div className="provider-head">
         <span className="label">{p.label}</span>
-        <span className="pill">{BILLING[p.billing]}</span>
+        {/* subscription CLIs already name the plan in their label */}
+        {p.billing !== 'subscription-cli' && <span className="pill">{BILLING[p.billing]}</span>}
         {state && <span className={`pill ${state.tone}`}>{state.label}</span>}
         {p.experimental && (
           <span className="pill amber" title="Built from the vendor's docs and tested against a stand-in, not yet run for real">
@@ -75,10 +82,10 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
         )}
       </div>
       {p.testable ? (
-        <button className="btn test-btn" onClick={run} disabled={test?.status === 'testing'} title="Makes a free request to check the key and address">
+        <button className="btn sm test-btn" onClick={run} disabled={test?.status === 'testing'} title="Makes a free request to check the key and address">
           {test?.status === 'testing' ? (
             <>
-              <Spinner /> Testing
+              <Spinner label="Testing" /> Testing
             </>
           ) : result ? (
             'Test again'
@@ -87,14 +94,9 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
           )}
         </button>
       ) : !av.ok ? (
-        <button className="btn test-btn" onClick={recheck} disabled={checking} title="Look for it again after installing or signing in">
-          {checking ? (
-            <>
-              <Spinner /> Checking
-            </>
-          ) : (
-            'Check again'
-          )}
+        <button className="btn sm test-btn" onClick={recheck} disabled={checking} title="Look for it again after installing or signing in">
+          {checking ? <Spinner label="Checking" /> : <RefreshCw size={13} aria-hidden />}
+          {checking ? 'Checking' : 'Check again'}
         </button>
       ) : (
         <span />
@@ -104,15 +106,18 @@ function ProviderRow({ p, onRecheck }: { p: ProviderInfo; onRecheck: () => Promi
       </span>
       {!av.ok && av.setup && (
         <details className="setup">
-          <summary>How to set it up</summary>
+          <summary>
+            <ChevronDown size={14} aria-hidden className="chev" />
+            How to set it up
+          </summary>
           <ol>
             {av.setup.steps.map((s) => (
               <li key={s}>{withCode(s)}</li>
             ))}
           </ol>
           {av.setup.docsUrl && (
-            <a href={av.setup.docsUrl} target="_blank" rel="noreferrer">
-              Official setup guide
+            <a href={av.setup.docsUrl} target="_blank" rel="noreferrer" className="ext-link">
+              Official setup guide <ExternalLink size={12} aria-hidden />
             </a>
           )}
         </details>
@@ -147,7 +152,22 @@ export function NewJob({
   /** Reload the provider list, e.g. after the person installed a CLI or signed in. */
   onProvidersChanged: () => Promise<void>;
 }) {
-  const [task, setTask] = useState('');
+  // The description outlives the screen (J/K or a click on a run leaves it), for this tab's session.
+  const [task, setTask] = useState(() => {
+    try {
+      return sessionStorage.getItem(DRAFT_KEY) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  useEffect(() => {
+    try {
+      if (task) sessionStorage.setItem(DRAFT_KEY, task);
+      else sessionStorage.removeItem(DRAFT_KEY);
+    } catch {
+      // private mode: kept while the screen is open
+    }
+  }, [task]);
   const [shell, setShell] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const [providerId, setProviderId] = useState('');
@@ -167,6 +187,7 @@ export function NewJob({
   const needsModel = !!chosen && chosen.billing === 'api-key' && !chosen.defaultModel && !model.trim();
   const more = providers.filter((p) => !p.availability.ok || isDemo(p));
   const limitError = limitProblem(limits);
+  const tooLong = task.length > MAX_TASK;
 
   useEffect(() => {
     if (providerId) return;
@@ -174,8 +195,17 @@ export function NewJob({
     if (best) setProviderId(best.id);
   }, [providers, providerId]);
 
+  // The box grows with the text, up to a point, then scrolls.
+  useLayoutEffect(() => {
+    const el = box.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(Math.max(el.scrollHeight, 132), 420)}px`;
+  }, [task]);
+
+  const blocked = !task.trim() || !chosen || needsModel || !!limitError || tooLong;
   const submit = async () => {
-    if (!task.trim() || !chosen || needsModel || limitError) return;
+    if (blocked || busy) return;
     setBusy(true);
     setError(null);
     const settings: Partial<RunSettings> = {
@@ -186,15 +216,19 @@ export function NewJob({
       ...(shell ? { allowShell: true } : {}),
     };
     try {
-      onCreated(
-        await api.createRun({
-          task: task.trim(),
-          providerId,
-          model: showModel && model.trim() ? model.trim() : undefined,
-          teamSize: size ? Number(size) : undefined,
-          settings,
-        }),
-      );
+      const run = await api.createRun({
+        task: task.trim(),
+        providerId,
+        model: showModel && model.trim() ? model.trim() : undefined,
+        teamSize: size ? Number(size) : undefined,
+        settings,
+      });
+      try {
+        sessionStorage.removeItem(DRAFT_KEY);
+      } catch {
+        // nothing kept
+      }
+      onCreated(run);
     } catch (e) {
       setError((e as Error).message);
       setBusy(false);
@@ -210,26 +244,43 @@ export function NewJob({
           <span>Orchez</span>
         </div>
       </header>
-      <div className="pane">
-        <div className="compose-job">
-          <h2>Describe the job</h2>
-          <p className="lead">Orchez proposes a small team of AI agents with a job card each. You can change anything before it starts, and while it runs.</p>
-          <div className="card job-box">
+      <div className="pane new-pane">
+        {/* ⌘↵ proposes the team from any field of the job, not only the description */}
+        <div
+          className="compose-job"
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.defaultPrevented) {
+              e.preventDefault();
+              submit();
+            }
+          }}
+        >
+          <header className="compose-head">
+            <h1>New job</h1>
+            <p className="lead">Describe what you need. Orchez proposes a small team of AI agents, each with a job card you can change before it starts and while it runs.</p>
+          </header>
+          <div className={`job-box${tooLong ? ' invalid' : ''}`}>
             <textarea
               ref={box}
               autoFocus
               placeholder="What should the team work on?"
               value={task}
               onChange={(e) => setTask(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit();
-              }}
               aria-label="Job description"
+              aria-describedby={tooLong ? 'task-count' : undefined}
+              aria-invalid={tooLong || undefined}
             />
+            {task.length > MAX_TASK * 0.8 && (
+              <div id="task-count" className={`task-count${tooLong ? ' bad' : ''}`}>
+                {tooLong
+                  ? `Job descriptions can be up to ${MAX_TASK.toLocaleString('en')} characters. This one is ${task.length.toLocaleString('en')}.`
+                  : `${task.length.toLocaleString('en')} / ${MAX_TASK.toLocaleString('en')}`}
+              </div>
+            )}
             <div className="job-box-foot">
               <div className="foot-group grow">
                 <select
-                  className="select"
+                  className="select chip provider-pick"
                   value={chosen ? providerId : ''}
                   disabled={loading}
                   onChange={(e) => {
@@ -255,9 +306,11 @@ export function NewJob({
                     </optgroup>
                   )}
                 </select>
+                {/* The model field holds its place while the AI list loads, so nothing jumps. */}
+                {loading && <input className="input chip model-input" disabled placeholder="Model" aria-label="Model" />}
                 {showModel && (
                   <input
-                    className="input model-input"
+                    className="input chip model-input"
                     value={model}
                     onChange={(e) => setModel(e.target.value)}
                     placeholder={chosen.defaultModel ?? (chosen.billing === 'api-key' ? 'Model id (required)' : 'Model: default')}
@@ -267,108 +320,142 @@ export function NewJob({
                     autoComplete="off"
                   />
                 )}
-              </div>
-              <div className="foot-group end">
-                <select className="select" value={size} onChange={(e) => setSize(e.target.value)} aria-label="Team size">
-                  <option value="">Team size: let it decide</option>
+                <select className="select chip" value={size} onChange={(e) => setSize(e.target.value)} aria-label="Team size">
+                  <option value="">Team size: auto</option>
                   {[1, 2, 3, 4, 5, 6].map((n) => (
                     <option key={n} value={n}>
                       {n === 1 ? 'One agent' : `About ${n} agents`}
                     </option>
                   ))}
                 </select>
-                <button
-                  className="btn primary"
-                  disabled={!task.trim() || !chosen || needsModel || !!limitError || busy}
-                  onClick={submit}
-                  title={needsModel ? 'Type a model id first' : (limitError ?? undefined)}
-                >
-                  {busy ? <Spinner /> : null}
-                  Propose a team <kbd>⌘↵</kbd>
+              </div>
+              <div className="foot-group end">
+                <button className="btn primary" disabled={blocked || busy} onClick={submit} title={needsModel ? 'Type a model id first' : (limitError ?? undefined)}>
+                  {busy ? <Spinner label="Proposing a team" /> : null}
+                  Propose a team
+                  <Kbd keys={[MOD, '↵']} />
                 </button>
               </div>
             </div>
           </div>
-          <div className="job-limits">
-            <label className="limit">
-              <span>Turn budget</span>
-              <input
-                className="input"
-                type="number"
-                min={1}
-                max={1000}
-                value={limits.maxTurns}
-                onChange={(e) => setLimits({ ...limits, maxTurns: e.target.value })}
-                aria-describedby="turns-help"
-              />
-            </label>
-            <span id="turns-help" className="limit-help">
-              Each agent turn counts one. The run stops when the budget is used up, and you can give it more.
-            </span>
-          </div>
-          <details className="more-options">
-            <summary>More options</summary>
-            <div className="more-options-body">
+          <div className="job-options">
+            <div className="job-limits">
               <label className="limit">
-                <span>Agents working at once</span>
-                <input className="input" type="number" min={1} max={8} value={limits.parallel} onChange={(e) => setLimits({ ...limits, parallel: e.target.value })} />
+                <span>Turn budget</span>
+                <input
+                  className="input"
+                  type="number"
+                  min={1}
+                  max={1000}
+                  value={limits.maxTurns}
+                  onChange={(e) => setLimits({ ...limits, maxTurns: e.target.value })}
+                  aria-describedby="turns-help"
+                />
               </label>
-              <label className="limit">
-                <span>Fix rounds per task</span>
-                <input className="input" type="number" min={0} max={10} value={limits.maxFixCycles} onChange={(e) => setLimits({ ...limits, maxFixCycles: e.target.value })} />
-              </label>
-              <label className="shell-opt">
-                <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} />
-                <span>Checks run the work in a sandbox and open the page. Turn off to have reviews only read the files.</span>
-              </label>
-              {allowShell && (
-                <label className="shell-opt">
-                  <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
-                  <span>
-                    Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
-                  </span>
-                </label>
-              )}
+              <span id="turns-help" className="limit-help">
+                Turns for the whole team. The run pauses when they’re used up; you can add more.
+              </span>
             </div>
-          </details>
-          {limitError && <div className="notice limit-error">{limitError}</div>}
+            <details className="more-options">
+              <summary>
+                <ChevronDown size={14} aria-hidden className="chev" />
+                More options
+              </summary>
+              <div className="more-options-body">
+                <label className="limit">
+                  <span>Agents working at once</span>
+                  <input className="input" type="number" min={1} max={8} value={limits.parallel} onChange={(e) => setLimits({ ...limits, parallel: e.target.value })} />
+                </label>
+                <label className="limit">
+                  <span>Fix rounds per task</span>
+                  <input className="input" type="number" min={0} max={10} value={limits.maxFixCycles} onChange={(e) => setLimits({ ...limits, maxFixCycles: e.target.value })} />
+                </label>
+                <label className="check-opt">
+                  <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} />
+                  <span>Checks run the work in a sandbox and open the page. Turn off to have reviews only read the files.</span>
+                </label>
+                {allowShell && (
+                  <label className="check-opt shell-opt">
+                    <input type="checkbox" checked={shell} onChange={(e) => setShell(e.target.checked)} />
+                    <span>
+                      Let agents run commands. <strong>They can run any command on your computer, with your permissions.</strong>
+                    </span>
+                  </label>
+                )}
+              </div>
+            </details>
+          </div>
+          {limitError && (
+            <div className="notice red limit-error" role="alert">
+              {limitError}
+            </div>
+          )}
           {error && (
-            <div className="notice" style={{ marginTop: 12, color: 'var(--red)' }}>
+            <div className="notice red" role="alert">
               {error}
             </div>
           )}
-          <div className="examples">
-            {EXAMPLES.map((ex) => (
-              <button
-                key={ex}
-                onClick={() => {
-                  setTask(ex);
-                  // keep the keyboard in the box, so the ⌘↵ hint works right away
-                  box.current?.focus();
-                }}
-              >
-                {ex}
-              </button>
-            ))}
-          </div>
-          {providers.length > 0 && (
-            <div className="provider-list">
-              <div className="section-title">AI on this computer</div>
-              {providers
-                .filter((p) => !more.includes(p))
-                .map((p) => (
-                  <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+          <section className="examples" aria-labelledby="examples-title">
+            <h2 className="examples-title" id="examples-title">
+              Try an example
+            </h2>
+            <div className="example-row">
+              {EXAMPLES.map((ex) => (
+                <button
+                  key={ex.label}
+                  title={ex.task}
+                  type="button"
+                  className="example"
+                  onClick={() => {
+                    setTask(ex.task);
+                    // keep the keyboard in the box, so ⌘↵ works right away
+                    box.current?.focus();
+                  }}
+                >
+                  {ex.label}
+                </button>
+              ))}
+            </div>
+          </section>
+          <section className="provider-list" aria-labelledby="providers-title">
+            <h2 className="section-title" id="providers-title">
+              AI on this computer
+            </h2>
+            {loading ? (
+              <div className="provider-box" aria-hidden>
+                {[0, 1].map((i) => (
+                  <div key={i} className="provider-row skel">
+                    <Skeleton w={8} h={8} r={4} />
+                    <Skeleton w={i ? 160 : 210} h={12} />
+                  </div>
                 ))}
-              {more.length > 0 && (
-                <details className="more-ai" open={ready.length === 0}>
-                  <summary>More AI options ({more.length})</summary>
-                  {more.map((p) => (
+              </div>
+            ) : (
+              <div className="provider-box">
+                {providers
+                  .filter((p) => !more.includes(p))
+                  .map((p) => (
                     <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
                   ))}
-                </details>
-              )}
-            </div>
-          )}
+                {ready.length === 0 && (
+                  <div className="provider-none">
+                    <Zap size={14} aria-hidden /> No AI is set up yet. Pick one below and follow its steps; the demo works without any.
+                  </div>
+                )}
+                {more.length > 0 && (
+                  <details className="more-ai" open={ready.length === 0}>
+                    <summary>
+                      <ChevronDown size={14} aria-hidden className="chev" />
+                      More AI options ({more.length})
+                    </summary>
+                    {more.map((p) => (
+                      <ProviderRow key={p.id} p={p} onRecheck={onProvidersChanged} />
+                    ))}
+                  </details>
+                )}
+              </div>
+            )}
+          </section>
         </div>
       </div>
     </>

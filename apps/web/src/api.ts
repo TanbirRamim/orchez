@@ -67,6 +67,7 @@ export const api = {
   updateTask: (id: string, taskId: string, b: Partial<Pick<Task, 'status' | 'assignee' | 'reviewer' | 'title' | 'description'>>) =>
     call<Task>('PATCH', `/api/runs/${id}/tasks/${taskId}`, b),
   message: (id: string, b: { to: string; body: string }) => call<Message>('POST', `/api/runs/${id}/messages`, b),
+  answer: (id: string, taskId: string, body: string) => call<Task>('POST', `/api/runs/${id}/tasks/${taskId}/answer`, { body }),
   deleteRun: (id: string) => call<{ ok: true; folderRemoved: boolean }>('DELETE', `/api/runs/${id}`),
   openResult: (id: string) => call<{ ok: true; path: string }>('POST', `/api/runs/${id}/open`),
   resultFiles: (id: string) => call<ResultFile[]>('GET', `/api/runs/${id}/files`),
@@ -103,6 +104,8 @@ export interface RunCheckReport {
 export interface ResultFile {
   path: string;
   size: number;
+  /** Last change, in ms. */
+  mtime?: number;
 }
 
 export interface ResultFilePreview extends ResultFile {

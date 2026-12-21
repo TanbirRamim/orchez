@@ -1,12 +1,20 @@
 import { useEffect, useState } from 'react';
+import { ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
 import { api, type CheckedTask, type ResultFile, type ResultFilePreview, type RunCheckReport } from './api.ts';
-import { Avatar, Spinner } from './ui.tsx';
+import type { Toast } from './hooks.ts';
+import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
 
 const SHOWN = 300;
 
 function size(n: number) {
   return n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function FileIcon({ path }: { path: string }) {
+  if (/\.(md|txt|rst)$/i.test(path)) return <FileText size={14} aria-hidden />;
+  if (/\.(html?|css|js|mjs|ts|tsx|jsx|py|rb|go|rs|java|json|ya?ml|toml|sh|c|cpp|h)$/i.test(path)) return <FileCode size={14} aria-hidden />;
+  return <File size={14} aria-hidden />;
 }
 
 const METHOD: Record<CheckedTask['method'], string> = {
@@ -17,19 +25,7 @@ const METHOD: Record<CheckedTask['method'], string> = {
 };
 
 /** The merged result: how it was checked, what the team asks, where it is, and its files. */
-export function ResultView({
-  run,
-  agents,
-  lastSeq,
-  toast,
-  onOpen,
-}: {
-  run: Run;
-  agents: Agent[];
-  lastSeq: number;
-  toast: (m: string) => void;
-  onOpen: () => void;
-}) {
+export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; agents: Agent[]; lastSeq: number; toast: Toast; onOpen: () => void }) {
   const [files, setFiles] = useState<ResultFile[] | null>(null);
   const [report, setReport] = useState<RunCheckReport | null>(null);
   const [selected, setSelected] = useState<string | null>(null);
@@ -44,7 +40,7 @@ export function ResultView({
     const t = window.setTimeout(() => {
       api.resultFiles(run.id).then(
         (f) => live && setFiles(f),
-        (e: Error) => live && toast(e.message),
+        (e: Error) => live && toast(e.message, 'error'),
       );
       api.report(run.id).then(
         (r) => live && setReport(r),
@@ -57,17 +53,26 @@ export function ResultView({
     };
   }, [run.id, run.status, lastSeq, toast]);
 
+  // A new file shows the spinner, not the last file's contents under its name.
+  useEffect(() => setPreview(null), [selected]);
+  // The open file is fetched again only when the list says it changed (size or time),
+  // not on every burst of events while the team works.
+  const listed = selected ? files?.find((f) => f.path === selected) : undefined;
+  const version = listed ? `${listed.size}:${listed.mtime ?? ''}` : 'gone';
   useEffect(() => {
-    if (!selected) return setPreview(null);
+    if (!selected) return;
     let live = true;
-    api.resultFile(run.id, selected).then(
-      (p) => live && setPreview(p),
-      (e: Error) => live && setPreview({ path: selected, size: 0, text: null, reason: e.message }),
-    );
+    const t = window.setTimeout(() => {
+      api.resultFile(run.id, selected).then(
+        (p) => live && setPreview(p),
+        (e: Error) => live && setPreview({ path: selected, size: 0, text: null, reason: e.message }),
+      );
+    }, 150);
     return () => {
       live = false;
+      window.clearTimeout(t);
     };
-  }, [run.id, selected, lastSeq]);
+  }, [run.id, selected, version]);
 
   // The tab opens before the request, so the browser doesn't treat it as an unasked pop-up.
   const openPage = async () => {
@@ -83,69 +88,126 @@ export function ResultView({
       }
     } catch (e) {
       tab?.close();
-      toast((e as Error).message);
+      toast((e as Error).message, 'error');
     } finally {
       setOpening(false);
     }
   };
 
-  if (run.status === 'planning') return <div className="empty">The result appears here once the team starts working.</div>;
+  const copy = (text: string, what: string) =>
+    navigator.clipboard.writeText(text).then(
+      () => toast(`${what} copied`),
+      () => toast(`Could not copy the ${what.toLowerCase()}`, 'error'),
+    );
+
+  if (run.status === 'planning')
+    return (
+      <EmptyState icon={<FolderOpen size={20} strokeWidth={1.75} />} title="Nothing to show yet">
+        The result appears here once the team starts working.
+      </EmptyState>
+    );
 
   return (
     <div className="result">
+      <h2 className="visually-hidden">Result</h2>
       <div className="result-head">
         <div className="result-where">
-          <div className="section-title" style={{ margin: 0 }}>
-            The team's work is saved in
+          <div className="path-row">
+            <code className="result-path" title={path}>
+              <bdi>{path}</bdi>
+            </code>
+            <Tip label="Copy path">
+              <button type="button" className="icon-btn sm" aria-label="Copy the folder path" onClick={() => copy(path, 'Folder path')}>
+                <Copy size={13} aria-hidden />
+              </button>
+            </Tip>
           </div>
-          <code className="inline result-path" title={path}>
-            {path}
-          </code>
         </div>
-        {report?.page && (
-          <button className="btn primary" onClick={openPage} disabled={opening} title={`Opens ${report.page} from this computer, read-only`}>
-            Open the page
+        <div className="result-actions">
+          <button className={`btn${report?.page ? '' : ' primary'}`} onClick={onOpen}>
+            <FolderOpen size={14} aria-hidden /> Open result folder
           </button>
-        )}
-        <button className={`btn${report?.page ? '' : ' primary'}`} onClick={onOpen}>
-          Open result folder
-        </button>
+          {report?.page && (
+            <button className="btn primary" onClick={openPage} disabled={opening} title={`Opens ${report.page} from this computer, read-only`}>
+              {opening ? <Spinner label="Opening" /> : <ExternalLink size={14} aria-hidden />} Open the page
+            </button>
+          )}
+        </div>
       </div>
       {report && <CheckCard run={run} agents={agents} report={report} />}
       {files === null ? (
-        <div className="empty">
-          <Spinner />
+        <div className="files" aria-hidden>
+          <div className="file-list">
+            {[64, 48, 72, 40].map((w, i) => (
+              <div key={i} className="file-skel">
+                <Skeleton w={14} h={14} r={3} />
+                <Skeleton w={`${w}%`} h={10} />
+              </div>
+            ))}
+          </div>
+          <div className="file-preview" />
         </div>
       ) : files.length === 0 ? (
-        <div className="empty">No files yet.</div>
+        <EmptyState icon={<File size={20} strokeWidth={1.75} />} title="No files yet">
+          Files show up here as the team merges its work.
+        </EmptyState>
       ) : (
-        <div className="result-body">
-          <ul className="file-list" aria-label="Files in the result">
-            {files.slice(0, SHOWN).map((f) => (
-              <li key={f.path}>
-                <button className={f.path === selected ? 'on' : ''} onClick={() => setSelected(f.path === selected ? null : f.path)}>
-                  <span className="file-name">{f.path}</span>
-                  <span className="file-size">{size(f.size)}</span>
-                </button>
-              </li>
-            ))}
-            {files.length > SHOWN && <li className="file-more">and {files.length - SHOWN} more. Open the folder to see everything.</li>}
-          </ul>
+        <div className="files">
+          <div className="files-col">
+            <div className="files-head">
+              <span>Files</span>
+              <span className="n">{files.length}</span>
+            </div>
+            <ul className="file-list" aria-label="Files in the result">
+              {files.slice(0, SHOWN).map((f) => (
+                <li key={f.path}>
+                  <button className={f.path === selected ? 'on' : ''} aria-pressed={f.path === selected} onClick={() => setSelected(f.path === selected ? null : f.path)}>
+                    <FileIcon path={f.path} />
+                    <span className="file-name">{f.path}</span>
+                    <span className="file-size">{size(f.size)}</span>
+                  </button>
+                </li>
+              ))}
+              {files.length > SHOWN && <li className="file-more">and {files.length - SHOWN} more. Open the folder to see everything.</li>}
+            </ul>
+          </div>
           <div className="file-preview" aria-live="polite">
             {!selected ? (
-              <div className="empty">Pick a file to preview it.</div>
+              <div className="preview-empty">Pick a file to preview it.</div>
             ) : !preview ? (
-              <div className="empty">
+              <div className="preview-empty">
                 <Spinner />
               </div>
             ) : preview.text === null ? (
-              <div className="empty">
+              <div className="preview-empty">
                 {preview.path}: {preview.reason ?? 'no preview'}.
               </div>
             ) : (
               <>
-                <div className="file-preview-head">{preview.path}</div>
-                <pre>{preview.text}</pre>
+                <div className="file-preview-head">
+                  <span className="preview-id">
+                    <FileIcon path={preview.path} />
+                    <span className="mono">{preview.path}</span>
+                    <span className="file-size">{size(preview.size)}</span>
+                  </span>
+                  <span className="preview-label">Contents</span>
+                  <span className="spacer" />
+                  <Tip label="Copy contents">
+                    <button type="button" className="icon-btn sm" aria-label="Copy the file's contents" onClick={() => copy(preview.text ?? '', 'Contents')}>
+                      <Copy size={13} aria-hidden />
+                    </button>
+                  </Tip>
+                </div>
+                <pre tabIndex={0} aria-label={`Contents of ${preview.path}`} className="numbered">
+                  <code>
+                    {preview.text.split('\n').map((line, i) => (
+                      <span className="ln" key={i}>
+                        {line}
+                        {'\n'}
+                      </span>
+                    ))}
+                  </code>
+                </pre>
               </>
             )}
           </div>
@@ -164,35 +226,51 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
   if (!done && !report.verified.length && !report.requests.length) return null;
   const agent = (id: string | null) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
   const notTested = done && !report.tested;
+  const partly = done && !notTested && report.notVerified.length > 0;
+  const tone = notTested || partly ? 'warn' : 'ok';
   return (
-    <section className={`checks${notTested ? ' warn' : ''}`} aria-label="How the work was checked">
-      {done && (
-        <div className="checks-head">
-          <strong>{notTested ? 'Done, not tested' : report.notVerified.length ? 'Partly tested' : 'Tested'}</strong>
-          <span>
-            {notTested
-              ? report.abilities?.checksRunCode === 'none' && !report.abilities.pageCheck
-                ? 'The checks in this run could only read the files. Try the result yourself before you rely on it.'
-                : 'Nobody ran the work or opened the page. Try it yourself before you rely on it.'
-              : report.notVerified.length
-                ? 'Some work was run or opened; the rest was only read.'
-                : 'Every task was run or opened by a check.'}
-          </span>
-        </div>
-      )}
-      {report.verified.length > 0 && (
-        <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />
-      )}
-      {done && report.notVerified.length > 0 && (
-        <CheckList title="Not run or opened" tone="" items={report.notVerified} agent={agent} />
+    <section className={`checks ${done ? tone : ''}`} aria-label="How the work was checked">
+      {done ? (
+        // The verdict is one line; what was run or only read opens on demand. Not-tested results open by default.
+        <details className="checks-details" open={tone === 'warn' && report.verified.length + report.notVerified.length <= 3}>
+          <summary className="checks-head">
+            {tone === 'ok' ? <CircleCheck size={16} className="checks-icon" aria-hidden /> : <TriangleExclamationPoint size={16} className="checks-icon" aria-hidden />}
+            <strong>{notTested ? 'Done, not tested' : partly ? 'Partly tested' : 'Tested'}</strong>
+            <span className="checks-sum">
+              {notTested
+                ? report.abilities?.checksRunCode === 'none' && !report.abilities.pageCheck
+                  ? 'The checks could only read the files. Try the result yourself before you rely on it.'
+                  : 'Nobody ran the work or opened the page. Try it yourself before you rely on it.'
+                : partly
+                  ? 'Some work was run or opened; the rest was only read.'
+                  : 'Every task was run or opened by a check.'}
+            </span>
+            <span className="checks-count">
+              {report.verified.length + report.notVerified.length} task{report.verified.length + report.notVerified.length === 1 ? '' : 's'}
+            </span>
+            <ChevronDown size={14} className="chev" aria-hidden />
+          </summary>
+          <div className="checks-body">
+            {report.verified.length > 0 && <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />}
+            {report.notVerified.length > 0 && <CheckList title="Not run or opened" tone="" items={report.notVerified} agent={agent} />}
+          </div>
+        </details>
+      ) : (
+        report.verified.length > 0 && (
+          <div className="checks-body">
+            <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />
+          </div>
+        )
       )}
       {report.requests.length > 0 && (
-        <div className="checks-group">
-          <div className="checks-title">The team asks you</div>
+        <div className="checks-group asks-group">
+          <h3 className="checks-title">
+            <MessageSquare size={13} aria-hidden /> The team asks you
+          </h3>
           <ul className="asks">
             {report.requests.map((r, i) => (
               <li key={i}>
-                <Avatar agent={agent(r.from) ?? { id: r.from, name: r.from }} />
+                <Avatar agent={agent(r.from) ?? { id: r.from, name: r.from }} size="sm" />
                 <div>
                   <span className="asks-who">{agent(r.from)?.name ?? r.from}</span>
                   {r.taskId && <span className="asks-task">{r.taskId}</span>}
@@ -207,20 +285,10 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
   );
 }
 
-function CheckList({
-  title,
-  tone,
-  items,
-  agent,
-}: {
-  title: string;
-  tone: string;
-  items: CheckedTask[];
-  agent: (id: string | null) => Agent | null;
-}) {
+function CheckList({ title, tone, items, agent }: { title: string; tone: string; items: CheckedTask[]; agent: (id: string | null) => Agent | null }) {
   return (
     <div className="checks-group">
-      <div className="checks-title">{title}</div>
+      <h3 className="checks-title">{title}</h3>
       <ul className="check-list">
         {items.map((t) => (
           <li key={t.taskId}>

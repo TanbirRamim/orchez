@@ -171,7 +171,7 @@ const agent = (id: string, status: Agent['status'] = 'idle'): Agent => ({
   id, runId: 'r', name: id, role: '', prompt: '', providerId: null, model: null, status, position: 0, rev: 1, turns: 0, inboxCursor: 0, currentTaskId: null,
 });
 const task = (id: string, assignee: string | null, status: Task['status'], extra: Partial<Task> = {}): Task => ({
-  id, runId: 'r', title: id, description: '', kind: 'work', assignee, reviewer: null, status, dependsOn: [], attempts: 0, note: null, createdBy: 'planner', position: 0, updatedAt: 0, ...extra,
+  id, runId: 'r', title: id, description: '', kind: 'work', assignee, reviewer: null, status, dependsOn: [], attempts: 0, note: null, question: null, answers: [], createdBy: 'planner', position: 0, updatedAt: 0, ...extra,
 });
 
 test('scheduler: review before fix before new work; dependencies respected; busy agents skipped', () => {

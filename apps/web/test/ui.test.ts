@@ -4,7 +4,7 @@
  *
  * Skipped (with a message) when Chrome is not installed; set ORCHEZ_CHROME to its path.
  */
-import { test, before, after } from 'node:test';
+import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -70,6 +70,14 @@ class Page {
     );
     await this.clickAt(box.x, box.y);
   }
+  /** Press a key the way a keyboard would. `mods`: 1 Alt, 2 Ctrl, 4 Meta, 8 Shift. */
+  async press(key: string, mods = 0) {
+    const code = key.length === 1 ? (/[a-z]/i.test(key) ? `Key${key.toUpperCase()}` : key === '?' ? 'Slash' : /\d/.test(key) ? `Digit${key}` : '') : key;
+    const vk = key === 'Escape' ? 27 : key === 'Enter' ? 13 : key === 'Tab' ? 9 : key === 'ArrowDown' ? 40 : key === 'ArrowUp' ? 38 : key === 'ArrowRight' ? 39 : key === 'ArrowLeft' ? 37 : key === '?' ? 191 : key.toUpperCase().charCodeAt(0);
+    const text = key.length === 1 && !(mods & 6) ? key : undefined;
+    await this.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key, code, windowsVirtualKeyCode: vk, modifiers: mods, text });
+    await this.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode: vk, modifiers: mods });
+  }
   async clickAt(x: number, y: number) {
     for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) {
       await this.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1 });
@@ -110,6 +118,8 @@ let daemon: DaemonHandle;
 let models: Server;
 let chrome: ChildProcess;
 let page: Page;
+/** Fails its first call: a run planned with it fails. Set `broken.calls = 0` to fail the next one. */
+const broken = new MockProvider({ id: 'broken', latencyMs: 0, failOnCalls: [1] });
 let home: string;
 let profile: string;
 const opened: string[] = [];
@@ -135,7 +145,7 @@ before(async () => {
     providers: new ProviderRegistry([
       new MockProvider({ latencyMs: 0 }),
       new MockProvider({ id: 'slow', latencyMs: 4000 }),
-      new MockProvider({ id: 'broken', latencyMs: 0, failOnCalls: [1] }),
+      broken,
       fakeCli('fake-ready', 'Claude Code (your subscription)', { ok: true, state: 'ready', detail: 'Signed in with subscription (max)' }),
       fakeCli('fake-signed-out', 'Codex (your ChatGPT plan)', { ok: false, state: 'signed-out', detail: 'Codex CLI is installed but not signed in.', setup }),
       fakeCli('fake-missing', 'Antigravity (your Google AI plan)', { ok: false, state: 'not-installed', detail: 'Antigravity CLI is not installed.', setup }),
@@ -541,9 +551,636 @@ test('a run whose planning failed shows the reason and a "Plan again" button tha
   const run = daemon.engine.store.listRuns().find((r) => r.providerId === 'broken')!;
   assert.equal(run.status, 'failed');
   await page.goto(`${base()}/#/run/${run.id}`);
-  await page.until(`document.querySelector('.status-note')?.textContent.includes('Planning failed: mock failure on call 1')`, 'the planning error');
+  // The reason sits in the note itself, where it can wrap, not cut off in the one-line status strip.
+  await page.until(`document.querySelector('.failed-note .failed-reason')?.textContent.includes('Planning failed: mock failure on call 1')`, 'the planning error in the note');
+  assert.equal(await page.eval(`getComputedStyle(document.querySelector('.failed-reason')).whiteSpace`), 'pre-wrap');
+  assert.equal(await page.eval(`document.querySelector('.status-note').textContent.trim()`), '', 'the status strip does not repeat it');
   await page.shot('planning-failed');
   await page.click('Plan again');
   await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the new team');
   assert.equal(daemon.engine.store.getAgents(run.id).length, 2);
+});
+
+test('a run that does not exist says so in a page heading and offers a new job', { skip }, async () => {
+  await page.goto(`${base()}/#/run/rdoesnotexist`);
+  await page.until(`document.querySelector('h1')?.textContent === 'This run doesn’t exist'`, 'the missing-run heading');
+  assert.ok(await page.eval<boolean>(`!![...document.querySelectorAll('a')].find((a) => a.textContent === 'Start a new job' && a.getAttribute('href') === '#/new')`));
+});
+
+test('a run that fails to load (not a 404) can be loaded again without reloading the page', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/new`);
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'the new-job screen');
+  await page.eval(`window.__f = window.fetch; window.fetch = (u, o) => String(u).endsWith('/api/runs/${run.id}') && (o?.method ?? 'GET') === 'GET' ? Promise.resolve(new Response(JSON.stringify({ error: 'Database is busy.' }), { status: 500, headers: { 'content-type': 'application/json' } })) : window.__f(u, o)`);
+  await page.eval(`location.hash = '#/run/${run.id}'`);
+  await page.until(`document.querySelector('h1')?.textContent === 'Couldn’t load this run'`, 'the load error');
+  await page.eval(`window.fetch = window.__f`);
+  await page.click('Try again');
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the run, loaded on retry');
+});
+
+/* ------------------------------------------------- keyboard, palette, dialogs, phones */
+
+const MOD = process.platform === 'darwin' ? 4 : 2;
+
+test('⌘K opens the command menu: it lists commands, filters as you type, runs one with Enter and gives focus back', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!![...document.querySelectorAll('button')].find((b) => b.textContent === 'Start the team')`, 'the run screen');
+  await page.eval(`document.querySelector('#tab-board').focus()`);
+  await page.press('k', MOD);
+  await page.until(`document.querySelector('dialog.palette')?.open && document.activeElement === document.querySelector('.palette input')`, 'the palette, with focus in its field');
+  const listed = await page.eval<string[]>(`[...document.querySelectorAll('.palette [role=option] .palette-label')].map((e) => e.textContent)`);
+  for (const want of ['Start the team', 'New job', 'Show the board', 'Add a task', 'Theme: dark']) assert.ok(listed.includes(want), `"${want}" in the palette`);
+  // the field is a combobox pointing at the active option
+  assert.equal(await page.eval(`document.querySelector('.palette input').getAttribute('role')`), 'combobox');
+  for (const ch of 'shw rsult') await page.press(ch);
+  await page.until(`document.querySelector('.palette [aria-selected=true] .palette-label')?.textContent === 'Show the result'`, 'a fuzzy match on top');
+  await page.press('Enter');
+  await page.until(`!document.querySelector('dialog.palette') && document.querySelector('#tab-result')?.getAttribute('aria-selected') === 'true'`, 'the command to run and the palette to close');
+  await page.until(`document.activeElement?.id === 'tab-board' || document.activeElement?.closest('.main')`, 'focus back in the page');
+  // Escape closes it without running anything
+  await page.press('k', MOD);
+  await page.until(`!!document.querySelector('dialog.palette')?.open`, 'the palette again');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.palette')`, 'Escape to close the palette');
+});
+
+test('single-key shortcuts switch tabs and screens, open the shortcut sheet, and stay quiet while typing', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-team')`, 'the run tabs');
+  await page.eval(`document.activeElement?.blur()`);
+  await page.press('2');
+  await page.until(`document.querySelector('#tab-board').getAttribute('aria-selected') === 'true'`, '2 to show the board');
+  await page.press('3');
+  await page.until(`document.querySelector('#tab-result').getAttribute('aria-selected') === 'true'`, '3 to show the result');
+  await page.press('1');
+  await page.until(`document.querySelector('#tab-team').getAttribute('aria-selected') === 'true'`, '1 to show the team');
+  // ? opens the sheet, which lists the keys in readable text
+  await page.press('?', 8);
+  await page.until(`!!document.querySelector('dialog.shortcuts')?.open`, 'the shortcut sheet');
+  const rows = await page.eval<string[]>(`[...document.querySelectorAll('.shortcut-row')].map((r) => r.querySelector('dt').textContent + '=' + r.querySelector('dd').textContent)`);
+  assert.ok(rows.includes('Show the board=2'), rows.join(', '));
+  assert.ok(rows.some((r) => r.startsWith('New job=')), 'New job is listed');
+  // keys don't leak through an open dialog
+  await page.press('3');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.shortcuts')`, 'Escape to close the sheet');
+  // typing in the message box doesn't fire shortcuts
+  await page.eval(`document.querySelector('.composer-input').focus()`);
+  await page.press('2');
+  await page.press('c');
+  assert.equal(await page.eval(`document.querySelector('.composer-input').value`), '2c');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true');
+  // nor while a dropdown menu is open: the keys belong to the menu then
+  await page.eval(`document.activeElement.blur(); document.querySelector('[aria-label="More actions"]').click()`);
+  await page.until(`document.activeElement?.getAttribute('role')?.startsWith('menuitem')`, 'the More actions menu, focus on its first item');
+  await page.press('2');
+  await page.press('c');
+  assert.equal(await page.eval(`document.querySelector('#tab-team').getAttribute('aria-selected')`), 'true', 'a tab key leaked through the open menu');
+  assert.ok(await page.eval<boolean>(`location.hash.startsWith('#/run/')`), 'C leaked through the open menu');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('[role=menu]')`, 'the menu to close');
+  // C opens a new job
+  await page.eval(`document.activeElement.blur()`);
+  await page.press('c');
+  await page.until(`location.hash === '#/new' && !!document.querySelector('[aria-label="Job description"]')`, 'C to open a new job');
+});
+
+test('dialogs are modal: focus moves in, Tab stays inside, Escape closes and focus returns to the button', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-board')`, 'the run tabs');
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.click('Add task');
+  await page.until(`document.querySelector('dialog.form-dialog')?.open && document.activeElement?.id === 't-title'`, 'the dialog with focus in its first field');
+  assert.equal(await page.eval(`document.querySelector('dialog.form-dialog').getAttribute('aria-labelledby')`), 'add-task-title');
+  // the page behind is inert: Tab cycles through the dialog's own controls only
+  for (let i = 0; i < 12; i++) {
+    await page.press('Tab');
+    assert.ok(await page.eval<boolean>(`!!document.activeElement?.closest('dialog') || document.activeElement === document.body`), 'focus left the dialog');
+  }
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.form-dialog')`, 'Escape to close the dialog');
+  await page.until(`document.activeElement?.textContent?.trim() === 'Add task'`, 'focus back on Add task');
+  // the job card sheet: unsaved edits make Escape ask first
+  await page.eval(`document.querySelector('#tab-team').click()`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').focus(); document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  await page.eval(setField('#card-name', 'Renamed Agent'));
+  await page.press('Escape');
+  await page.until(`[...document.querySelectorAll('dialog.drawer button')].some((b) => b.textContent === 'Click again to discard')`, 'a discard confirmation');
+  assert.ok(await page.eval(`!!document.querySelector('dialog.drawer')?.open`), 'one Escape does not drop the edits');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the second Escape to close');
+  await page.until(`document.activeElement?.classList.contains('stretch')`, 'focus back on the agent card');
+});
+
+/** True when the dialog's error is on screen and on top: a toast behind a modal would fail this. */
+const errorVisibleIn = (dialog: string, text: string) =>
+  `(() => { const e = document.querySelector('${dialog} [role=alert]'); if (!e || !e.textContent.includes(${JSON.stringify(text)})) return false;
+    const r = e.getBoundingClientRect(); const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!hit && e.contains(hit); })()`;
+
+test('a save that fails inside a dialog shows the error in the dialog and keeps what was typed', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  // job card: someone else saves first, so this save is a conflict
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  const agent = daemon.engine.store.getAgents(run.id)[0];
+  await daemon.engine.updateAgent(run.id, agent.id, { role: 'Changed elsewhere' });
+  await page.eval(setField('#card-name', 'Renamed Agent'));
+  await page.eval(`[...document.querySelectorAll('dialog.drawer button')].find((b) => b.textContent.startsWith('Save changes')).click()`);
+  await page.until(errorVisibleIn('dialog.drawer', 'changed elsewhere'), 'the conflict message inside the job card');
+  assert.equal(await page.eval(`document.querySelector('#card-name').value`), 'Renamed Agent', 'the edit is kept');
+  assert.ok(await page.eval(`!![...document.querySelectorAll('dialog.drawer button')].find((b) => b.textContent.startsWith('Save changes') && !b.disabled)`), 'Save works again');
+  await page.press('Escape');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close');
+  // add task: the daemon refuses
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.click('Add task');
+  await page.until(`document.querySelector('dialog.form-dialog')?.open`, 'the add-task dialog');
+  await page.eval(`window.__f = window.fetch; window.fetch = (u, o) => /\\/tasks$/.test(String(u)) && o?.method === 'POST' ? Promise.resolve(new Response(JSON.stringify({ error: 'The board is locked.' }), { status: 500, headers: { 'content-type': 'application/json' } })) : window.__f(u, o)`);
+  await page.eval(setField('#t-title', 'Add sound'));
+  await page.click('Add task', `document.querySelector('dialog.form-dialog')`);
+  await page.until(errorVisibleIn('dialog.form-dialog', 'The board is locked.'), 'the error inside the add-task dialog');
+  assert.equal(await page.eval(`document.querySelector('#t-title').value`), 'Add sound');
+  // typing again clears the old error
+  await page.eval(setField('#t-title', 'Add sounds'));
+  await page.until(`!document.querySelector('dialog.form-dialog [role=alert]')`, 'the error to clear on edit');
+  await page.eval(`window.fetch = window.__f`);
+  await page.press('Escape');
+});
+
+test('the theme can be set to light or dark and is remembered', { skip }, async () => {
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('Dark');
+  await page.until(`document.documentElement.dataset.theme === 'dark' && localStorage.getItem('orchez-theme') === 'dark'`, 'dark theme');
+  await page.send('Page.reload');
+  await page.until(`document.readyState === 'complete' && document.documentElement.dataset.theme === 'dark'`, 'dark theme after a reload');
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('Light');
+  await page.until(`document.documentElement.dataset.theme === 'light'`, 'light theme');
+  await page.eval(`document.querySelector('[aria-label="Theme"]').click()`);
+  await page.click('System');
+  await page.until(`localStorage.getItem('orchez-theme') === null`, 'back to the system theme');
+});
+
+test('at 390px a run works on a phone: tabs include Activity, the board is a list, the job card is a bottom sheet', { skip }, async () => {
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  try {
+    const run = await draftRun('mock', 4);
+    await page.goto(`${base()}/#/run/${run.id}`);
+    await page.until(`!!document.querySelector('#tab-activity')`, 'an Activity tab on a phone');
+    assert.ok(await page.eval<boolean>(`document.documentElement.scrollWidth <= innerWidth`), 'no sideways page scroll');
+    // header items stay on screen and don't overlap
+    const head = await page.eval<{ overlaps: string[]; outside: string[] }>(layoutCheck('.topbar > *', '.topbar'));
+    assert.deepEqual([...head.overlaps, ...head.outside], [], 'header items overlap at 390px');
+    // the activity is a tab, with the message box
+    await page.click('Activity');
+    await page.until(`!!document.querySelector('.feed-pane.as-tab .composer-input')`, 'the feed as a tab, with the composer');
+    // the board: a grouped list, one status under the other, nothing to scroll sideways
+    await page.click('Board0/4');
+    const board = await page.until<{ scrolls: boolean; focusable: boolean; colWidth: number; stacked: boolean }>(
+      `(() => { const b = document.querySelector('.board'); if (!b) return null; const cols = [...b.querySelectorAll('.board-col')].map((c) => c.getBoundingClientRect()).filter((r) => r.height > 0); return { scrolls: b.scrollWidth > b.clientWidth + 1, focusable: b.tabIndex === 0, colWidth: cols[0].width, stacked: cols.every((c, i) => i === 0 || c.top >= cols[i - 1].bottom - 1) }; })()`,
+      'the board',
+    );
+    assert.ok(!board.scrolls && board.focusable && board.stacked, `the board is a stacked list that takes keyboard focus (${JSON.stringify(board)})`);
+    assert.ok(board.colWidth > 320, `a group is the full width (${board.colWidth})`);
+    // the job card opens as a bottom sheet that fills the width
+    await page.click('Team4');
+    await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+    const sheet = await page.until<{ left: number; right: number; bottom: number }>(
+      `(() => { const d = document.querySelector('dialog.drawer'); if (!d?.open) return null; const r = d.getBoundingClientRect(); return { left: r.left, right: r.right, bottom: r.bottom }; })()`,
+      'the job card sheet',
+    );
+    await sleep(300);
+    assert.ok(sheet.left <= 1 && sheet.right >= 389 && Math.abs(sheet.bottom - 844) <= 2, `bottom sheet edge to edge (${JSON.stringify(sheet)})`);
+    await page.press('Escape');
+    await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close');
+    await page.shot('phone-run');
+  } finally {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
+});
+
+/* ------------------------------------------------- failures and the queued fixes */
+
+interface Fault {
+  method: string;
+  /** A regular expression for the request's path. */
+  path: string;
+  status?: number;
+  error?: string;
+  /** As if the daemon were gone: the request never reaches it. */
+  down?: boolean;
+  /** Wait until unfault() lets it through, as a slow daemon would. */
+  hold?: boolean;
+}
+
+/** Page code that answers some requests with a failure, holds or drops others, and counts every request. */
+const faultScript = (rules: Fault[]) => `(() => {
+  if (!window.__realFetch) window.__realFetch = window.fetch;
+  const rules = ${JSON.stringify(rules)};
+  window.__calls = [];
+  window.__held = [];
+  window.fetch = (u, o = {}) => {
+    const method = (o.method ?? 'GET').toUpperCase();
+    const path = new URL(String(u), location.href).pathname;
+    window.__calls.push(method + ' ' + path);
+    const r = rules.find((r) => (r.method === '*' || r.method === method) && new RegExp(r.path).test(path));
+    if (!r) return window.__realFetch(u, o);
+    if (r.down) return Promise.reject(new TypeError('Failed to fetch'));
+    if (r.hold) return new Promise((res, rej) => window.__held.push(() => window.__realFetch(u, o).then(res, rej)));
+    return Promise.resolve(new Response(JSON.stringify({ error: r.error ?? 'Something went wrong.' }), { status: r.status ?? 500, headers: { 'content-type': 'application/json' } }));
+  };
+  return true;
+})()`;
+const fault = (rules: Fault[]) => page.eval(faultScript(rules));
+const unfault = () => page.eval(`(() => { (window.__held ?? []).splice(0).forEach((go) => go()); if (window.__realFetch) window.fetch = window.__realFetch; return true; })()`);
+// A test that fails half-way must not leave the next one talking to a broken daemon.
+afterEach(async () => {
+  if (page) await unfault().catch(() => undefined);
+});
+const calls = (re: string) => page.eval<number>(`(window.__calls ?? []).filter((c) => new RegExp(${JSON.stringify(re)}).test(c)).length`);
+/** Wait for something on the daemon's side (the page has its own `page.until`). */
+async function until(check: () => boolean, what: string, ms = 8000) {
+  const end = Date.now() + ms;
+  while (!check()) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await sleep(50);
+  }
+}
+const toastSays = (text: string) => `[...document.querySelectorAll('.toast-msg')].some((t) => t.textContent.includes(${JSON.stringify(text)}))`;
+const enabledButton = (text: string) => `!![...document.querySelectorAll('button')].find((b) => b.textContent.trim() === ${JSON.stringify(text)} && !b.disabled)`;
+const menuItem = (text: string) => `[...document.querySelectorAll('[role^=menuitem]')].find((b) => b.textContent.includes(${JSON.stringify(text)}))`;
+
+test('offline, the page asks the daemon once every few seconds, not twice, and comes back by itself', { skip }, async () => {
+  await page.goto(`${base()}/#/new`);
+  const { identifier } = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: faultScript([{ method: 'GET', path: '^/api/runs$', down: true }]) });
+  let n = 0;
+  try {
+    await page.send('Page.reload');
+    await page.until(`document.querySelector('.offline h1')?.textContent === "Orchez isn't running"`, 'the offline screen');
+    await page.eval(`window.__calls.length = 0`);
+    await sleep(6500);
+    n = await calls('^GET /api/runs$');
+  } finally {
+    await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    await unfault();
+  }
+  await page.until(`!!document.querySelector('.app')`, 'the app, once the daemon answers', 8000);
+  assert.ok(n >= 1 && n <= 2, `${n} checks in 6.5 seconds: one timer, every 3 to 4 seconds`);
+});
+
+test('the open file preview is fetched again only when that file changes, not on every event', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await daemon.engine.waitForLoop(run.id);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  const label = await page.until<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md'))?.textContent.trim()`, 'the file list');
+  await page.click(label);
+  await page.until(`document.querySelector('.file-preview pre')?.textContent.includes('Written by builder')`, 'the file preview');
+  await fault([]);
+  for (let i = 1; i <= 3; i++) {
+    await api(`/api/runs/${run.id}`, { method: 'PATCH', body: JSON.stringify({ settings: { maxTurns: 40 + i } }) });
+    await sleep(500);
+  }
+  assert.ok((await calls(`^GET /api/runs/${run.id}/files$`)) >= 1, 'the events reached the page');
+  assert.equal(await calls(`^GET /api/runs/${run.id}/file$`), 0, 'the unchanged file was not fetched again');
+  // a changed file is shown fresh
+  writeFileSync(join(run.workspace, 'main', 'work', 'T1.md'), '# Photosynthesis\n\nEdited by hand, a little longer now.\n');
+  await api(`/api/runs/${run.id}`, { method: 'PATCH', body: JSON.stringify({ settings: { maxTurns: 50 } }) });
+  await page.until(`document.querySelector('.file-preview pre')?.textContent.includes('Edited by hand')`, 'the changed file in the preview');
+  await unfault();
+});
+
+test('a half-typed message and its recipient survive hiding and showing the activity panel', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  const second = daemon.engine.store.getAgents(run.id)[1];
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the composer');
+  await page.eval(setField('.composer-input', 'Use British spelling'));
+  await page.eval(setField('.composer .to-pick', second.id));
+  await page.eval(`document.querySelector('[aria-label="Hide activity panel"]').click()`);
+  await page.until(`!document.querySelector('.composer-input')`, 'the panel to hide');
+  await page.eval(`document.querySelector('[aria-label="Activity panel"]').click()`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the panel to show again');
+  assert.equal(await page.eval(`document.querySelector('.composer-input').value`), 'Use British spelling');
+  assert.equal(await page.eval(`document.querySelector('.composer .to-pick').value`), second.id);
+  // sent, it's cleared as before
+  await page.eval(`document.querySelector('.send-btn').click()`);
+  await page.until(`document.querySelector('.composer-input').value === ''`, 'the sent message to clear');
+  assert.equal(daemon.engine.store.getMessages(run.id).at(-1)?.body, 'Use British spelling');
+});
+
+test('Delete is disabled while another action is on its way', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: 'POST', path: '/start$', hold: true }]);
+  await page.click('Start the team');
+  await page.until(`document.querySelector('[data-slot=primary]')?.disabled`, 'Start to be in flight');
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  const disabled = await page.until<string>(`(() => { const b = ${menuItem('Delete run')}; return b ? String(b.disabled) : null; })()`, 'the Delete item');
+  assert.equal(disabled, 'true', 'Delete waits for the start to finish');
+  await page.press('Escape');
+  await unfault();
+  await until(() => daemon.engine.store.getRun(run.id)!.status !== 'draft', 'the run to start');
+  await daemon.engine.waitForLoop(run.id);
+});
+
+test('"Click again to remove" goes back to "Remove from team" after a few seconds', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card');
+  await page.click('Remove from team');
+  await page.until(enabledButton('Click again to remove'), 'the confirmation');
+  await sleep(4500);
+  assert.ok(await page.eval(enabledButton('Remove from team')), 'the confirmation timed out');
+  assert.ok(!(await page.eval(`${enabledButton('Click again to remove')}`)));
+  assert.equal(daemon.engine.store.getAgents(run.id).length, 2, 'nobody was removed');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the job card to close');
+});
+
+test('when Start, Pause or Plan again fails, the app says why and the button works again', { skip }, async () => {
+  const store = daemon.engine.store;
+  // Start
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: 'POST', path: '/start$', status: 409, error: 'Another run is using this folder.' }]);
+  await page.click('Start the team');
+  await page.until(toastSays('Another run is using this folder.'), 'the start error');
+  await page.until(enabledButton('Start the team'), 'Start to work again');
+  assert.equal(store.getRun(run.id)!.status, 'draft');
+  await unfault();
+  // Pause
+  const slow = await draftRun('slow', 2);
+  await page.goto(`${base()}/#/run/${slow.id}`);
+  await page.click('Start the team');
+  await page.until(enabledButton('Pause'), 'the run to start');
+  await fault([{ method: 'POST', path: '/pause$', status: 500, error: 'Could not pause.' }]);
+  await page.click('Pause');
+  await page.until(toastSays('Could not pause.'), 'the pause error');
+  await page.until(enabledButton('Pause'), 'Pause to work again');
+  assert.equal(store.getRun(slow.id)!.status, 'running');
+  await unfault();
+  await daemon.engine.stop(slow.id);
+  await daemon.engine.waitForLoop(slow.id);
+  // Plan again
+  broken.calls = 0;
+  await assert.rejects(daemon.engine.createRun({ task: 'Plan me after a second failure.', providerId: 'broken', teamSize: 2 }));
+  const failed = store.listRuns().find((r) => r.task === 'Plan me after a second failure.')!;
+  await page.goto(`${base()}/#/run/${failed.id}`);
+  await page.until(enabledButton('Plan again'), 'the Plan again button');
+  await fault([{ method: 'POST', path: '/plan$', status: 500, error: 'The planner is not available.' }]);
+  await page.click('Plan again');
+  await page.until(toastSays('The planner is not available.'), 'the plan-again error');
+  await page.until(enabledButton('Plan again'), 'Plan again to work again');
+  assert.equal(store.getRun(failed.id)!.status, 'failed');
+  await unfault();
+});
+
+test('if the daemon goes away in the middle of an action, the app says so and recovers when it is back', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(enabledButton('Start the team'), 'the Start button');
+  await fault([{ method: '*', path: '^/api/', down: true }]);
+  await page.click('Start the team');
+  await page.until(toastSays('Cannot reach the Orchez daemon on this machine.'), 'the unreachable error');
+  await page.until(`document.querySelector('.conn')?.textContent.includes('Reconnecting')`, 'the sidebar to say it is reconnecting', 8000);
+  assert.ok(await page.eval(`document.querySelector('[data-slot=primary]').disabled`), 'no actions while the daemon is away');
+  assert.equal(daemon.engine.store.getRun(run.id)!.status, 'draft');
+  await unfault();
+  await page.until(`document.querySelector('.conn')?.textContent.includes('Running on this computer')`, 'the connection to come back', 8000);
+  await page.until(enabledButton('Start the team'), 'Start to work again');
+  await page.click('Start the team');
+  await until(() => daemon.engine.store.getRun(run.id)!.status !== 'draft', 'the run to start');
+  await daemon.engine.waitForLoop(run.id);
+});
+
+test('when an answer, a delete or a budget change fails, the app says why and keeps what was typed', { skip }, async () => {
+  const store = daemon.engine.store;
+  const run = await draftRun('mock', 2);
+  store.updateTask(run.id, 'T1', { status: 'blocked', note: 'Which grade level?' });
+  store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('#tab-board')`, 'the run screen');
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
+  // Answer
+  await fault([{ method: 'POST', path: '/answer$', status: 500, error: 'The inbox is locked.' }]);
+  await page.eval(setField('#ask-T1', 'Ninth grade'));
+  await page.click('Answer');
+  await page.until(toastSays('The inbox is locked.'), 'the answer error');
+  await page.until(enabledButton('Answer'), 'Answer to work again');
+  assert.equal(await page.eval(`document.querySelector('#ask-T1').value`), 'Ninth grade', 'the answer is kept');
+  assert.equal(store.getTask(run.id, 'T1')!.status, 'blocked');
+  assert.equal(store.getMessages(run.id).length, 0);
+  // Budget
+  await fault([{ method: 'PATCH', path: `^/api/runs/${run.id}$`, status: 500, error: 'Settings are read-only right now.' }]);
+  await page.eval(`document.querySelector('.meter-btn').click()`);
+  await page.until(`!!document.querySelector('.budget-pop input')`, 'the budget popover');
+  const before = store.getRun(run.id)!.settings.maxTurns;
+  await page.eval(setField('.budget-pop input', String(before + 5)));
+  await page.click(`Set the budget to ${before + 5}`);
+  await page.until(`[...document.querySelectorAll('.budget-note.bad')].some((n) => n.textContent.includes('Settings are read-only right now.'))`, 'the budget error in the popover');
+  assert.equal(await page.eval(`document.querySelector('.budget-pop input').value`), String(before + 5));
+  assert.ok(await page.eval(enabledButton(`Set the budget to ${before + 5}`)), 'the button works again');
+  assert.equal(store.getRun(run.id)!.settings.maxTurns, before);
+  await page.press('Escape');
+  // Delete
+  store.updateRun(run.id, { status: 'stopped' });
+  await fault([{ method: 'DELETE', path: `^/api/runs/${run.id}$`, status: 500, error: 'The folder is in use.' }]);
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  await page.click('Delete run');
+  await page.click('Click again to delete');
+  await page.until(toastSays('The folder is in use.'), 'the delete error');
+  assert.equal(await page.eval(`location.hash`), `#/run/${run.id}`, 'still on the run');
+  await sleep(800);
+  await page.eval(`document.querySelector('[aria-label="More actions"]').click()`);
+  const disabled = await page.until<string>(`(() => { const b = ${menuItem('Delete run')}; return b ? String(b.disabled) : null; })()`, 'the Delete item');
+  assert.equal(disabled, 'false', 'Delete can be tried again');
+  await page.press('Escape');
+  await unfault();
+  assert.equal((await api(`/api/runs/${run.id}`)).status, 200);
+});
+
+test('design: Orchez lines are quiet one-liners, the phone shows a picked file name once, and 768 has no empty To-do hole', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  await page.goto(`${base()}/#/new`);
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  // the feed: "Every task is done" is one small line with its time, no name or mark
+  const sys = await page.until<{ meta: boolean; mark: boolean; time: boolean; size: number; body: number } | null>(
+    `(() => { const row = [...document.querySelectorAll('.feed-row')].find((r) => r.textContent.includes('Every task is done')); if (!row) return null;
+      return { meta: !!row.querySelector('.feed-meta'), mark: !!row.querySelector('.sys-mark'), time: !!row.querySelector('.feed-text time'),
+        size: parseFloat(getComputedStyle(row.querySelector('.feed-text')).fontSize), body: parseFloat(getComputedStyle(document.body).fontSize) }; })()`,
+    'the done line',
+  );
+  assert.deepEqual({ meta: sys!.meta, mark: sys!.mark, time: sys!.time }, { meta: false, mark: false, time: true });
+  assert.ok(sys!.size < sys!.body, 'smaller than the team’s lines');
+  // 768: every task is done, so To do, Working and In review are empty and step aside
+  await page.send('Emulation.setDeviceMetricsOverride', { width: 768, height: 1024, deviceScaleFactor: 1, mobile: false });
+  try {
+    await page.eval(`document.querySelector('#tab-board').click()`);
+    await page.until(`document.querySelectorAll('.board-col').length === 4`, 'the board');
+    assert.equal(await page.eval(`[...document.querySelectorAll('.col-empty')].filter((e) => e.offsetParent).length`), 0, 'no dashed placeholders at 768');
+    assert.equal(await page.eval(`[...document.querySelectorAll('.board-col')].filter((e) => e.offsetParent).length`), 1, 'only Done shows');
+    // 390: the picked file's name shows in the list, not again over its contents
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    await page.eval(`document.querySelector('#tab-result').click()`);
+    const label = await page.until<string>(`[...document.querySelectorAll('.file-list button')].find((b) => b.textContent.includes('work/T1.md'))?.textContent.trim()`, 'the file list');
+    await page.click(label);
+    await page.until(`!!document.querySelector('.file-preview pre')`, 'the preview');
+    const shown = await page.eval<number>(`[...document.querySelectorAll('.result *')].filter((e) => e.offsetParent && e.children.length === 0 && e.textContent.trim() === 'work/T1.md').length`);
+    assert.equal(shown, 1, 'the file name shows once');
+    assert.ok(await page.eval(`document.querySelector('.preview-label').offsetParent !== null`), 'the preview says what it is');
+    // a long result path is cut with an ellipsis; it never widens the screen past the phone
+    assert.ok((await page.eval<string>(`document.querySelector('.result-path').textContent`)).length > 40, 'a long path to test with');
+    const spill = await page.eval<string[]>(`['.pane', '.result', '.result-head', '.checks', '.files'].filter((s) => { const e = document.querySelector(s); return e && (e.scrollWidth > e.clientWidth + 1 || e.getBoundingClientRect().right > innerWidth + 1); })`);
+    assert.deepEqual(spill, [], 'nothing on the Result screen is wider than the phone');
+    assert.ok(await page.eval(`[...document.querySelectorAll('.result-actions .btn')].every((b) => { const r = b.getBoundingClientRect(); return r.width > 0 && r.right <= innerWidth; })`), 'the result buttons are on screen');
+    await page.shot('phone-result-once');
+  } finally {
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+  }
+});
+
+test('review fixes: a menu keeps focus when its confirmation times out, a half-written job survives J/K, and a send keeps what was typed meanwhile', { skip }, async () => {
+  const store = daemon.engine.store;
+  // 1. "Click again to delete" times out while the menu is open: focus stays in the menu
+  const run = await draftRun('mock', 2);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('[aria-label="More actions"]')`, 'the actions menu');
+  await page.eval(`document.querySelector('[aria-label="More actions"]').focus()`);
+  await page.press('ArrowDown');
+  await page.until(`document.activeElement?.getAttribute('role') === 'menuitem'`, 'focus in the menu');
+  await page.eval(`(${menuItem('Delete run')}).focus()`);
+  await page.eval(`document.activeElement.click()`);
+  await page.until(`document.activeElement?.textContent.includes('Click again to delete')`, 'the confirmation, focused');
+  await sleep(4500);
+  assert.ok(await page.eval(`!!${menuItem('Delete run')}`), 'the confirmation timed out');
+  assert.equal(await page.eval(`document.activeElement?.closest('[role=menu]') ? 'menu' : document.activeElement?.tagName`), 'menu', 'focus is still in the menu');
+  await page.press('Escape');
+  await page.until(`!document.querySelector('[role=menu]')`, 'Escape to close the menu');
+  // 2. a half-written job survives J (to a run) and coming back
+  await page.goto(`${base()}/#/new`);
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'the new-job screen');
+  await page.eval(setField('[aria-label="Job description"]', 'Make a pomodoro timer with a'));
+  await page.eval(`document.activeElement.blur()`);
+  await page.press('j');
+  await page.until(`location.hash.startsWith('#/run/')`, 'J to open a run');
+  await page.press('c');
+  await page.until(`!!document.querySelector('[aria-label="Job description"]')`, 'C back to a new job');
+  assert.equal(await page.eval(`document.querySelector('[aria-label="Job description"]').value`), 'Make a pomodoro timer with a');
+  await page.eval(setField('[aria-label="Job description"]', ''));
+  // 3. what is typed while a message is on its way stays in the box
+  await page.eval(`localStorage.removeItem('orchez-feed')`);
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the composer');
+  await fault([{ method: 'POST', path: '/messages$', hold: true }]);
+  await page.eval(setField('.composer-input', 'First note'));
+  await page.eval(`document.querySelector('.send-btn').click()`);
+  await page.until(`(window.__held ?? []).length === 1`, 'the send to be on its way');
+  await page.eval(setField('.composer-input', 'Second note'));
+  // hiding and showing the panel mid-send must not allow a second send
+  await page.eval(`document.querySelector('[aria-label="Hide activity panel"]').click()`);
+  await page.eval(`document.querySelector('[aria-label="Activity panel"]').click()`);
+  await page.until(`!!document.querySelector('.composer-input')`, 'the panel back');
+  assert.ok(await page.eval(`document.querySelector('.send-btn').disabled`), 'Send waits for the first message');
+  await unfault();
+  await until(() => store.getMessages(run.id).length === 1, 'the first message');
+  await page.until(`document.querySelector('.composer-input').value === 'Second note'`, 'the new text to stay');
+  assert.equal(store.getMessages(run.id)[0].body, 'First note');
+});
+
+test('"The team asks you" on the Result screen lists only open questions, and an answer from the board closes one', { skip }, async () => {
+  const store = daemon.engine.store;
+  // A finished run whose old "I'm blocked" message was answered long ago: nothing to ask.
+  const finished = await draftRun('mock', 2);
+  await daemon.engine.start(finished.id);
+  assert.equal(store.getRun(finished.id)!.status, 'done');
+  store.addMessage({ runId: finished.id, from: store.getTasks(finished.id)[0].assignee!, to: 'user', body: "I'm blocked on T1: which grade level?", taskId: 'T1' });
+  store.updateTask(finished.id, 'T1', { answers: [{ question: "I'm blocked on T1: which grade level?", answer: 'Ninth grade', at: 1 }] });
+  await page.goto(`${base()}/#/run/${finished.id}`);
+  await page.click('Result');
+  await page.until(`!!document.querySelector('.checks')`, 'the finish card');
+  assert.equal(await page.eval(`document.querySelectorAll('.asks li').length`), 0, 'an answered question is not shown');
+
+  // A paused run with an open question shows it, until the person answers it on the board.
+  const run = await draftRun('mock', 2);
+  store.updateTask(run.id, 'T1', { status: 'blocked', note: 'Which grade level is this for?', question: 'Which grade level is this for?' });
+  store.updateRun(run.id, { status: 'paused', statusNote: 'Waiting for you: T1 is blocked.' });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`document.querySelector('.asks li p')?.textContent === 'Which grade level is this for?'`, 'the open question');
+  await page.eval(`document.querySelector('#tab-board').click()`);
+  await page.until(`!!document.querySelector('#ask-T1')`, 'the answer box');
+  // The question is shown once, not again as the note.
+  assert.equal(await page.eval(`[...document.querySelectorAll('.ask-row .task-note')].map((p) => p.textContent).join('|')`), 'Which grade level is this for?');
+  await page.eval(setField('#ask-T1', 'Ninth grade'));
+  await page.click('Answer');
+  await until(() => store.getTask(run.id, 'T1')!.status === 'todo', 'the task back in the queue');
+  const t1 = store.getTask(run.id, 'T1')!;
+  assert.equal(t1.question, null);
+  assert.deepEqual(t1.answers.map((a) => a.answer), ['Ninth grade']);
+  assert.equal(store.getMessages(run.id).filter((m) => m.from === 'user').length, 1, 'one message to the owner');
+  await page.click('Result');
+  await page.until(`!document.querySelector('.asks')`, 'the question to be gone');
+});
+
+test('⌘S saves the job card wherever focus is in the sheet, even after a click on its empty space', { skip }, async () => {
+  const run = await draftRun('mock', 2);
+  const store = daemon.engine.store;
+  const agent = store.getAgents(run.id)[0];
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.until(`!!document.querySelector('.agent-card .stretch')`, 'the agent cards');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet');
+  await page.eval(setField('#card-name', 'Saved By Keyboard'));
+  // A click on a hint (nothing focusable) leaves focus on the dialog itself, outside the
+  // sheet's inner box: that is where ⌘S used to fall through to the browser's "Save page".
+  const hint = await page.eval<{ x: number; y: number }>(`(() => { const r = document.querySelector('dialog.drawer .hint').getBoundingClientRect(); return { x: r.x + 4, y: r.y + r.height / 2 }; })()`);
+  await page.clickAt(hint.x, hint.y);
+  assert.equal(await page.eval(`document.activeElement.tagName`), 'DIALOG');
+  await page.press('s', process.platform === 'darwin' ? 4 : 2);
+  await until(() => store.getAgent(run.id, agent.id)!.name === 'Saved By Keyboard', 'the card to be saved');
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close after saving');
+  // With a field focused it saves too, and an upper-case S (Caps Lock, Shift) counts.
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet again');
+  await page.eval(setField('#card-name', 'Saved Again'));
+  await page.eval(`document.querySelector('#card-name').focus()`);
+  await page.press('S', (process.platform === 'darwin' ? 4 : 2) | 8);
+  await until(() => store.getAgent(run.id, agent.id)!.name === 'Saved Again', 'the second save');
+  // Held down, ⌘S repeats: a repeat neither saves again nor falls through to "Save page".
+  // On Dvorak the physical S key is O, and ⌘O is not a save.
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close after the second save');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet a third time');
+  await page.eval(setField('#card-name', 'Not Saved'));
+  const keys = await page.eval<{ repeat: boolean; dvorak: boolean }>(`(() => {
+    const send = (init) => { const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, metaKey: true, ctrlKey: true, ...init }); document.dispatchEvent(e); return e.defaultPrevented; };
+    return { repeat: send({ key: 's', code: 'KeyS', repeat: true }), dvorak: send({ key: 'o', code: 'KeyS' }) };
+  })()`);
+  assert.equal(keys.repeat, true, 'a repeat is kept from the browser');
+  assert.equal(keys.dvorak, false, '⌘O on Dvorak is left alone');
+  await sleep(200);
+  assert.equal(store.getAgent(run.id, agent.id)!.name, 'Saved Again', 'neither key saved');
+  assert.equal(await page.eval(`!!document.querySelector('dialog.drawer')?.open`), true);
 });
