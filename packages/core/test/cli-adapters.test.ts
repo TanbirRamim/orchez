@@ -51,6 +51,17 @@ async function withFake<T>(env: Record<string, string>, fn: (ctx: { dir: string;
 const req = (over: Partial<ProviderRequest> = {}): ProviderRequest => ({ system: 'JOB CARD', prompt: 'BRIEFING', ...over });
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * Stop the run once the fake CLI has started its grandchild, not after a fixed delay:
+ * on a busy machine 300 ms can pass before the pid file is written, and the test then
+ * checks a grandchild that was never started.
+ */
+function abortOnceStarted(ac: AbortController, pidFile: string) {
+  const started = Date.now();
+  const tick = () => (existsSync(pidFile) || Date.now() - started > 5000 ? ac.abort() : setTimeout(tick, 20));
+  setTimeout(tick, 20);
+}
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -198,14 +209,14 @@ test('codex: a hung turn is stopped at the timeout, with everything it started',
 test('codex: stop kills the whole process group, even a CLI that ignores SIGTERM', async () => {
   await withFake({ FAKE_CODEX_SCENARIO: 'hang' }, async ({ dir, pidFile }) => {
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 300);
+    abortOnceStarted(ac, pidFile);
     await assert.rejects(new CodexCliProvider().run(req({ cwd: dir, signal: ac.signal })), isProviderError(/^Stopped$/));
     await assertChildGone(pidFile);
   });
   await withFake({ FAKE_CODEX_SCENARIO: 'hang-ignoring-sigterm' }, async ({ dir, pidFile }) => {
     // The CLI and the command it started both ignore SIGTERM: SIGKILL must take both.
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 300);
+    abortOnceStarted(ac, pidFile);
     const started = Date.now();
     let cli = 0;
     await assert.rejects(
@@ -360,7 +371,7 @@ test('agy: a hung turn times out and stop kills the whole process group', async 
   });
   await withFake({ FAKE_AGY_SCENARIO: 'hang' }, async ({ dir, pidFile }) => {
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 300);
+    abortOnceStarted(ac, pidFile);
     await assert.rejects(new AgyCliProvider().run(req({ cwd: dir, signal: ac.signal })), isProviderError(/^Stopped$/));
     await assertChildGone(pidFile);
   });
