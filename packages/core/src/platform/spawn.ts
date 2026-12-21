@@ -95,10 +95,11 @@ export function planSpawn(cmd: string, args: string[], opts: SpawnPlanOptions = 
   // A script path (ORCHEZ_CLAUDE_BIN=...\cli.mjs, the test fakes) runs with node.
   if (looksLikePath(cmd, platform) && SCRIPT.has(win32.extname(cmd).toLowerCase()) && ok(cmd)) {
     // This process is node only when run as node: inside the desktop app's single executable
-    // it is orchez-host, which would start another host. With no node at all, plan `node`
-    // and let spawn report ENOENT.
+    // it is orchez-host, which would start another host. With no node at all it's ENOENT
+    // (never a bare `node`, which Windows would look for in the agent's folder first).
     const self = opts.execPath ?? process.execPath;
-    const command = node() ?? (/^node(\.exe)?$/i.test(win32.basename(self)) ? self : 'node');
+    const command = node() ?? (/^node(\.exe)?$/i.test(win32.basename(self)) ? self : null);
+    if (!command) throw Object.assign(new Error('spawn node ENOENT'), { code: 'ENOENT', errno: -4058, syscall: 'spawn node', path: 'node' });
     return { command, args: [cmd, ...args], windowsVerbatimArguments: false, via: 'node' };
   }
   const resolved = findExecutable(cmd, find);
