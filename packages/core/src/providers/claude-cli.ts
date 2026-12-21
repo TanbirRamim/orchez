@@ -191,7 +191,7 @@ export class ClaudeCliProvider implements Provider {
             } else if (block.type === 'tool_use') {
               if (block.name === 'Bash') commands++;
               const input = (block.input ?? {}) as Record<string, unknown>;
-              const step: ToolStep = { tool: String(block.name), ...(block.name === 'Bash' ? { command: String(input.command ?? '') } : {}) };
+              const step: ToolStep = { tool: String(block.name), ...(block.name === 'Bash' ? { command: String(input.command ?? ''), ...(input.run_in_background === true ? { background: true } : {}) } : {}) };
               steps.push(step);
               if (typeof block.id === 'string') byId.set(block.id, step);
               emit({ kind: 'tool', ...describeToolUse(String(block.name), (block.input ?? {}) as Record<string, unknown>) });

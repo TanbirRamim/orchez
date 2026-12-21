@@ -104,9 +104,21 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   }
   const suite = suiteSummary(store, runId, opts.finalTree);
   if (suite?.flaky.length) notes.push({ kind: 'flaky', text: `Tests gave different results on the same code, so they are flaky: ${listOf(suite.flaky)}.` });
-  if (suite?.final?.verdict.state === 'new-failures') {
-    const f = suite.final.verdict.newFailures;
-    notes.push({ kind: 'new-failures', by: suite.final.record.by, text: `${f.length} test${f.length === 1 ? '' : 's'} failed on the final code that passed before this run: ${listOf(f)}.` });
+  const final = suite?.final;
+  if (final?.verdict.state === 'new-failures') {
+    const f = final.verdict.newFailures;
+    notes.push({ kind: 'new-failures', by: final.record.by, text: `${f.length} test${f.length === 1 ? '' : 's'} failed on the final code that passed before this run: ${listOf(f)}.` });
+  } else if (final?.verdict.state === 'unknown' && final.record.outcome !== 'passed') {
+    // Failing, or not finishing, with nothing to compare against: never quietly green.
+    const r = final.record;
+    notes.push({
+      kind: 'new-failures',
+      by: r.by,
+      text:
+        r.outcome === 'error'
+          ? `The last run of the tests on the final code didn’t give results (${r.why ?? 'no reason given'}).`
+          : `Tests fail on the final code${r.failing.length ? ` (${listOf(r.failing)})` : ` (${countsText(r.counts)})`}, and Orchez can’t tell whether they failed before this run.`,
+    });
   }
   const requests = openQuestions(tasks);
   return { tested: verified.length > 0, verified, notVerified, requests, notes, suite };

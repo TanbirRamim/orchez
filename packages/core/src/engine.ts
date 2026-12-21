@@ -14,7 +14,7 @@ import { runTurn } from './turn.ts';
 import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
-import { doneNote, runReport } from './report.ts';
+import { doneNote, runReport, suiteBaseline } from './report.ts';
 import { defaultSuiteRunner, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import {
@@ -303,7 +303,10 @@ export class Engine {
   private startBaseline(runId: string) {
     const run = this.store.getRun(runId);
     const command = run?.project?.testCommand;
-    if (!run?.project || !command || this.baselines.has(runId) || this.store.eventsOfType(runId, 'suite.baseline').length) return;
+    if (!run?.project || !command || this.baselines.has(runId)) return;
+    // One record per run, unless the last one was cut short by a stop or a shutdown.
+    const last = suiteBaseline(this.store, runId);
+    if (last && !last.stopped) return;
     const project = run.project;
     const skip = (why: string) => {
       const rec: SuiteRecord = { command, tree: '', commit: project.base, by: 'orchez', taskId: null, outcome: 'error', counts: null, failing: [], complete: false, why, at: Date.now() };
@@ -313,6 +316,17 @@ export class Engine {
     const runner = this.suiteRunner;
     if (!runner) return skip('Orchez can run the tests by itself only on macOS so far');
     const ac = new AbortController();
+    // Stopped with a reason (the run stopped or finished, Orchez shut down): say so, so no screen
+    // shows it as still running. Deleting the run gives none.
+    const stopped = () => {
+      const why = typeof ac.signal.reason === 'string' ? ac.signal.reason : null;
+      if (!why || !this.store.getRun(runId)) return;
+      try {
+        this.emit(runId, 'suite.baseline', { command, tree: '', commit: project.base, by: 'orchez', taskId: null, outcome: 'error', counts: null, failing: [], complete: false, why, stopped: true, at: Date.now() });
+      } catch {
+        // the database is already closed
+      }
+    };
     const dir = join(run.workspace, 'baseline');
     const tmp = join(run.workspace, 'baseline-tmp');
     const ws = this.ws(run);
@@ -336,12 +350,13 @@ export class Engine {
           timeoutMs: BASELINE_TIMEOUT_MS,
           signal: ac.signal,
         });
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted) return stopped();
         const rec: SuiteRecord = { command, tree, commit: project.base, by: 'orchez', taskId: null, ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
         if (res.timedOut) rec.why = `it took longer than ${Math.round(BASELINE_TIMEOUT_MS / 60_000)} minutes`;
         if (this.store.getRun(runId)) this.emit(runId, 'suite.baseline', rec as unknown as Record<string, unknown>);
       } catch (err) {
-        if (!ac.signal.aborted && this.store.getRun(runId)) skip(`it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`);
+        if (ac.signal.aborted) stopped();
+        else if (this.store.getRun(runId)) skip(`it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`);
       } finally {
         if (existsSync(join(run.workspace))) {
           await this.lock(runId)
@@ -361,8 +376,9 @@ export class Engine {
     await this.baselines.get(runId)?.done;
   }
 
-  private stopBaseline(runId: string) {
-    this.baselines.get(runId)?.ac.abort();
+  /** Stop the baseline; `why` is recorded ("the run was stopped before it finished"). */
+  private stopBaseline(runId: string, why?: string) {
+    this.baselines.get(runId)?.ac.abort(why);
   }
 
   private async applyPlan(runId: string, plan: TeamPlan) {
@@ -759,7 +775,7 @@ export class Engine {
     this.mustRun(runId);
     const r = this.store.updateRun(runId, { status: 'stopped', statusNote: 'Stopped by you.' });
     for (const ac of this.aborts.get(runId)?.values() ?? []) ac.abort();
-    this.stopBaseline(runId);
+    this.stopBaseline(runId, 'the run was stopped before it finished');
     this.emit(runId, 'run.status', { status: 'stopped', by: 'user' });
     this.wake(runId);
     return r;
@@ -780,6 +796,9 @@ export class Engine {
     const expected = resolve(this.home, 'runs', runId);
     const folderRemoved = resolve(run.workspace) === expected && existsSync(expected);
     if (folderRemoved) rmSync(expected, { recursive: true, force: true });
+    // A baseline still stopping can write for a moment longer: remove what it left once it has.
+    const baseline = this.baselines.get(runId);
+    if (folderRemoved && baseline) void baseline.done.finally(() => rmSync(expected, { recursive: true, force: true }));
     this.store.deleteRun(runId);
     this.locks.delete(runId);
     return { folderRemoved };
@@ -852,7 +871,7 @@ export class Engine {
   async shutdown(opts: { timeoutMs?: number } = {}) {
     this.shuttingDown = true;
     for (const ac of this.planning.values()) ac.abort();
-    for (const b of this.baselines.values()) b.ac.abort();
+    for (const b of this.baselines.values()) b.ac.abort('Orchez was shut down before it finished');
     for (const [runId, m] of this.aborts) {
       for (const ac of m.values()) ac.abort();
       this.wake(runId);
@@ -917,6 +936,8 @@ export class Engine {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
     const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner };
+    // A baseline cut short by a stop or a shutdown runs again now.
+    this.startBaseline(runId);
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {
@@ -934,6 +955,11 @@ export class Engine {
           if (!inflight.size) {
             // Done says what was really checked: a run where nothing was run or opened is "not tested",
             // and one whose checks left reservations, or whose tests are flaky or newly failing, has notes.
+            // Still testing the starting commit: the run doesn't wait for it, and says so.
+            if (this.baselines.has(runId)) {
+              this.stopBaseline(runId, 'the run finished before it did');
+              await this.waitForBaseline(runId);
+            }
             const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
@@ -1037,6 +1063,9 @@ export class Engine {
     const v = last?.data.verified as { method?: string } | undefined;
     if (!last || last.data.kind !== 'review' || last.data.verdict !== 'approve' || last.data.merged || typeof last.data.reviewedTree !== 'string') return;
     if (v?.method !== 'executed') return;
+    // A review that only relied on the maker's own run of the suite: nobody else ran the work.
+    const reused = (v as { reused?: { by?: string } }).reused;
+    if (reused && reused.by !== 'orchez') return;
     const run = this.mustRun(runId);
     const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
     if (now !== last.data.reviewedTree) return;
@@ -1044,7 +1073,9 @@ export class Engine {
     for (const c of checks) {
       const fresh = this.store.getTask(runId, c.id);
       if (fresh?.status !== 'todo') continue;
-      const note = `Skipped: ${reviewer}'s review of ${w.id} already ran the work on this exact code, so a separate final check would repeat it.`;
+      const note = reused
+        ? `Skipped: Orchez ran the tests on this exact code and ${reviewer} reviewed ${w.id} with them, so a separate final check would repeat it.`
+        : `Skipped: ${reviewer}'s review of ${w.id} already ran the work on this exact code, so a separate final check would repeat it.`;
       const nt = this.store.updateTask(runId, c.id, { status: 'done', note });
       this.emit(runId, 'task.updated', { status: 'done', assignee: nt.assignee, note, coveredBy: w.id, by: 'orchez' }, { taskId: c.id });
     }

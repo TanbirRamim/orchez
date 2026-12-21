@@ -325,7 +325,7 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
 }
 
 const counts = (c: SuiteRecord['counts']) =>
-  !c ? 'no counts printed' : [c.passed !== null ? `${c.passed} passed` : '', c.failed ? `${c.failed} failed` : '', c.errors ? `${c.errors} errors` : ''].filter(Boolean).join(', ') || 'no tests';
+  !c ? 'no counts printed' : [c.passed !== null ? `${c.passed} passed` : '', c.failed ? `${c.failed} failed` : '', c.errors ? `${c.errors} error${c.errors === 1 ? '' : 's'}` : '', c.skipped ? `${c.skipped} skipped` : ''].filter(Boolean).join(', ') || 'no tests';
 
 /** The project's tests: on the final code, and what already failed before the run. One quiet row. */
 function SuiteLine({ suite, agent }: { suite: SuiteSummary; agent: (id: string | null | undefined) => Agent | null }) {

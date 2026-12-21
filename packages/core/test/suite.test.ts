@@ -144,6 +144,33 @@ test('the suite step that tells about the final code is the last one with no cha
   assert.equal(finalSuiteStep([run, { tool: 'Edit' }], cmd, '/w'), null);
   assert.equal(finalSuiteStep([run, { tool: 'Bash', command: 'python fix.py' }], cmd, '/w'), null);
   assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'python -m pytest -x' }], cmd, '/w'), null);
+  // Started in the background: Claude Code answers "running in background" with exit 0 and no
+  // output. Nothing has finished, so it isn't a run.
+  assert.equal(finalSuiteStep([{ ...run, background: true, output: '' }], cmd, '/w'), null);
+  // The agent's shell keeps its folder and settings between calls: after `cd packages/api` or an
+  // export, the same command line runs other tests, or runs them differently.
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'cd packages/api' }, run], cmd, '/w'), null);
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'cd tests && ls' }, run], cmd, '/w'), null);
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: "export PYTEST_ADDOPTS='-k smoke'" }, run], cmd, '/w'), null);
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'source .env' }, run], cmd, '/w'), null);
+  // Back in the top folder, or a subshell that never left it: the run counts.
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'cd tests' }, { tool: 'Bash', command: 'cd /w' }, run], cmd, '/w'), run);
+  const back = { ...run, command: `cd /w && ${cmd}` };
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: 'cd tests' }, back], cmd, '/w'), back);
+  assert.equal(finalSuiteStep([{ tool: 'Bash', command: '(cd tests && ls)' }, run], cmd, '/w'), run);
+});
+
+test('a run is evidence only when it printed results Orchez can read', () => {
+  // Exit 0 and no summary: maybe it ran, maybe it was started in the background or printed nothing.
+  assert.equal(reusableEvidence([rec({ counts: null })], 'tree-a', 'python -m pytest', base), null);
+});
+
+test('a broken build or test file next to old failures is never "only old failures"', () => {
+  const go = suiteOutcome('--- FAIL: TestOld (0.00s)\nFAIL\texample.com/a\t0.01s\nFAIL\texample.com/b [build failed]\n', false);
+  assert.equal(go.complete, false);
+  const jest = suiteOutcome('  ● Test suite failed to run\n\n  ● old › fails\n\nTests:       1 failed, 9 passed, 10 total\n', false);
+  assert.equal(jest.complete, false);
+  assert.equal(judgeSuite({ ...rec({}), ...jest }, rec({ outcome: 'failed', failing: ['Test suite failed to run', 'old › fails'] })).state, 'unknown');
 });
 
 const darwin = process.platform === 'darwin' && !!defaultSuiteRunner();
@@ -174,6 +201,13 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     probe('network', 'curl -sS -m 5 https://example.com'),
     probe('keychain', 'security find-generic-password -s orchez-suite-probe-nonexistent'),
     probe('secret-env', 'test -n "$ORCHEZ_PROBE_TOKEN"'),
+    // Tests may start a server on this computer and talk to it.
+    probe('localhost', `python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); socket.create_connection(s.getsockname())"`),
+    // Not through other programs: asking macOS to open an app or a .command file would run it
+    // outside the sandbox. Nor signals to processes outside it.
+    probe('open-app', 'open -g -a Finder'),
+    probe('signal-outside', `kill -0 ${process.pid}`),
+    probe('signal-own', 'sleep 5 & kill $!'),
     // The tests see the environment the agents' runs see: nothing that changes what the code
     // prints (rich's tests fail by the dozen under NO_COLOR or FORCE_COLOR=0).
     probe('colour-env', 'test -n "$ORCHEZ_PROBE_COLOUR" && test -z "${NO_COLOR+x}${FORCE_COLOR+x}"'),
@@ -201,6 +235,10 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       network: 'BLOCKED',
       keychain: 'BLOCKED',
       'secret-env': 'BLOCKED',
+      localhost: 'OPEN',
+      'open-app': 'BLOCKED',
+      'signal-outside': 'BLOCKED',
+      'signal-own': 'OPEN',
       'colour-env': 'OPEN',
     });
     assert.ok(!existsSync(join(homedir(), '.orchez-suite-probe')));

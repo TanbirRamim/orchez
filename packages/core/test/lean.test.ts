@@ -138,8 +138,12 @@ async function setupLean(provider: Scripted, runner: SuiteRunner | null = new Fa
 
 const prompts = (p: Scripted, re: RegExp) => p.requests.filter((r) => re.test(r.prompt));
 
-test('a one-task job: the review reuses the maker’s run of the suite and the final check is skipped', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)], after: [{ tool: 'Bash', command: 'git diff', failed: false, output: '' }] })], review: [review('approve', { steps: [] })] });
+test('a one-task job: the review reuses the maker’s run of the suite, and since nobody else ran the work, the final check still runs', async () => {
+  const p = new Scripted({
+    fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)], after: [{ tool: 'Bash', command: 'git diff', failed: false, output: '' }] })],
+    review: [review('approve', { steps: [] })],
+    check: [() => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 })],
+  });
   const runner = new FakeRunner();
   const t = await setupLean(p, runner);
   try {
@@ -160,15 +164,15 @@ test('a one-task job: the review reuses the maker’s run of the suite and the f
     assert.match(rev.prompt, /## Test results Orchez recorded[\s\S]*Fixer ran `python3 -m pytest` on commit [0-9a-f]{7}, the exact code you are reviewing/);
     assert.match(rev.prompt, /the 1 failure already failed before this run/);
     assert.match(rev.prompt, /don’t need to run the whole suite again/);
-    // No final-check turn.
-    assert.equal(prompts(p, /## Your turn: T2/).length, 0);
-    assert.equal(run.turnsUsed, 2);
+    // Only the maker ran the work, so the final check isn't skipped.
+    assert.equal(prompts(p, /## Your turn: T2/).length, 1);
+    assert.equal(run.turnsUsed, 3);
     const report = runReport(t.store, run.id);
     const t1 = report.verified.find((v) => v.taskId === 'T1')!;
     assert.equal(t1.method, 'executed');
     assert.equal(t1.reused?.by, 'fixer');
     const t2 = report.verified.find((v) => v.taskId === 'T2')!;
-    assert.equal(t2.coveredBy, 'T1');
+    assert.equal(t2.coveredBy, undefined);
     assert.equal(report.suite?.baseline?.outcome, 'failed');
     assert.deepEqual(report.suite?.alreadyFailing, ['tests/test_app.py::test_old']);
     assert.deepEqual(report.notes, []);
@@ -277,7 +281,7 @@ test('no sandbox of Orchez’s own: no baseline, and the reason is recorded', as
 });
 
 test('a check that approves with a concern ends the run amber, "with notes", and says what', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { concerns: ['At width 1 a wide character becomes a space.'] })] });
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { concerns: ['At width 1 a wide character becomes a space.'], steps: [pytest(PASS_WITH_OLD, true)] })] });
   const t = await setupLean(p);
   try {
     const run = await t.go();
@@ -333,7 +337,7 @@ test('the feed says what the suite showed, which check was skipped and why, and 
   const counts = { passed: 9, failed: 1, errors: 0, skipped: 0 };
   assert.equal(ev('suite.baseline', { command: CMD, outcome: 'failed', counts, failing: ['t::old'] })?.text, 'Ran `python3 -m pytest` on the starting commit: 9 passed, 1 failed (already failing before this run)');
   assert.equal(ev('suite.baseline', { command: CMD, outcome: 'error', why: 'python3: command not found' })?.text, 'Could not run `python3 -m pytest` on the starting commit: python3: command not found');
-  assert.equal(ev('suite.run', { command: CMD, outcome: 'passed', counts: { ...counts, failed: 0 }, commit: 'abcdef1234' }, { agentId: 'fixer', taskId: 'T1' })?.text, 'Ran `python3 -m pytest` on commit abcdef1: 9 passed (recorded for reuse)');
+  assert.equal(ev('suite.run', { command: CMD, outcome: 'passed', counts: { ...counts, failed: 0 }, commit: 'abcdef1234' }, { agentId: 'fixer', taskId: 'T1' })?.text, 'Ran `python3 -m pytest` on commit abcdef1: 9 passed');
   assert.equal(ev('task.updated', { status: 'done', coveredBy: 'T1', note: 'Skipped: x' }, { taskId: 'T2' })?.text, 'T2 skipped: T1’s review already ran the work on this exact code');
   const done = ev('run.status', { status: 'done', tested: true, notes: 2 });
   assert.deepEqual([done?.text, done?.tone], ['Every task is done, with 2 notes to read', 'warning']);
@@ -406,6 +410,65 @@ test('what Orchez’s run of the suite leaves in a maker’s folder is cleaned u
     assert.doesNotMatch(files.stdout, /\.suite-cache/);
     const app = await git(join(run.workspace, 'main'), ['show', 'HEAD:src/app.py']);
     assert.doesNotMatch(app.stdout, /changed by the test run/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+/** A runner whose first run (the baseline) only ends when it is stopped. */
+class StuckRunner implements SuiteRunner {
+  readonly calls: SuiteRunRequest[] = [];
+  async run(req: SuiteRunRequest): Promise<SuiteRunResult> {
+    this.calls.push(req);
+    if (this.calls.length > 1) return { ok: false, output: OLD_FAIL, timedOut: false, ms: 5 };
+    await new Promise<void>((res) => req.signal?.addEventListener('abort', () => res()));
+    return { ok: false, output: '', timedOut: false, ms: 5 };
+  }
+}
+
+test('a baseline cut short by a stop says so, and runs again when the run goes on', async () => {
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
+  const runner = new StuckRunner();
+  const t = await setupLean(p, runner);
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    t.engine.stop(run.id);
+    await t.engine.waitForBaseline(run.id);
+    const first = runReport(t.store, run.id).suite?.baseline;
+    assert.equal(first?.outcome, 'error');
+    assert.equal(first?.why, 'the run was stopped before it finished');
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    assert.equal(runner.calls.length, 2);
+    assert.deepEqual(runReport(t.store, run.id).suite?.alreadyFailing, ['tests/test_app.py::test_old']);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('a run that finishes before its baseline doesn’t wait for it, and says it never finished', async () => {
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] })], review: [review('approve', { steps: [pytest('10 passed in 0.5s', false)] })] });
+  const t = await setupLean(p, new StuckRunner());
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    assert.equal(t.store.getRun(run.id)?.status, 'done');
+    assert.equal(runReport(t.store, run.id).suite?.baseline?.why, 'the run finished before it did');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('tests failing on the final code with nothing to compare against are a note, never quietly green', async () => {
+  const FAIL = 'FAILED tests/test_app.py::test_x - boom\n1 failed, 10 passed in 0.5s';
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(FAIL, true)] })], review: [review('approve', { steps: [pytest(FAIL, true)] })] });
+  const t = await setupLean(p, null);
+  try {
+    const run = await t.go();
+    const report = runReport(t.store, run.id);
+    assert.ok(report.notes.some((n) => /Tests fail on the final code \(tests\/test_app\.py::test_x\), and Orchez can’t tell whether they failed before this run/.test(n.text)), JSON.stringify(report.notes));
+    assert.ok((run.notes ?? 0) > 0);
   } finally {
     await t.cleanup();
   }

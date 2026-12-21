@@ -45,7 +45,8 @@ export const QUICK_SUITE_MS = 120_000;
  * sandbox, checks are on, and the suite ran on the starting commit, in under two minutes.
  */
 function orchezRunsSuite(ctx: TurnContext, run: Run, baseline: SuiteRecord | null): boolean {
-  return !!ctx.suiteRunner && run.settings.verify && !!run.project?.testCommand && !!baseline && baseline.outcome !== 'error' && (baseline.ms ?? Infinity) <= QUICK_SUITE_MS;
+  // With the plain shell (allowShell) the maker's folder has no links to installed dependencies.
+  return !!ctx.suiteRunner && run.settings.verify && !run.settings.allowShell && !!run.project?.testCommand && !!baseline && baseline.outcome !== 'error' && (baseline.ms ?? Infinity) <= QUICK_SUITE_MS;
 }
 
 /**

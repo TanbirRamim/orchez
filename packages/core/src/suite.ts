@@ -48,6 +48,8 @@ export interface SuiteRecord {
   complete: boolean;
   /** Why it didn't run, for outcome "error" (or a baseline that was skipped). */
   why?: string;
+  /** A baseline cut short by a stop or a shutdown: it runs again when the run goes on. */
+  stopped?: boolean;
   ms?: number;
   at: number;
 }
@@ -89,7 +91,8 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
     const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(je)?.[1]);
     const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
     const failing = ids(/^\s*● (.+)$/);
-    return { counts, failing, complete: failing.length >= counts.failed };
+    // A test file that didn't even load has no test names: its failures can't be told apart.
+    return { counts, failing, complete: failing.length >= counts.failed && !failing.includes('Test suite failed to run') };
   }
   // node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
   const nodePass = lines.find((l) => /^[#ℹ] pass \d+/.test(l));
@@ -110,7 +113,9 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
   // go: "--- FAIL: TestX (0.00s)"; without -v passes aren't listed
   if (lines.some((l) => /^(?:ok|FAIL|---)\s/.test(l) && /\t|--- (?:FAIL|PASS)/.test(l)) || lines.some((l) => /^ok\s+\S+\s+[\d.]+s/.test(l))) {
     const failing = ids(/^\s*--- FAIL: (\S+)/);
-    return { counts: { passed: null, failed: failing.length, errors: 0, skipped: 0 }, failing, complete: true };
+    // A package that didn't build, or panicked, fails without naming a test.
+    const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l));
+    return { counts: { passed: null, failed: failing.length, errors: 0, skipped: 0 }, failing, complete: !broken };
   }
   return null;
 }
@@ -209,6 +214,8 @@ export function reusableEvidence(records: SuiteRecord[], tree: string, command: 
   if (!same.length) return null;
   if (flakyTests(same).length) return null;
   const record = same[same.length - 1];
+  // Exit 0 with nothing Orchez can read isn't evidence that tests ran.
+  if (!record.counts) return null;
   const verdict = judgeSuite(record, baseline);
   return verdict.state === 'passed' || verdict.state === 'known-failures' ? { record, verdict } : null;
 }
@@ -234,6 +241,8 @@ export interface ToolStep {
   output?: string;
   /** For a shell command: it was cut off (timeout). */
   interrupted?: boolean;
+  /** For a shell command: started in the background, so it hadn't finished when the call returned. */
+  background?: boolean;
 }
 
 const squash = (s: string) => s.trim().replace(/\s+/g, ' ');
@@ -303,10 +312,46 @@ export function readOnlyCommand(cmd: string): boolean {
 export function finalSuiteStep(steps: ToolStep[], command: string, cwd: string): ToolStep | null {
   for (let i = steps.length - 1; i >= 0; i--) {
     const s = steps[i];
-    if (s.tool === 'Bash' && s.command && sameCommand(s.command, command, cwd)) return s;
+    if (s.tool === 'Bash' && s.command && sameCommand(s.command, command, cwd)) {
+      if (s.background || s.interrupted) return null;
+      // The shell keeps its folder between calls; a leading `cd <top folder> &&` resets it.
+      const fromTop = /^\s*cd\s/.test(s.command);
+      return shellStateBefore(steps.slice(0, i), cwd, fromTop) ? s : null;
+    }
     if (CHANGES_FILES(s)) return null;
   }
   return null;
+}
+
+/**
+ * Do the shell calls before a run leave the agent's shell as it started? Claude Code's shell keeps
+ * its folder (and, possibly, its variables) between calls, so `cd packages/api` in one call makes
+ * the next call's test command run other tests. A `cd` back to the top folder undoes it; an
+ * export, alias or `source` can't be undone that simply, so it never counts as undone.
+ */
+function shellStateBefore(steps: ToolStep[], cwd: string, resetsFolder: boolean): boolean {
+  let away = false;
+  const top = new Set(['.', './', '~-', cwd, `${cwd}/`, real(cwd)]);
+  for (const st of steps) {
+    if (st.tool !== 'Bash' || !st.command) continue;
+    // A subshell's folder and variables end with it.
+    let c = st.command;
+    for (let prev = ''; prev !== c; ) {
+      prev = c;
+      c = c.replace(/\([^()]*\)/g, ' ');
+    }
+    for (const part of c.split(/&&|\|\||[;\n]/)) {
+      if (part.includes('|')) continue; // each side of a pipe is a subshell
+      const [w, arg] = part.trim().split(/\s+/);
+      if (w === 'cd' || w === 'pushd' || w === 'popd') {
+        const dir = (arg ?? '').replace(/^["']|["']$/g, '');
+        away = !(w === 'cd' && dir && (top.has(dir) || top.has(resolve(cwd, dir))));
+      } else if (['export', 'alias', 'source', '.', 'set', 'unset', 'shopt', 'umask', 'declare', 'typeset', 'eval'].includes(w ?? '') || /^[A-Za-z_]\w*=\S*$/.test(part.trim())) {
+        return false;
+      }
+    }
+  }
+  return resetsFolder || !away;
 }
 
 const LOOKS = new Set(['Read', 'Glob', 'Grep', 'TodoWrite', 'LS', 'WebFetch', 'WebSearch']);
@@ -355,7 +400,8 @@ const q = (p: string) => JSON.stringify(p);
 /**
  * A Seatbelt profile (macOS) with the same rules as a sandboxed check turn: reads everywhere
  * except the home folder, the Orchez home, other temp folders and credentials; writes only in the
- * folder and its temp folder; no network; no keychain. In Seatbelt the last matching rule wins,
+ * folder and its temp folder; no network beyond this computer; no keychain; no opening apps or
+ * sending Apple Events; no signals to processes outside it. In Seatbelt the last matching rule wins,
  * so the order below is the policy.
  */
 export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allowRead' | 'denyRead' | 'denyWrite'>, opts: { home?: string; pathVar?: string } = {}): string {
@@ -371,6 +417,13 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
     '(version 1)',
     '(allow default)',
     '(deny network*)',
+    // Except this computer: tests start servers and talk to them.
+    '(allow network* (local ip "localhost:*") (remote ip "localhost:*"))',
+    // Nothing through other programs: asking macOS to open an app or a .command file, or to send
+    // one an Apple Event, would run code outside the sandbox. No signals outside it either.
+    '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))',
+    '(deny signal)',
+    '(allow signal (target same-sandbox))',
     // The keychain is reached through a system service, not a file.
     '(deny mach-lookup (global-name "com.apple.SecurityServer") (global-name "com.apple.securityd.xpc") (global-name "com.apple.security.agent") (global-name "com.apple.secd"))',
     `(deny file-read* ${sub(closedReads)})`,

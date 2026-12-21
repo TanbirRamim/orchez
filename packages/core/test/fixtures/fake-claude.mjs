@@ -62,6 +62,8 @@ if (process.env.FAKE_CLAUDE_MODE === 'suite') {
   out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b1', is_error: true, content: 'Error: Exit code 1\n1 failed in 0.1s' }] }, tool_use_result: 'Error: Exit code 1\n1 failed in 0.1s' });
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b2', name: 'Bash', input: { command: 'python -m pytest' } }] } });
   out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b2', is_error: false, content: '3 passed in 0.1s' }] }, tool_use_result: { stdout: '...\n3 passed in 0.1s', stderr: '', interrupted: false } });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b4', name: 'Bash', input: { command: 'python -m pytest', run_in_background: true } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b4', is_error: false, content: 'Command running in background with ID: x1' }] }, tool_use_result: { stdout: '', stderr: '', interrupted: false } });
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b3', name: 'Bash', input: { command: 'git diff' } }] } });
   out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'b3', content: 'diff' }] } });
 }
