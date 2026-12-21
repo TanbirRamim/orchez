@@ -762,6 +762,33 @@ fn build_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum Nav {
+    /// The app's own pages and the daemon's: load in the window.
+    Stay,
+    /// Everything else a link may go to, a run's page on its own local port included.
+    Browser,
+    Block,
+}
+
+/// Where a navigation in the main window goes. Only the daemon's own port loads in the window
+/// (it is the page the window's capability is for); other local servers open in the browser.
+fn navigation(url: &Url, daemon_port: Option<u16>) -> Nav {
+    let host = url.host_str();
+    if matches!(url.scheme(), "tauri" | "about") || host == Some("tauri.localhost") {
+        return Nav::Stay;
+    }
+    let local = matches!(host, Some("127.0.0.1" | "localhost"));
+    if local && url.scheme() == "http" && daemon_port.is_some() && url.port() == daemon_port {
+        return Nav::Stay;
+    }
+    match url.scheme() {
+        "https" => Nav::Browser,
+        "http" if local => Nav::Browser,
+        _ => Nav::Block,
+    }
+}
+
 fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let opener = app.clone();
     let nav = app.clone();
@@ -772,11 +799,18 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .min_inner_size(960.0, 600.0)
         .visible(false)
         .on_navigation(move |url| {
-            let ours = matches!(url.scheme(), "tauri" | "about") || url.host_str() == Some("tauri.localhost") || url.host_str() == Some("127.0.0.1") || url.host_str() == Some("localhost");
-            if !ours && url.scheme() == "https" {
-                let _ = nav.opener().open_url(url.as_str(), None::<&str>);
+            let port = match state(&nav).engine.phase() {
+                Phase::Ready { port, .. } => Some(port),
+                _ => None,
+            };
+            match navigation(url, port) {
+                Nav::Stay => true,
+                Nav::Browser => {
+                    let _ = nav.opener().open_url(url.as_str(), None::<&str>);
+                    false
+                }
+                Nav::Block => false,
             }
-            ours
         })
         .on_new_window(move |url, _| {
             if url.scheme() == "https" || url.scheme() == "http" {
@@ -894,6 +928,21 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_daemons_port_loads_in_the_window() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        assert_eq!(navigation(&u("http://127.0.0.1:4317/#/runs/x"), Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("tauri://localhost/index.html"), Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("http://tauri.localhost/index.html"), None), Nav::Stay);
+        // a run's page on its own server, or anything else on this computer: the browser
+        assert_eq!(navigation(&u("http://127.0.0.1:51234/index.html"), Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://localhost:3000/"), Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://127.0.0.1:4317/"), None), Nav::Browser, "no engine: nothing local is ours");
+        assert_eq!(navigation(&u("https://github.com/TanbirRamim/orchez"), Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://example.com/"), Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("file:///etc/passwd"), Some(4317)), Nav::Block);
+    }
 
     #[test]
     fn crashes_close_together_add_up_and_far_apart_ones_start_over() {
