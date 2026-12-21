@@ -102,12 +102,17 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
   saveRef.current = save;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.repeat) return;
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing) return;
       // Only while this sheet is the top dialog: not under a confirmation stacked on it.
       const open = document.querySelectorAll('dialog[open]');
       if (!open[open.length - 1]?.classList.contains('drawer')) return;
-      if (e.key.toLowerCase() !== 's' && e.code !== 'KeyS') return;
+      // The physical S key only counts on layouts whose key isn't a Latin letter (Cyrillic, say):
+      // on Dvorak that key is O.
+      const key = e.key.toLowerCase();
+      if (key !== 's' && !(e.code === 'KeyS' && !/^[a-z]$/.test(key))) return;
+      // Held down, the key repeats: one save, and no repeat falls through to "Save page".
       e.preventDefault();
+      if (e.repeat) return;
       saveRef.current();
     };
     document.addEventListener('keydown', onKey);

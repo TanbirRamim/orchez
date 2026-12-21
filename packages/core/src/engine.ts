@@ -500,14 +500,16 @@ export class Engine {
     // question: a short label stands in for it in later briefings.
     const question = t.question ?? `${taskId} was blocked: ${cutAtWord((t.note ?? '').replace(/\s+/g, ' '), 200)}`;
     // Back where it was: a fix round goes on as a fix round with the reviewer's notes and its
-    // round count; a block from hitting the review limit starts the count again.
+    // round count; a block from hitting the review limit starts the count again, question or not
+    // (otherwise the next "changes" review would block it again straight away).
     const back: Task['status'] | null = t.status === 'blocked' ? (t.question && t.attempts > 0 ? 'changes' : 'todo') : null;
+    const atLimit = t.attempts > (this.store.getRun(runId)?.settings.maxFixCycles ?? Infinity);
     const owner = t.assignee && this.store.getAgent(runId, t.assignee)?.status !== 'removed' ? t.assignee : 'all';
     const msg = this.store.addMessage({ runId, from: 'user', to: owner, body: `About ${taskId}: ${text}`, taskId });
     const nt = this.store.updateTask(runId, taskId, {
       question: null,
       answers: [...t.answers, { question, answer: text, at: Date.now() }],
-      ...(back ? { status: back, ...(t.question ? {} : { attempts: 0 }) } : {}),
+      ...(back ? { status: back, ...(t.question && !atLimit ? {} : { attempts: 0 }) } : {}),
       ...(t.note?.startsWith('Waiting for your answer') ? { note: `The person answered: ${text}` } : {}),
     });
     // A paused run said it was waiting for this answer: say what it waits for now. Before the

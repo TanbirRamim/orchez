@@ -1168,4 +1168,19 @@ test('⌘S saves the job card wherever focus is in the sheet, even after a click
   await page.eval(`document.querySelector('#card-name').focus()`);
   await page.press('S', (process.platform === 'darwin' ? 4 : 2) | 8);
   await until(() => store.getAgent(run.id, agent.id)!.name === 'Saved Again', 'the second save');
+  // Held down, ⌘S repeats: a repeat neither saves again nor falls through to "Save page".
+  // On Dvorak the physical S key is O, and ⌘O is not a save.
+  await page.until(`!document.querySelector('dialog.drawer')`, 'the sheet to close after the second save');
+  await page.eval(`document.querySelector('.agent-card .stretch').click()`);
+  await page.until(`!!document.querySelector('dialog.drawer')?.open`, 'the job card sheet a third time');
+  await page.eval(setField('#card-name', 'Not Saved'));
+  const keys = await page.eval<{ repeat: boolean; dvorak: boolean }>(`(() => {
+    const send = (init) => { const e = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, metaKey: true, ctrlKey: true, ...init }); document.dispatchEvent(e); return e.defaultPrevented; };
+    return { repeat: send({ key: 's', code: 'KeyS', repeat: true }), dvorak: send({ key: 'o', code: 'KeyS' }) };
+  })()`);
+  assert.equal(keys.repeat, true, 'a repeat is kept from the browser');
+  assert.equal(keys.dvorak, false, '⌘O on Dvorak is left alone');
+  await sleep(200);
+  assert.equal(store.getAgent(run.id, agent.id)!.name, 'Saved Again', 'neither key saved');
+  assert.equal(await page.eval(`!!document.querySelector('dialog.drawer')?.open`), true);
 });

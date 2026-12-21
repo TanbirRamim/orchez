@@ -259,6 +259,58 @@ test('only a sentence that asks counts: links and code with "?" in them do not h
   assert.equal(asksSomething('Which one ("small" or "large")? I can do either.'), true);
 });
 
+test('an offer to do more is not a question: a finished task with "Want me to add tests too?" goes on to review', () => {
+  assert.equal(asksSomething('Done! Want me to add tests too?'), false);
+  assert.equal(asksSomething('Would you like me to add a dark mode? Happy to.'), false);
+  assert.equal(asksSomething('**Shall I** deploy it?'), false);
+  assert.equal(asksSomething('It works. Which colour should the button be? Want me to add more?'), true, 'a real question next to an offer still asks');
+  assert.equal(asksSomething('How hard should the computer be? Easy, Medium or Unbeatable?'), true, 'the demo run’s question still holds its task');
+  const { s, run, task, done } = store();
+  try {
+    const agent = s.getAgent(run.id, 'a')!;
+    s.updateTask(run.id, task.id, { status: 'doing' });
+    applyOutcome(s, run, agent, s.getTask(run.id, task.id)!, 'work', parseReport('<report>{"status":"done","summary":"Built it.","messages":[{"to":"user","body":"Done! Want me to add tests too?"}]}</report>'), noMerge);
+    const t = s.getTask(run.id, task.id)!;
+    assert.equal(t.status, 'review');
+    assert.equal(t.question, null);
+  } finally {
+    done();
+  }
+});
+
+test('a question the person already answered (while the turn was running) is not opened again', () => {
+  const { s, run, task, done } = store();
+  try {
+    const agent = s.getAgent(run.id, 'a')!;
+    const q = 'How hard should the computer be?';
+    s.updateTask(run.id, task.id, { status: 'doing', answers: [{ question: q, answer: 'Medium', at: 1 }] });
+    const before = s.getMessages(run.id).length;
+    applyOutcome(s, run, agent, s.getTask(run.id, task.id)!, 'work', parseReport(`<report>{"status":"done","summary":"Built it.","question":"${q}"}</report>`), noMerge);
+    const t = s.getTask(run.id, task.id)!;
+    assert.equal(t.status, 'review');
+    assert.equal(t.question, null);
+    assert.equal(s.getMessages(run.id).length, before, 'the answered question is not sent to the person again');
+  } finally {
+    done();
+  }
+});
+
+test('answering a task blocked at the review limit starts the round count again, even with a question open', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'x', providerId: 'mock', teamSize: 2 });
+    const max = t.store.getRun(run.id)!.settings.maxFixCycles;
+    const task = t.store.getTasks(run.id).find((x) => x.reviewer)!;
+    t.store.updateTask(run.id, task.id, { status: 'blocked', attempts: max + 1, question: 'Which layout?', note: 'Not approved after 3 reviews.' });
+    t.engine.answerTask(run.id, task.id, 'Two columns');
+    const cur = t.store.getTask(run.id, task.id)!;
+    assert.equal(cur.status, 'changes');
+    assert.equal(cur.attempts, 0, 'the next "changes" review must not block it again straight away');
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a question asked on a turn that could not move the task is still recorded and sent', async () => {
   // The person edits main/ while T1's turn runs, so the turn can't merge: its question must not be lost.
   class EditsMain extends QuestionTeam {

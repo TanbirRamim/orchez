@@ -1,7 +1,7 @@
 import { rmSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
-import type { Agent, Run, Task, TaskStatus } from './types.ts';
+import type { Agent, Run, Task, TaskAnswer, TaskStatus } from './types.ts';
 import type { Provider } from './providers/types.ts';
 import { ProviderError, canReadFiles, codeAccessOf } from './providers/types.ts';
 import type { ProviderRegistry } from './providers/index.ts';
@@ -382,19 +382,23 @@ function addDiscoveredTasks(store: Store, runId: string, agent: Agent, report: T
 /**
  * What the agent asked the person on this turn: its report's "question", and any message to
  * the person that asks something. A plain note to the person ("try it on your phone") isn't
- * a question and doesn't hold the task.
+ * a question and doesn't hold the task. A question the person already answered on this task
+ * isn't asked again: an answer given while the agent's turn was running reaches it on the next.
  */
-export function questionsAsked(report: TurnReport): string | null {
-  const asked = questionList(report);
+export function questionsAsked(report: TurnReport, answered: TaskAnswer[] = []): string | null {
+  const asked = questionList(report, answered);
   return asked.length ? asked.join('\n\n') : null;
 }
 
-function questionList(report: TurnReport): string[] {
+function questionList(report: TurnReport, answered: TaskAnswer[] = []): string[] {
   const asked = [report.question, ...report.messages.filter((m) => m.to === 'user' && asksSomething(m.body)).map((m) => m.body)]
     .map((q) => q?.trim())
-    .filter((q): q is string => !!q);
+    .filter((q): q is string => !!q && !answered.some((a) => a.question.includes(q)));
   return [...new Set(asked)];
 }
+
+/** "Want me to add tests too?" offers more work; it doesn't ask for anything the task needs. */
+const OFFER = /^(?:(?:and|or|also|so)\b[,\s]*)?(?:do you want me to|want me to|would you like (?:me|us) to|should i also|shall i|anything else)\b/i;
 
 /**
  * Does a note to the person ask them something? A sentence that ends in "?", not one inside a
@@ -405,7 +409,8 @@ export function asksSomething(body: string): boolean {
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`[^`]*`/g, ' ')
     .replace(/\b\w+:\/\/\S+/g, ' ');
-  return /[?？](?=\s|$|["')\]*_])/.test(prose);
+  const questions = prose.match(/[^.!?？。\n]*[?？](?=\s|$|["')\]*_])/g) ?? [];
+  return questions.some((q) => !OFFER.test(q.replace(/^[^\p{L}\p{N}]+/u, '')));
 }
 
 /**
@@ -413,12 +418,12 @@ export function asksSomething(body: string): boolean {
  * changed the task meanwhile) is still recorded, and still reaches the person.
  */
 function keepQuestion(store: Store, runId: string, agent: Agent, taskId: string, report: TurnReport, messagesPosted: boolean) {
-  const asked = questionsAsked(report);
   const cur = store.getTask(runId, taskId);
+  const asked = cur ? questionsAsked(report, cur.answers) : null;
   if (!asked || !cur || cur.status === 'done') return;
   const question = addQuestion(cur.question, asked);
   if (question !== cur.question) store.updateTask(runId, taskId, { question });
-  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : questionList(report);
+  const unsent = messagesPosted ? (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!)) ? [report.question] : []) : questionList(report, cur.answers);
   for (const body of unsent) {
     const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId });
     store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId });
@@ -444,7 +449,7 @@ export function applyOutcome(
   merge: { conflicts: string[]; markers: string[] },
 ) {
   const runId = run.id;
-  const asked = questionsAsked(report);
+  const asked = questionsAsked(report, task.answers);
   // A question stays open until the person answers it; nothing done on a turn closes it.
   const question = addQuestion(task.question, asked);
   const set = (status: TaskStatus, extra: Partial<Task> = {}) => {
@@ -456,7 +461,7 @@ export function applyOutcome(
     const msg = store.addMessage({ runId, from: agent.id, to: 'user', body, taskId: task.id });
     store.addEvent(runId, 'message', { id: msg.id, from: msg.from, to: msg.to, body: msg.body }, { agentId: agent.id, taskId: task.id });
   };
-  if (report.question && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!))) tellPerson(report.question);
+  if (report.question && asked?.includes(report.question.trim()) && !report.messages.some((m) => m.to === 'user' && m.body.includes(report.question!))) tellPerson(report.question);
   const waiting = (q: string) => `Waiting for your answer before ${task.id} can be done: ${q}`;
 
   if (kind === 'review') {
