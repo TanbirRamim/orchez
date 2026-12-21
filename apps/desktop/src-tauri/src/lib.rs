@@ -715,7 +715,31 @@ fn app_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     menu.item(&edit).item(&view).item(&window).item(&help.build()?).build()
 }
 
-fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+/// On Linux the tray needs an appindicator library, which the tray crate loads at run time
+/// and panics without (an abort, in a release build). The .deb depends on it; an AppImage or
+/// a desktop without it gets no tray instead of no app.
+#[cfg(target_os = "linux")]
+fn tray_supported() -> Result<(), String> {
+    const LIBS: [&str; 4] = ["libayatana-appindicator3.so.1", "libappindicator3.so.1", "libayatana-appindicator3.so", "libappindicator3.so"];
+    // SAFETY: these libraries run no code of their own when loaded; the handle is dropped at once.
+    if LIBS.iter().any(|name| unsafe { libloading::Library::new(*name) }.is_ok()) {
+        Ok(())
+    } else {
+        Err("no appindicator library (install libayatana-appindicator3-1)".into())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tray_supported() -> Result<(), String> {
+    Ok(())
+}
+
+fn build_tray(app: &AppHandle) -> Result<(), String> {
+    tray_supported()?;
+    build_tray_menu(app).map_err(|e| e.to_string())
+}
+
+fn build_tray_menu(app: &AppHandle) -> tauri::Result<()> {
     let status = MenuItemBuilder::with_id("status", "Starting…").enabled(false).build(app)?;
     let menu = MenuBuilder::new(app)
         .item(&status)
@@ -812,9 +836,12 @@ pub fn run() {
         ])
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
         .on_window_event(|w, e| {
-            // Closing the main window keeps Orchez in the menu bar; jobs keep running.
+            // Closing the main window keeps Orchez in the menu bar; jobs keep running. With no
+            // menu bar icon there would be no way back, so it quits instead.
             if let WindowEvent::CloseRequested { api, .. } = e {
-                if w.label() == "main" && !*state(w.app_handle()).quitting.lock().unwrap() {
+                let st = state(w.app_handle());
+                let has_tray = st.tray.lock().unwrap().is_some();
+                if w.label() == "main" && has_tray && !*st.quitting.lock().unwrap() {
                     api.prevent_close();
                     let _ = w.hide();
                 }
@@ -836,7 +863,10 @@ pub fn run() {
             });
             log(&handle, &format!("start: Orchez {} ({} {})", handle.package_info().version, std::env::consts::OS, std::env::consts::ARCH));
             handle.set_menu(app_menu(&handle)?)?;
-            build_tray(&handle)?;
+            // Without a tray the app still works; closing the window then quits (see on_window_event).
+            if let Err(e) = build_tray(&handle) {
+                log(&handle, &format!("no menu bar icon: {e}"));
+            }
             let w = build_main_window(&handle)?;
             let _ = w.show();
             let _ = w.set_focus();

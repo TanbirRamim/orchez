@@ -39,7 +39,7 @@
       "wix": { "language": "en-US" }
     },
     "linux": {
-      "deb": { "depends": ["git"], "section": "devel" },
+      "deb": { "depends": ["git", "libayatana-appindicator3-1"], "section": "devel" },
       "appimage": { "bundleMediaFramework": false }
     }
   },
