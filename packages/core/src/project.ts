@@ -195,9 +195,12 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
   }
   // Git LFS keeps big files outside git: the team's copy would have pointer files, and a change
   // to one would go back as a plain file where LFS expects a pointer. Not supported yet.
-  const lfs = [...tracked.filter((f) => f === '.gitattributes' || f.endsWith('/.gitattributes')).map((f) => [f, join(root, f)]), ['.git/info/attributes', (await git(root, ['rev-parse', '--git-path', 'info/attributes'])).stdout.trim()]].find(
-    ([, p]) => /(^|\s)filter=lfs(\s|$)/m.test(readText(isAbsolute(p) ? p : join(root, p)) ?? ''),
-  );
+  const localAttributes = (await git(root, ['rev-parse', '--git-path', 'info/attributes'])).stdout.trim();
+  const attributeFiles: [string, string][] = [
+    ...tracked.filter((f) => f === '.gitattributes' || f.endsWith('/.gitattributes')).map((f): [string, string] => [f, join(root, f)]),
+    ['.git/info/attributes', isAbsolute(localAttributes) ? localAttributes : join(root, localAttributes)],
+  ];
+  const lfs = attributeFiles.find(([, p]) => /(^|\s)filter=lfs(\s|$)/m.test(readText(p) ?? ''));
   if (lfs) {
     throw new ProjectError(
       `${tilde(root)} uses Git LFS (filter=lfs in ${lfs[0]}). Orchez can't work with LFS files yet: the team would only see their pointers, and could hand back broken ones. Pick a project without LFS.`,
