@@ -1,12 +1,35 @@
 # Orchez
 
-Orchestration made easy. Describe the job, meet your team.
+Describe the job, meet your team. Orchez is a local app that plans a small team of AI agents for your job and runs them on one shared board, where a teammate reviews and runs the work before it counts as done.
 
-Website: https://orchez.tanbirramim.com
+[![npm](https://img.shields.io/npm/v/orchez)](https://www.npmjs.com/package/orchez) [![CI](https://github.com/TanbirRamim/orchez/actions/workflows/ci.yml/badge.svg)](https://github.com/TanbirRamim/orchez/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/github/license/TanbirRamim/orchez)](LICENSE)
 
-You write what you want done. Orchez proposes a small team of AI agents and writes a job card for each one: what it is for, what it does, its rules, who it hands work to, and what "done" means. You can change any of that before the team starts and while it works. Then the agents pick up tasks from a shared board, send each other messages, review each other's work and fix what the reviewer asks for. Each agent works in its own git worktree, and finished work is merged into one result folder.
+<a href="https://youtu.be/eHWBLKIXv0U"><img src="docs/media/review-loop.gif" width="100%" alt="A real Orchez run: the Tester opens the page, runs the computer-move code, and sends the task back because the game can't be played with arrow keys."></a>
 
-Orchez does not promise a good result. What it gives you is work you can see: who is doing what, what got reviewed, what was sent back and why. You can pause, step in with a message, edit someone's job card, add or remove an agent, and resume.
+A real run with Claude Code, sped up: the Tester runs the code and sends a task back because the game can't be played with the keyboard. [Watch the 2-minute video](https://youtu.be/eHWBLKIXv0U).
+
+```sh
+npx orchez serve
+```
+
+Needs Node 22.13 or newer and git. Then open http://localhost:4317. Orchez uses an AI you already have, such as a signed-in Claude Code, or an API key. No AI set up? Pick "Demo (no AI)" to watch how a run works.
+
+[Website](https://orchez.tanbirramim.com) · [Replay a real run in your browser](https://orchez.tanbirramim.com/demo/) · [Video](https://youtu.be/eHWBLKIXv0U) · [Troubleshooting](docs/troubleshooting.md)
+
+## How it works
+
+1. You describe the job in a sentence or two. The planner proposes the smallest team that fits and a list of tasks.
+2. Each agent gets a job card: what it's for, what it does, its rules, who it hands work to and what "done" means. You can edit any card before the start or while the team works.
+3. Agents pick up tasks from a shared board and message each other. Each one works in its own git worktree, and finished work is merged into one result folder.
+4. A reviewer on the team checks finished tasks and sends them back with notes until they pass. A task that fails review twice, or a question for you, waits under "Needs you".
+5. Checks run the work. With Claude Code, reviewers run commands in a sandbox, and Orchez opens web pages in a headless browser for them. Each check says whether it ran the work, looked at the page or only read it.
+6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how.
+
+Orchez does not promise a good result. What it gives you is work you can see: who is doing what, what got reviewed, what was sent back and why. You can pause, step in with a message, edit a job card, add or remove an agent, and resume.
+
+## Works with
+
+Claude Code (your subscription) is tested end to end. Codex, Antigravity, Ollama and the API-key providers (Anthropic, OpenAI, Google Gemini, OpenRouter, Nebius Token Factory and any OpenAI-compatible server) are supported and marked experimental, because some of them have only run against test fakes so far. [Which AI it uses](#which-ai-it-uses) says how far each one has been tried.
 
 ## Status
 
@@ -279,7 +302,7 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
   - Antigravity's `auto` mode needs its terminal sandbox and a personal account. Where it isn't available, the CLI falls back to its default mode, and with `--allow-shell` file edits may then be refused.
 - Checks open a page and look at it, but they don't click through it yet. Agents can't use the internet, so research jobs rely on what the model already knows.
 - The sandboxed checks were tried on macOS (Claude Code 2.1). On Linux they rely on Claude Code's bubblewrap sandbox, which hasn't been tried with Orchez yet.
-- Nothing is packaged yet. There's no desktop app (Tauri is planned) and no one-click install.
+- There's no desktop app yet (Tauri is planned). For now it runs from npm or from a clone.
 - Tested on Node 22 and 24, on macOS and Linux (CI runs all four). An older Node stops with a message saying which version is needed. Windows hasn't been tried.
 
 Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
@@ -306,3 +329,5 @@ Thanks to everyone who has contributed: [@adarshcode007](https://github.com/adar
 ## License
 
 [MIT](LICENSE)
+
+Also by Tanbir: [Open Source Radar](https://tanbirramim.github.io/open-source-radar/), beginner issues from active projects.
