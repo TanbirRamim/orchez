@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { signalGroup } from './lease.ts';
 import { makeTempDir } from './temp.ts';
 
@@ -21,10 +21,24 @@ const CANDIDATES = [
   '/snap/bin/chromium',
 ];
 
+/** Chrome (machine-wide or per user), then Edge, which is Chromium and ships with Windows. */
+function windowsCandidates(env: NodeJS.ProcessEnv): string[] {
+  const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter((r): r is string => !!r && win32.isAbsolute(r));
+  return [
+    ...roots.map((r) => win32.join(r, 'Google', 'Chrome', 'Application', 'chrome.exe')),
+    ...roots.map((r) => win32.join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe')),
+  ];
+}
+
 /** Chrome or Chromium on this machine: `ORCHEZ_CHROME`, else the usual install places. */
-export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env.ORCHEZ_CHROME) return existsSync(env.ORCHEZ_CHROME) ? env.ORCHEZ_CHROME : null;
-  return CANDIDATES.find((p) => existsSync(p)) ?? null;
+export function findChrome(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { platform?: NodeJS.Platform; exists?: (path: string) => boolean } = {},
+): string | null {
+  const exists = opts.exists ?? existsSync;
+  if (env.ORCHEZ_CHROME) return exists(env.ORCHEZ_CHROME) ? env.ORCHEZ_CHROME : null;
+  const places = (opts.platform ?? process.platform) === 'win32' ? windowsCandidates(env) : CANDIDATES;
+  return places.find((p) => exists(p)) ?? null;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

@@ -486,3 +486,25 @@ test('guiPath on Windows re-reads the user and system PATH from the registry and
   // reg missing or failing: the current PATH is kept
   assert.equal(guiPath({ platform: 'win32', env, home: 'C:\\Users\\t', run: () => { throw new Error('ENOENT'); }, exists: (d) => d === 'C:\\old' }), 'C:\\old');
 });
+
+test('the page check finds Chrome or Edge in the usual Windows places, and nothing else there', async () => {
+  const { findChrome } = await import('../src/chrome.ts');
+  const env = { ProgramFiles: 'C:\\Program Files', 'ProgramFiles(x86)': 'C:\\Program Files (x86)', LOCALAPPDATA: 'C:\\Users\\a\\AppData\\Local' };
+  const has = (...paths: string[]) => (p: string) => paths.includes(p);
+  const chrome = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+  const userChrome = 'C:\\Users\\a\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe';
+  const edge = 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe';
+  assert.equal(findChrome(env, { platform: 'win32', exists: has(chrome, edge) }), chrome);
+  assert.equal(findChrome(env, { platform: 'win32', exists: has(userChrome) }), userChrome);
+  assert.equal(findChrome(env, { platform: 'win32', exists: has(edge) }), edge, 'Edge is Chromium and comes with Windows');
+  assert.equal(findChrome(env, { platform: 'win32', exists: has() }), null);
+  // No Program Files variables: nothing is guessed from a relative path.
+  assert.equal(findChrome({}, { platform: 'win32', exists: (p) => !p.startsWith('/') }), null);
+  // The Mac and Linux places are not looked at on Windows, and the other way round.
+  assert.equal(findChrome(env, { platform: 'win32', exists: has('/usr/bin/chromium') }), null);
+  assert.equal(findChrome(env, { platform: 'linux', exists: has(chrome) }), null);
+  assert.equal(findChrome(env, { platform: 'linux', exists: has('/usr/bin/chromium') }), '/usr/bin/chromium');
+  // ORCHEZ_CHROME still wins, and a wrong one isn't replaced by a guess.
+  assert.equal(findChrome({ ...env, ORCHEZ_CHROME: 'D:\\chrome.exe' }, { platform: 'win32', exists: has('D:\\chrome.exe', chrome) }), 'D:\\chrome.exe');
+  assert.equal(findChrome({ ...env, ORCHEZ_CHROME: 'D:\\gone.exe' }, { platform: 'win32', exists: has(chrome) }), null);
+});
