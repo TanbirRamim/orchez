@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -129,6 +129,7 @@ test('bad flag values are usage errors with the rule spelled out', () => {
 
 test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-cli-'));
+  let child: ChildProcess | undefined;
   try {
     assert.equal(orchez(home, ['run', 'make a page', '--provider', 'mock', '--agents', '2', '-y', '-q']).status, 0);
     const none = orchez(home, ['open', 'last']);
@@ -137,12 +138,17 @@ test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', a
     assert.match(none.stderr, /Open the result folder instead/);
     const main = join(home, 'runs', readdirSync(join(home, 'runs'))[0], 'main');
     writeFileSync(join(main, 'index.html'), '<h1>hi</h1>');
-    const child = spawn(process.execPath, [BIN, 'open', 'last'], { env: cleanEnv(home, { ORCHEZ_NO_BROWSER: '1' }) });
+    // Windows has no Ctrl-C for another process: stop it over IPC there, as the desktop app does.
+    const win = process.platform === 'win32';
+    child = spawn(process.execPath, [BIN, 'open', 'last'], {
+      env: cleanEnv(home, { ORCHEZ_NO_BROWSER: '1' }),
+      stdio: ['ignore', 'pipe', 'pipe', ...(win ? (['ipc'] as const) : [])],
+    });
     let out = '';
-    child.stdout.on('data', (b: Buffer) => (out += b.toString()));
+    child.stdout!.on('data', (b: Buffer) => (out += b.toString()));
     const url = await new Promise<string>((res, rej) => {
       const t = setTimeout(() => rej(new Error(`no address in: ${out}`)), 20_000);
-      child.stdout.on('data', () => {
+      child!.stdout!.on('data', () => {
         const m = /http:\/\/127\.0\.0\.1:\d+\/index\.html/.exec(out);
         if (m) {
           clearTimeout(t);
@@ -150,17 +156,28 @@ test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', a
         }
       });
     });
-    assert.match(out, /Serving .*\/main \(read-only\)/);
+    assert.match(out, /Serving .*[\\/]main \(read-only\)/);
     assert.equal(await (await fetch(url)).text(), '<h1>hi</h1>');
     assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+    const running = child;
     const code = await new Promise<number | null>((res) => {
-      child.once('exit', (c) => res(c));
-      child.kill('SIGINT');
+      running.once('exit', (c) => res(c));
+      if (win) running.send({ type: 'shutdown' });
+      else running.kill('SIGINT');
     });
     assert.equal(code, 0);
     await assert.rejects(fetch(url));
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    // A failed check must not leave the server running: it holds the database open (EBUSY on
+    // Windows) and keeps the test file from ending.
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const c = child;
+      await new Promise((r) => {
+        c.once('exit', r);
+        c.kill('SIGKILL');
+      });
+    }
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 

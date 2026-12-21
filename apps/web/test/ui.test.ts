@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, findChrome, moreTurns, type Provider, type ProviderAvailability } from '@orchez/core';
+import { AnthropicProvider, MockProvider, OPENAI_PRESETS, OpenAIChatProvider, ProviderRegistry, findChrome, killTree, moreTurns, type Provider, type ProviderAvailability } from '@orchez/core';
 import { startDaemon, type DaemonHandle } from '../../daemon/src/server.ts';
 
 // The same lookup the page check uses, so Windows (Chrome or Edge) runs these too.
@@ -187,15 +187,15 @@ before(async () => {
 
 after(async () => {
   page?.close();
-  if (chrome?.pid) {
-    try {
-      process.kill(-chrome.pid, 'SIGKILL'); // only the Chrome we started, and its helpers
-    } catch {}
-  }
+  // Only the Chrome we started, and its helpers. On Windows that's taskkill /T: process.kill(-pid)
+  // isn't there, and a browser left running kept this test process alive until CI's timeout.
+  if (chrome?.pid) killTree(chrome.pid, 'SIGKILL');
+  chrome?.stderr?.destroy();
   await daemon?.close();
   models?.close();
   if (home) rmSync(home, { recursive: true, force: true });
-  if (profile) rmSync(profile, { recursive: true, force: true });
+  // A renderer can hold profile files for a moment after Windows ends the tree.
+  if (profile) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
 const skip = CHROME ? false : 'Chrome not found (set ORCHEZ_CHROME)';
