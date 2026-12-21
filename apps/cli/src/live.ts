@@ -13,7 +13,9 @@ import {
   countsText,
   openQuestions,
   toJobCard,
+  toolchainSummary,
   type Agent,
+  type RunNote,
   type DescribedEvent,
   type Engine,
   type Run,
@@ -116,6 +118,13 @@ export function printTeam(ctx: Ctx, runId: string) {
   }
   p.line();
   printBoard(ctx, runId);
+  // What the finished job must do, as the planner read it from the job; the checks tick these.
+  if (run.acceptance.length && run.status !== 'done') {
+    p.line();
+    p.line(p.c.bold('Done when'));
+    const idW = Math.max(...run.acceptance.map((c) => c.id.length));
+    for (const c of run.acceptance) p.line(`  ${p.c.dim(c.id.padEnd(idW))}  ${wrap(c.text, p.width - 1, idW + 4)}`);
+  }
 }
 
 export function printBoard(ctx: Ctx, runId: string) {
@@ -370,9 +379,14 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   if (run.project) rows.push(['Project', tildify(run.project.root)]);
   const suite = report?.suite;
   if (suite) rows.push(['Tests', suiteRow(suite)]);
+  if (report?.toolchain) rows.push(['Tools', toolchainSummary(report.toolchain)]);
   if (hb) rows.push(['Branch', `${hb.branch} (${hb.files} changed file${hb.files === 1 ? '' : 's'}; your checked-out branch wasn't touched)`]);
   rows.push(['Result', tildify(join(run.workspace, 'main'))]);
-  for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
+  for (const [k, v] of rows) {
+    p.line(`  ${p.c.dim(k.padStart(6))}  ${p.tty ? wrap(v, p.width - 1, 10) : v}`);
+    // What Orchez couldn't prepare is about this computer, not the work: dim, not a note.
+    if (k === 'Tools') for (const n of report?.toolchain?.notes ?? []) p.line(`          ${p.c.dim(p.tty ? wrap(n, p.width - 1, 10) : n)}`);
+  }
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
   printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null, acceptance: [], toolchain: null });
@@ -434,11 +448,24 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
     p.line(p.c.bold('Not run or opened'));
     for (const t of report.notVerified) line(p.c.dim(p.sym.idle), t);
   }
-  if (report.notes.length) {
+  if (report.acceptance.length) {
+    p.line();
+    p.line(p.c.bold('Done when'));
+    const aw = Math.max(idW, ...report.acceptance.map((a) => a.id.length));
+    for (const a of report.acceptance) {
+      const mark = a.state === 'met' ? p.c.green(p.sym.ok) : a.state === 'not-met' ? p.c.yellow(p.sym.warn) : p.c.dim(p.sym.idle);
+      const detail = a.state === 'open' ? 'no check confirmed it' : `${a.state === 'met' ? 'met' : 'not met'}${a.by ? `, ${nm(a.by)}` : ''}${a.evidence ? `: ${flat(a.evidence)}` : ''}`;
+      const text = `${a.text} ${p.c.dim(`${p.sym.dot} ${detail}`)}`;
+      p.line(`  ${mark} ${p.c.dim(a.id.padEnd(aw))}  ${p.tty ? wrap(text, p.width - 1, aw + 6) : text}`);
+    }
+  }
+  // Unmet criteria are already in the list above.
+  const notes = report.notes.filter((n) => !(n.kind === 'acceptance' && report.acceptance.length));
+  if (notes.length) {
     p.line();
     p.line(p.c.bold('Notes'));
-    for (const n of report.notes) {
-      const who = n.kind === 'concern' ? `${n.by ? nm(n.by) : 'the check'}, while approving` : 'Orchez, from the test runs';
+    for (const n of notes) {
+      const who = noteSource(n, nm);
       const text = `${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
       p.line(`  ${p.c.yellow(p.sym.warn)} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
     }
@@ -450,6 +477,22 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
       const text = `${style(nm(r.from))(nm(r.from))}: ${flat(r.body)}`;
       p.line(`  ${p.c.yellow(p.sym.warn)} ${p.tty ? wrap(text, p.width - 1, 4) : text}`);
     }
+  }
+}
+
+/** Who a note comes from, in a few words. */
+export function noteSource(n: RunNote, name: (id: string | null) => string): string {
+  switch (n.kind) {
+    case 'concern':
+      return `${n.by ? name(n.by) : 'the check'}, while approving`;
+    case 'acceptance':
+      return n.by ? `${name(n.by)}'s check` : 'no check confirmed it';
+    case 'hygiene':
+      return 'Orchez, from the diff';
+    case 'proof':
+      return 'Orchez, from the new tests on the starting code';
+    default:
+      return 'Orchez, from the test runs';
   }
 }
 

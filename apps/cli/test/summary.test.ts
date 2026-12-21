@@ -65,3 +65,49 @@ test('a run done with notes is "Done, with notes", lists each note, and says wha
     await t.cleanup();
   }
 });
+
+test('the summary ticks off the acceptance criteria, names the prepared toolchains, and says where each note comes from', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const reviewer = t.store.getAgents(run.id).find((a) => a.id !== t.store.getTask(run.id, 'T1')!.assignee)!;
+    t.store.updateRun(run.id, {
+      tested: true,
+      notes: 3,
+      acceptance: [
+        { id: 'A1', text: 'Arguments show their help text' },
+        { id: 'A2', text: 'A deprecated argument without help still shows (DEPRECATED)' },
+        { id: 'A3', text: 'The docs say arguments can have help' },
+      ],
+    });
+    t.store.addEvent(
+      run.id,
+      'turn.end',
+      {
+        kind: 'review',
+        status: 'done',
+        verdict: 'approve',
+        summary: 'ok',
+        verified: { method: 'executed', how: 'Ran it.', stated: true },
+        acceptance: [
+          { id: 'A1', met: true, evidence: 'cli --help lists it' },
+          { id: 'A2', met: false, evidence: 'no row without help' },
+        ],
+      },
+      { agentId: reviewer.id, taskId: 'T1' },
+    );
+    t.store.addEvent(run.id, 'toolchain.ready', { bin: '/c/bin', readPaths: ['/c'], pythons: [{ version: '3.8', packages: true }, { version: '3.9', packages: true }, { version: '3.10', packages: true }], tools: ['mypy'], srcLayout: false, notes: ['Python 3.14 couldn’t be installed: offline'], ms: 1 });
+    const tree = t.store.eventsOfType(run.id, 'run.status').filter((e) => e.data.status === 'done').at(-1)!.data.tree;
+    t.store.addEvent(run.id, 'hygiene.checked', { tree, findings: [{ kind: 'unused-import', file: 'a.py', line: 1, text: 'a.py:1 imports `sys` but never uses it.' }] });
+    const out = new Sink();
+    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+    assert.match(out.data, /Done when\n {2}✓ A1 {2}Arguments show their help text · met, .+: cli --help lists it\n {2}! A2 {2}A deprecated argument without help still shows \(DEPRECATED\) · not met, .+: no row without help\n {2}○ A3 {2}The docs say arguments can have help · no check confirmed it/);
+    assert.match(out.data, /Tools {2}Python 3\.8–3\.10 with the project's dependencies and pytest; mypy\n {10}Python 3\.14 couldn’t be installed: offline/);
+    assert.match(out.data, /a\.py:1 imports `sys` but never uses it\. · Orchez, from the diff/);
+    assert.doesNotMatch(out.data, /A2 is not met/, 'an unmet criterion is listed once');
+  } finally {
+    await t.cleanup();
+  }
+});

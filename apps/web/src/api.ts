@@ -104,7 +104,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result: a check's reservation, flaky or new test failures. */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene' | 'proof';
   taskId?: string;
   by?: string;
   text: string;
@@ -129,6 +129,23 @@ export interface SuiteSummary {
   flaky: string[];
 }
 
+/** One acceptance criterion the planner set, and what the latest check said about it. */
+export interface AcceptanceItem {
+  id: string;
+  text: string;
+  state: 'met' | 'not-met' | 'open';
+  evidence: string | null;
+  by: string | null;
+  taskId: string | null;
+}
+
+/** The Python versions and checkers Orchez prepared for the team. */
+export interface Toolchain {
+  pythons: { version: string; packages: boolean }[];
+  tools: string[];
+  notes: string[];
+}
+
 /** GET /api/runs/:id/report: what was checked and how, what wasn't, and what the team asks. */
 export interface RunCheckReport {
   tested: boolean;
@@ -141,6 +158,9 @@ export interface RunCheckReport {
   suite: SuiteSummary | null;
   /** The result's web page (index.html), if it has one. */
   page: string | null;
+  /** What the finished job must do, ticked by the checks (older daemons leave it out). */
+  acceptance?: AcceptanceItem[];
+  toolchain?: Toolchain | null;
   abilities: { checksRunCode: 'none' | 'sandbox' | 'unconfined'; workRunsCode: 'none' | 'sandbox' | 'unconfined'; pageCheck: boolean } | null;
 }
 

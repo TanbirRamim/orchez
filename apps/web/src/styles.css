@@ -2718,10 +2718,12 @@ details[open] > summary .chev {
   line-height: 1.45;
 }
 .notes-group,
+.acceptance-group,
 .suite-group {
   border-top: 1px solid var(--line);
 }
-.checks > .notes-group:first-child {
+.checks > .notes-group:first-child,
+.checks > .acceptance-group:first-child {
   border-top: 0;
 }
 .notes .note-text {

@@ -1345,8 +1345,9 @@ test('a run whose check passed with a reservation is amber "Done, with notes", a
     assert.equal(store.getRun(run.id)!.status, 'done');
     // The check approved T1 with a reservation.
     const reviewer = store.getAgents(run.id).find((a) => a.id !== store.getTask(run.id, 'T1')!.assignee)!.id;
-    store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.'] }, { agentId: reviewer, taskId: 'T1' });
-    store.updateRun(run.id, { tested: true, notes: 1 });
+    store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.'], acceptance: [{ id: 'A1', met: true, evidence: 'python3 app.py printed hello' }] }, { agentId: reviewer, taskId: 'T1' });
+    store.updateRun(run.id, { tested: true, notes: 1, acceptance: [{ id: 'A1', text: 'The greeting says hello' }, { id: 'A2', text: 'The README shows the new greeting' }] });
+    store.addEvent(run.id, 'toolchain.ready', { bin: '/c/bin', readPaths: ['/c'], pythons: [{ version: '3.9', packages: true }, { version: '3.10', packages: true }, { version: '3.11', packages: true }], tools: ['mypy'], srcLayout: false, notes: [], ms: 1 });
 
     await page.goto(`${base()}/#/run/${run.id}`);
     await page.until(`[...document.querySelectorAll('.pill')].some((p) => p.textContent.includes('Done, with notes'))`, 'the amber status pill');
@@ -1358,6 +1359,12 @@ test('a run whose check passed with a reservation is amber "Done, with notes", a
     assert.deepEqual(note, { text: 'At width 1 a wide character becomes a space.', shown: true });
     const facts = await page.eval<string>(`document.querySelector('.suite-facts').textContent`);
     assert.match(facts, /Already failing before this run1/);
+    // The acceptance checklist: what a check confirmed, and what none did (that makes it amber too).
+    const done = await page.eval<string[]>(`[...document.querySelectorAll('.acceptance-group li')].map((li) => li.textContent)`);
+    assert.deepEqual(done, ['A1The greeting says helloMet, by ' + store.getAgents(run.id).find((a) => a.id === reviewer)!.name + 'python3 app.py printed hello', 'A2The README shows the new greetingNo check confirmed it']);
+    const tools = await page.eval<string>(`[...document.querySelectorAll('.suite-facts')].at(-1).textContent`);
+    assert.equal(tools, 'Python3.9–3.11 with the project’s dependenciesCheckersmypy');
+    await page.eval(`document.querySelector('.acceptance-group')?.scrollIntoView({ block: 'center' })`);
     await page.shot('result-with-notes');
     await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
     try {
