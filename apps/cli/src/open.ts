@@ -3,7 +3,7 @@
 
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { Workspace, findEntryPage, startSiteServer, type Run } from '@orchez/core';
+import { Workspace, findEntryPage, onShutdown, startSiteServer, type Run } from '@orchez/core';
 import { CliError, tildify } from './ui.ts';
 import type { Ctx } from './live.ts';
 
@@ -39,10 +39,13 @@ export async function openPage(ctx: Ctx, run: Run): Promise<number> {
   p.line(`  ${p.c.cyan(url)}`);
   const opened = await openInBrowser(url);
   ui.err.line(p.c.dim(opened ? 'Opened it in your browser. Press Ctrl-C to stop.' : 'Open that address in your browser. Press Ctrl-C to stop.'));
+  // Ctrl-C, SIGTERM, Ctrl-Break on Windows, or a `shutdown` message from a parent over IPC
+  // (Windows has no Ctrl-C for another process).
+  let off = () => {};
   await new Promise<void>((res) => {
-    process.once('SIGINT', () => res());
-    process.once('SIGTERM', () => res());
+    off = onShutdown(res);
   });
+  off();
   await site.close();
   return 0;
 }

@@ -160,8 +160,12 @@ test('orchez open serves the result page read-only on 127.0.0.1 until Ctrl-C', a
     assert.equal(await (await fetch(url)).text(), '<h1>hi</h1>');
     assert.equal((await fetch(url, { method: 'POST' })).status, 405);
     const running = child;
-    const code = await new Promise<number | null>((res) => {
-      running.once('exit', (c) => res(c));
+    const code = await new Promise<number | null>((res, rej) => {
+      const t = setTimeout(() => rej(new Error('orchez open did not stop within 20s')), 20_000);
+      running.once('exit', (c) => {
+        clearTimeout(t);
+        res(c);
+      });
       if (win) running.send({ type: 'shutdown' });
       else running.kill('SIGINT');
     });
