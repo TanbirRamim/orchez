@@ -48,7 +48,7 @@ export function sweepStaleHooksDirs(dir = tmpdir()): void {
 /**
  * An empty folder for `core.hooksPath`, so no hook in a run's repository (or the user's
  * global config) runs when Orchez commits. `/dev/null` did this on POSIX, but Git for Windows
- * may resolve it to `C:\dev\null`, which then could hold hooks. Made once per process in the
+ * may resolve it to `C:\dev\null`, which then could hold hooks. Used on Windows only. Made once per process in the
  * temp folder (0700, named after the process), made again if it was removed or is no longer
  * empty, removed on exit; folders of processes that died without that are swept.
  */
@@ -67,7 +67,7 @@ export function emptyHooksDir(): string {
 
 /**
  * `-c` options every git command of Orchez gets, whatever the user's git config says:
- * - no hooks (an empty hooks folder);
+ * - no hooks (`/dev/null` on POSIX, an empty hooks folder on Windows);
  * - no line-ending conversion: Git for Windows defaults to `core.autocrlf=true`, which would
  *   rewrite agents' files to CRLF on checkout and make merges and diffs churn;
  * - on Windows, long paths, since agent worktrees sit a few folders deep and an agent's
@@ -75,8 +75,10 @@ export function emptyHooksDir(): string {
  */
 export function gitPlatformConfig(opts: { platform?: NodeJS.Platform; hooksDir?: string } = {}): string[] {
   const platform = opts.platform ?? process.platform;
-  const hooks = opts.hooksDir ?? emptyHooksDir();
-  const out = ['-c', `core.hooksPath=${platform === 'win32' ? hooks.replace(/\\/g, '/') : hooks}`, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf'];
+  // On POSIX /dev/null: it can never hold a hook. A folder in the temp dir could, since an
+  // agent's sandbox may write there between the emptiness check and the commit.
+  const hooks = platform === 'win32' ? (opts.hooksDir ?? emptyHooksDir()).replace(/\\/g, '/') : '/dev/null';
+  const out = ['-c', `core.hooksPath=${hooks}`, '-c', 'core.autocrlf=false', '-c', 'core.eol=lf'];
   if (platform === 'win32') out.push('-c', 'core.longpaths=true');
   return out;
 }

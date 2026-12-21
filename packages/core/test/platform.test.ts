@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -310,6 +311,10 @@ test('the Windows sweep script only kills descendants started after the agent', 
   assert.match(s, /CreationDate/);
   assert.match(s, /Stop-Process -Id \$k -Force/);
   assert.throws(() => windowsDescendantsScript(Number.NaN, 0), /pid/);
+  // If the root's pid now belongs to a newer process, that process's children are not ours:
+  // only children created before it started are taken.
+  assert.match(s, /\$holder = \$all \| Where-Object \{ \$_.ProcessId -eq \$root \}/);
+  assert.match(s, /\$p -ne \$root -or \$c\.CreationDate\.ToUniversalTime\(\) -lt \$until/);
 });
 
 test('sweepTree runs the sweep through PowerShell on Windows and does nothing elsewhere', async () => {
@@ -339,12 +344,14 @@ test('windowsStartedAt reads the start time from PowerShell, and is null when it
 // ---------------------------------------------------------------------------
 // git: hooks, line endings, long paths
 
-test('git config: hooks point at an empty folder (never /dev/null), line endings are left alone, long paths on Windows', () => {
+test('git config: hooks point at /dev/null on POSIX and an empty folder on Windows, line endings are left alone, long paths on Windows', () => {
+  // A folder in the temp dir could be written by an agent (its sandbox allows $TMPDIR)
+  // between the emptiness check and the commit; /dev/null can't hold a hook.
   const posixArgs = gitPlatformConfig({ platform: 'linux', hooksDir: '/tmp/orchez-nohooks-x' });
-  assert.ok(!posixArgs.join(' ').includes('/dev/null'));
   const pairs = (a: string[]) => a.filter((_, i) => i % 2 === 1);
   assert.ok(posixArgs.every((x, i) => i % 2 === 1 || x === '-c'));
-  assert.deepEqual(pairs(posixArgs), ['core.hooksPath=/tmp/orchez-nohooks-x', 'core.autocrlf=false', 'core.eol=lf']);
+  assert.deepEqual(pairs(posixArgs), ['core.hooksPath=/dev/null', 'core.autocrlf=false', 'core.eol=lf']);
+  assert.deepEqual(pairs(gitPlatformConfig({ platform: 'darwin' })), ['core.hooksPath=/dev/null', 'core.autocrlf=false', 'core.eol=lf']);
   const winArgs = gitPlatformConfig({ platform: 'win32', hooksDir: 'C:\\Temp\\orchez-nohooks-x' });
   assert.deepEqual(pairs(winArgs), ['core.hooksPath=C:/Temp/orchez-nohooks-x', 'core.autocrlf=false', 'core.eol=lf', 'core.longpaths=true']);
 });
@@ -507,4 +514,22 @@ test('the page check finds Chrome or Edge in the usual Windows places, and nothi
   // ORCHEZ_CHROME still wins, and a wrong one isn't replaced by a guess.
   assert.equal(findChrome({ ...env, ORCHEZ_CHROME: 'D:\\chrome.exe' }, { platform: 'win32', exists: has('D:\\chrome.exe', chrome) }), 'D:\\chrome.exe');
   assert.equal(findChrome({ ...env, ORCHEZ_CHROME: 'D:\\gone.exe' }, { platform: 'win32', exists: has(chrome) }), null);
+});
+
+test("a Chrome that leaves an undeletable profile behind still reports why it didn't start", { skip: process.platform === 'win32' ? 'POSIX file modes stand in for a locked file' : false }, async () => {
+  const { launchChrome } = await import('../src/chrome.ts');
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-chrome-'));
+  let profile = '';
+  try {
+    // A "Chrome" that leaves a folder it can't remove in its profile, the way a renderer still
+    // holding files makes rmSync fail with EBUSY on Windows, then exits without a DevTools port.
+    const bin = join(dir, 'chrome');
+    writeFileSync(bin, '#!/bin/sh\nfor a in "$@"; do case "$a" in --user-data-dir=*) p="${a#--user-data-dir=}";; esac; done\nmkdir -p "$p/locked" && touch "$p/locked/f" && chmod 500 "$p/locked"\necho "$p" > "' + join(dir, 'profile') + '"\nexit 3\n', { mode: 0o755 });
+    await assert.rejects(launchChrome({ bin, timeoutMs: 5000 }), /Chrome did not start: exited \(3\)/);
+    profile = readFileSync(join(dir, 'profile'), 'utf8').trim();
+  } finally {
+    if (profile) spawnSync('chmod', ['-R', 'u+w', profile]);
+    if (profile) rmSync(profile, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

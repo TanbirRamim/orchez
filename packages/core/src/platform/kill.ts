@@ -72,8 +72,12 @@ export function windowsDescendantsScript(pid: number, sinceMs: number): string {
     `$root = ${pid}`,
     `$since = [DateTime]::Parse('${since}').ToUniversalTime()`,
     `$all = @(Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId, CreationDate)`,
+    // The root has exited, so its pid may already belong to a newer, unrelated process: then
+    // only children created before that process started are the agent's.
+    `$holder = $all | Where-Object { $_.ProcessId -eq $root } | Select-Object -First 1`,
+    `$until = if ($holder -and $holder.CreationDate -and $holder.CreationDate.ToUniversalTime() -gt $since.AddSeconds(2)) { $holder.CreationDate.ToUniversalTime() } else { [DateTime]::MaxValue }`,
     `$queue = @($root); $kill = @(); $i = 0`,
-    `while ($i -lt $queue.Count) { $p = $queue[$i]; $i++; foreach ($c in $all) { if ($c.ParentProcessId -eq $p -and $c.ProcessId -ne $p -and $c.CreationDate -and $c.CreationDate.ToUniversalTime() -ge $since -and -not ($queue -contains $c.ProcessId)) { $queue += $c.ProcessId; $kill += $c.ProcessId } } }`,
+    `while ($i -lt $queue.Count) { $p = $queue[$i]; $i++; foreach ($c in $all) { if ($c.ParentProcessId -eq $p -and $c.ProcessId -ne $p -and $c.CreationDate -and $c.CreationDate.ToUniversalTime() -ge $since -and ($p -ne $root -or $c.CreationDate.ToUniversalTime() -lt $until) -and -not ($queue -contains $c.ProcessId)) { $queue += $c.ProcessId; $kill += $c.ProcessId } } }`,
     `foreach ($k in $kill) { Stop-Process -Id $k -Force -ErrorAction SilentlyContinue }`,
   ].join('\n');
 }

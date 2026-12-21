@@ -164,7 +164,13 @@ export async function launchChrome(
       const until = Date.now() + 3000;
       while (!exited && Date.now() < until) await sleep(20);
     }
-    rmSync(profile, { recursive: true, force: true });
+    // On Windows a renderer can hold profile files for a moment after Chrome exits. A folder
+    // that won't go is left for the temp sweep; it must not hide why the check stopped.
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // left behind
+    }
   };
   try {
     const portFile = join(profile, 'DevToolsActivePort');
