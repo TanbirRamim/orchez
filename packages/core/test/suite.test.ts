@@ -136,6 +136,11 @@ test('only commands that just look count as not changing anything', () => {
     assert.ok(readOnlyCommand(c), c);
   for (const c of ['python fix.py', "sed -i '' s/a/b/ x.py", 'echo hi > a.txt', 'git checkout -- x', 'find . -delete', 'cat a | tee b', 'rm a', 'git stash', 'echo $(touch x)'])
     assert.ok(!readOnlyCommand(c), c);
+  // Looking commands with an option, an argument or a script command that writes a file or runs one.
+  for (const c of ['sort -o out.txt a.txt', 'sort --output=out.txt a.txt', 'uniq a.txt out.txt', 'tree -o out.txt', "sed -n 's/a/b/w out.txt' x.py", "sed -n '1w out.txt' x.py", "sed -n '/x/W out.txt' x.py", 'rg --pre ./run.sh foo', 'rg --pre=./run.sh foo', 'file -C -m magic'])
+    assert.ok(!readOnlyCommand(c), c);
+  for (const c of ['sort a.txt', 'uniq -c a.txt', 'tree src', "sed -n '/word/p' x.py", "sed -n '/hello world/,/end/p' x.py", 'rg -n foo src'])
+    assert.ok(readOnlyCommand(c), c);
 });
 
 test('the suite step that tells about the final code is the last one with no change after it', () => {

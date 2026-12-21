@@ -315,8 +315,15 @@ export function readOnlyCommand(cmd: string): boolean {
     }
     if (w === 'sed') {
       if (!rest.includes('-n') || rest.some((x) => /^-[a-zA-Z]*i/.test(x) || x === '--in-place')) return false;
+      // A script's w/W command (or s///w flag) writes a file; GNU sed's e runs a command.
+      if (/(?:^|['"\s;{}0-9$/])[wWe]\s+\S/.test(rest.join(' '))) return false;
       continue;
     }
+    // Looking commands with an option or argument that writes a file or runs a program.
+    if ((w === 'sort' && rest.some((x) => /^-[a-zA-Z]*o|^--output/.test(x))) || (w === 'tree' && rest.some((x) => /^-[a-zA-Z]*o/.test(x)))) return false;
+    if (w === 'uniq' && rest.filter((x) => !x.startsWith('-')).length > 1) return false;
+    if (w === 'rg' && rest.some((x) => /^--pre(?:=|$)/.test(x))) return false;
+    if (w === 'file' && rest.some((x) => x === '-C' || x === '--compile')) return false;
     if (w === 'find') {
       if (rest.some((x) => /^-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)$/.test(x))) return false;
       continue;
