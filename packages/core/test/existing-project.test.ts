@@ -108,7 +108,7 @@ test('a run in an existing project: planned against the code, built in a copy, h
     assert.match(done.statusNote!, /Your project has a new branch, orchez\/fix-the-greeting, with the changes \(2 files\)\. Review it and merge it yourself\./);
     assert.equal(done.project!.handback!.branch, 'orchez/fix-the-greeting');
     const handed = t.store.eventsAfter(run.id, 0, 999).find((e) => e.type === 'run.handback')!;
-    assert.equal(describeEvent(handed, t.store.getAgents(run.id)).text, 'Handed the work back as the branch orchez/fix-the-greeting in your project (2 changed files)');
+    assert.equal(describeEvent(handed, t.store.getAgents(run.id))?.text, 'Handed the work back as the branch orchez/fix-the-greeting in your project (2 changed files)');
 
     // The maker ran in the same sandbox as the checks, with the project's dependencies readable.
     const fix = agentic.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
