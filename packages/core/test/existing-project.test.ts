@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLANNER_MARKER, ProjectError, claudeSandboxSettings, describeEvent, git, runUsage, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { PLANNER_MARKER, ProjectError, Workspace, claudeSandboxSettings, describeEvent, git, runUsage, sandboxPolicy, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 const TMP = realpathSync(tmpdir());
@@ -227,15 +227,23 @@ test('the work can be handed back before the run ends, and again later', async (
   }
 });
 
-test('sandbox settings: a project’s linked dependencies are readable, never writable', () => {
+test('sandbox settings: a project’s linked dependencies are readable, never writable, by Bash or by Write and Edit', () => {
   const deps = realpathSync(mkdtempSync(join(TMP, 'oz-deps-')));
   try {
-    const s = claudeSandboxSettings({ root: '/runs/r1/worktrees/maker', denyRead: ['/o'], denyWrite: ['/runs/r1/main'], allowRead: [deps] }, { env: {}, home: '/home/u' });
+    const ws = new Workspace('/runs/r1');
+    const s = claudeSandboxSettings(sandboxPolicy('/o', ws, 'maker', [deps]), { env: {}, home: '/home/u' });
     assert.ok(s.sandbox.filesystem.allowRead.includes(deps));
-    assert.ok(!s.sandbox.filesystem.denyWrite.includes(deps));
+    // Bash: the OS sandbox refuses writes there.
+    assert.ok(s.sandbox.filesystem.denyWrite.includes(deps));
+    // Claude's own tools: an Edit rule (which covers Write too) on the folder and all in it.
+    assert.ok(s.permissions.deny.includes(`Edit(/${deps})`), s.permissions.deny.join('\n'));
+    assert.ok(s.permissions.deny.includes(`Edit(/${deps}/**)`));
+    // No rule covers the worktree itself.
+    assert.ok(!s.permissions.deny.some((r) => r.includes('/runs/r1')), s.permissions.deny.join('\n'));
     assert.equal(s.permissions.blockWritesOutsideWorkingDirectories, true);
-    const plain = claudeSandboxSettings({ root: '/runs/r1/worktrees/maker', denyRead: ['/o'], denyWrite: [] }, { env: {}, home: '/home/u' });
+    const plain = claudeSandboxSettings(sandboxPolicy('/o', ws, 'maker'), { env: {}, home: '/home/u' });
     assert.ok(!plain.sandbox.filesystem.allowRead.includes(deps));
+    assert.ok(!plain.permissions.deny.some((r) => r.includes(deps)));
   } finally {
     rmSync(deps, { recursive: true, force: true });
   }

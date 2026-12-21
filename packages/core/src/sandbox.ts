@@ -25,7 +25,7 @@ export interface SandboxPolicy {
   denyRead: string[];
   /** Folders that must never be written, even if the sandbox would allow them (the run's main/ and its .git). */
   denyWrite: string[];
-  /** Folders outside the worktree it may read, never write: a project's linked dependencies. */
+  /** Folders outside the worktree it may read, never write (Bash or Write/Edit): a project's linked dependencies. */
   allowRead?: string[];
 }
 
@@ -141,7 +141,14 @@ export function claudeSandboxSettings(policy: SandboxPolicy, opts: { env?: NodeJ
       // Orchez home is ~/.orchez) would refuse every command. The sandbox rules below still
       // close those folders around the worktree.
       // `/**` covers a folder's contents and the bare path a plain file such as ~/.netrc.
-      deny: sensitive.filter((p) => !inside(root, real(p)) && !inside(root, p)).flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]),
+      deny: [
+        ...sensitive.filter((p) => !inside(root, real(p)) && !inside(root, p)).flatMap((p) => [`Read(/${p})`, `Read(/${p}/**)`]),
+        // A project's linked dependencies: the sandbox keeps Bash from writing them, and these
+        // keep Claude's own Write and Edit from it too, through the link in the worktree as well
+        // (an Edit rule covers Write and NotebookEdit, and matches a path a link leads to).
+        // main/ is outside the worktree and the .git pointer is a path Claude Code protects.
+        ...[...new Set((policy.allowRead ?? []).map(real))].filter((p) => !inside(root, p)).flatMap((p) => [`Edit(/${p})`, `Edit(/${p}/**)`]),
+      ],
     },
     sandbox: {
       enabled: true,
