@@ -36,9 +36,12 @@ const earlierAlive = () => {
       }
     });
 };
-if (log) appendFileSync(log, JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), stdin, system, systemMode, apiKey: process.env.ANTHROPIC_API_KEY ?? null, baseUrl: process.env.ANTHROPIC_BASE_URL ?? null, earlierAlive: earlierAlive() }) + '\n');
+const call = JSON.stringify({ pid: process.pid, args, cwd: process.cwd(), stdin, system, systemMode, apiKey: process.env.ANTHROPIC_API_KEY ?? null, baseUrl: process.env.ANTHROPIC_BASE_URL ?? null, earlierAlive: earlierAlive() }) + '\n';
 const out = (o) => process.stdout.write(JSON.stringify(o) + '\n');
+// Write the init line before recording the call: a test may kill -9 the daemon as soon as it
+// sees the record, and a write to the dead daemon's pipe fails with EPIPE, which ends this process.
 out({ type: 'system', subtype: 'init', model: 'fake-model', apiKeySource: 'none' });
+if (log) appendFileSync(log, call);
 if (process.env.FAKE_CLAUDE_MODE === 'hang') {
   setInterval(() => {}, 1000);
   await new Promise(() => {});
