@@ -173,7 +173,7 @@ test('claude-cli: out of time after an answer, the answer is kept instead of an 
   process.env.FAKE_CLAUDE_MODE = 'unfinished';
   try {
     const acts: ProviderActivity[] = [];
-    const res = await new ClaudeCliProvider(FAKE, 800).run({ system: 's', prompt: 'p', cwd: tmpdir(), onActivity: (a) => acts.push(a) });
+    const res = await new ClaudeCliProvider(FAKE, 3000).run({ system: 's', prompt: 'p', cwd: tmpdir(), onActivity: (a) => acts.push(a) });
     assert.match(res.text, /Waiting for the tests to finish/);
     assert.ok(acts.some((a) => /kept the answer it had given/.test(a.summary)));
   } finally {

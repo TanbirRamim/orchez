@@ -585,7 +585,7 @@ export async function cloneProject(project: ProjectRef, repo: string, opts: { ru
 
 /** A clone that failed because objects moved while it copied them (a repack running at the same time). */
 export function cloneRaced(stderr: string): boolean {
-  return /failed to copy file|unable to (?:read|open) .*objects|packfile .* cannot be accessed|did not send all necessary objects|No such file or directory/i.test(stderr);
+  return /failed to copy file|unable to (?:read|open) .*objects|packfile .* cannot be accessed|did not send all necessary objects|objects\/\S*: No such file or directory/i.test(stderr);
 }
 
 /** Take out the links linkEnvs made; anything else at those names stays. */

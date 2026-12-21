@@ -96,11 +96,15 @@ export async function proveTests(opts: {
   }
 }
 
-/** Did the new tests show anything? 'proven': some fail on the starting code. 'unproven': they all pass there. */
+/**
+ * Did the new tests show anything? 'proven': some fail on the starting code. 'unproven': they all
+ * pass there. Errors (a test file that can't even be collected there, because it needs code an
+ * earlier task added or a changed conftest) say nothing either way.
+ */
 export function proofState(p: TestProof): 'proven' | 'unproven' | 'unknown' {
   if (!p.counts) return 'unknown';
-  if (p.counts.failed + p.counts.errors > 0 || p.failing.length) return 'proven';
-  return (p.counts.passed ?? 0) > 0 ? 'unproven' : 'unknown';
+  if (p.counts.failed > 0) return 'proven';
+  return p.counts.errors === 0 && (p.counts.passed ?? 0) > 0 ? 'unproven' : 'unknown';
 }
 
 /** What a review or check is told about it. */
@@ -108,13 +112,14 @@ export function proofBriefing(p: TestProof): string {
   const lines = ['## Do the new tests prove the change?', `Orchez ran the test files this work added or changed (${p.files.join(', ')}) on the starting code, without the change:`];
   const state = proofState(p);
   if (state === 'proven') {
-    const n = p.counts!.failed + p.counts!.errors;
+    const n = p.counts!.failed;
     lines.push(`- ${n} test${n === 1 ? '' : 's'} failed there${p.failing.length ? `: ${p.failing.slice(0, 8).join(', ')}${p.failing.length > 8 ? '…' : ''}` : ''}. Those catch what the change fixes.`);
+    if (p.counts!.errors) lines.push(`- ${p.counts!.errors} couldn't run there at all (an import or a fixture the change adds): that shows nothing either way.`);
     if ((p.counts!.passed ?? 0) > 0) lines.push(`- ${p.counts!.passed} passed there too. That's fine for tests that guard what already worked; a test meant to show the fix that passes without it proves nothing.`);
   } else if (state === 'unproven') {
     lines.push(`- All ${p.counts!.passed} passed there too, so none of them can tell the change from no change. Ask for a test that fails without the change (or say why none can).`);
   } else {
-    lines.push(`- They didn't give a result there (${p.why ?? 'no tests ran'}), so this says nothing either way.`);
+    lines.push(`- They didn't give a result there (${p.why ?? (p.counts?.errors ? `${p.counts.errors} couldn't run without the change's other code` : 'no tests ran')}), so this says nothing either way.`);
   }
   return lines.join('\n');
 }

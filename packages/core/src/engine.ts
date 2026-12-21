@@ -20,7 +20,7 @@ import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import { diffHygiene } from './hygiene.ts';
-import { provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
+import { installedVersions, provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
   cloneProject,
@@ -73,6 +73,8 @@ export interface EngineOptions {
    * uv, into the shared cache, unless ORCHEZ_TOOLCHAINS=off. Null: never.
    */
   provisionToolchain?: ((spec: ToolchainSpec, opts: { signal: AbortSignal; onStatus: (s: string) => void }) => Promise<Toolchain>) | null;
+  /** How long a turn waits for them before it goes on without (default TOOLCHAIN_WAIT_MS). */
+  toolchainWaitMs?: number;
 }
 
 /** How the baseline's test process is recorded in the process list (it belongs to no agent). */
@@ -107,6 +109,7 @@ export class Engine {
   private protectedPorts: () => number[];
   /** Baseline test runs in flight, with a way to stop them. */
   private baselines = new Map<string, { ac: AbortController; done: Promise<void> }>();
+  private readonly toolchainWaitMs: number | undefined;
   private provision: EngineOptions['provisionToolchain'];
   /** Toolchains being prepared, with a way to stop them. */
   private toolchains = new Map<string, { ac: AbortController; done: Promise<void> }>();
@@ -120,6 +123,7 @@ export class Engine {
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
     this.suiteRunner = opts.suiteRunner === undefined ? defaultSuiteRunner() : opts.suiteRunner;
     this.protectedPorts = opts.protectedPorts ?? (() => []);
+    this.toolchainWaitMs = opts.toolchainWaitMs;
     this.provision = opts.provisionToolchain === undefined ? (toolchainsEnabled() ? (spec, o) => provisionToolchain(spec, o) : null) : opts.provisionToolchain;
   }
 
@@ -434,10 +438,14 @@ export class Engine {
   private startToolchain(runId: string): ToolchainSpec | null {
     const run = this.store.getRun(runId);
     if (!run?.project || !this.provision || this.toolchains.has(runId)) return null;
-    // Only for agents that can run code at all.
-    if (!run.settings.verify && !run.settings.allowShell) return null;
+    // Only for turns in the provider's sandbox, where agents can read the cache but not change it,
+    // and only for a provider that puts them on its PATH.
+    if (!run.settings.verify || run.settings.allowShell) return null;
+    const provider = this.providers.has(run.providerId) ? this.providers.get(run.providerId) : null;
+    if (!provider?.takesPath || codeAccessOf(provider, { allowShell: false, sandbox: true }) !== 'sandbox') return null;
     if (this.store.eventsOfType(runId, 'toolchain.ready').length) return null;
-    const spec = toolchainSpec(join(run.workspace, 'main'));
+    const ceilings = Object.assign({}, ...run.project.envs.filter((e) => e.kind === 'python').map((e) => installedVersions(e.path)));
+    const spec = toolchainSpec(join(run.workspace, 'main'), { ceilings });
     if (!spec) return null;
     const ac = new AbortController();
     const done = this.provision(spec, { signal: ac.signal, onStatus: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }) })
@@ -1073,7 +1081,7 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts(), toolchainPending: (id: string) => this.toolchains.get(id)?.done };
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts(), toolchainPending: (id: string) => this.toolchains.get(id)?.done, toolchainWaitMs: this.toolchainWaitMs };
     // A baseline cut short by a stop or a shutdown runs again now, and so does preparing the toolchains.
     this.startBaseline(runId);
     this.startToolchain(runId);

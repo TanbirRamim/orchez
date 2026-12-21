@@ -110,6 +110,8 @@ export interface Provider {
    * when the only way is the person's unconfined shell access.
    */
   codeAccess?(opts: { allowShell: boolean; sandbox: boolean }): CodeAccess;
+  /** Puts `ProviderRequest.path` first on the agent's PATH (so Orchez's prepared toolchains reach it). */
+  takesPath?: boolean;
   run(req: ProviderRequest): Promise<ProviderResult>;
 }
 

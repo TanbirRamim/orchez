@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -12,8 +12,12 @@ import { runProcess, which } from './providers/util.ts';
  * `python3.13` with pytest and the project's dependencies, the same interpreters bare, and the
  * project's checkers (mypy, ruff…).
  *
- * Network policy: agents never get network, in the sandbox or out of it. Orchez itself, outside
- * the sandbox and before any agent runs, downloads exactly this and nothing else:
+ * Only for turns that run in the sandbox (Claude Code with checks on and shell access off). There,
+ * agents never get the network and can't write the cache. Unconfined turns (`--allow-shell`) get
+ * none of this: they could change a cache other runs trust.
+ *
+ * Network policy: Orchez itself, outside the sandbox and before any agent runs, downloads exactly
+ * this and nothing else:
  * - CPython builds through `uv python install` (python-build-standalone);
  * - wheels from the package index for the project's declared dependencies, pytest and the declared
  *   checkers, with `--only-binary :all:`, so no package's build code and nothing of the project runs.
@@ -162,8 +166,10 @@ export function allowsPython(spec: string, version: string): boolean {
       case '^':
         return toNum(version)[0] === vMaj && cmp(version, x) >= 0;
       case '~=':
-      case '~':
         return toNum(version)[0] === vMaj && cmp(version, x) >= 0;
+      case '~':
+        // Poetry: ~3.8 is >=3.8,<3.9; ~3 is >=3,<4.
+        return toNum(version)[0] === vMaj && (v.split('.').length < 2 || toNum(version)[1] === toNum(v)[1]) && cmp(version, x) >= 0;
       default:
         return true;
     }
@@ -230,7 +236,7 @@ function poetryRequirements(table: Map<string, string> | undefined): string[] {
  * Language :: Python :: 3.X" classifiers when it lists them), its dependencies, its test
  * dependencies and its checkers. Null for a project that isn't Python or doesn't say.
  */
-export function toolchainSpec(root: string): ToolchainSpec | null {
+export function toolchainSpec(root: string, opts: { ceilings?: Record<string, string> } = {}): ToolchainSpec | null {
   const read = (f: string) => {
     try {
       const p = join(root, f);
@@ -257,25 +263,34 @@ export function toolchainSpec(root: string): ToolchainSpec | null {
   const devTables = [...toml.keys()].filter((k) => /^tool\.poetry\.(dev-dependencies|group\.[^.]+\.dependencies)$/.test(k));
   const dev = [
     ...devTables.flatMap((k) => poetryRequirements(toml.get(k))),
-    ...[...(toml.get('dependency-groups') ?? new Map()).entries()].flatMap(([, v]) => tomlStrings(v)),
+    // `{include-group = "test"}` names another group, not a package: only the group's own strings count.
+    ...[...(toml.get('dependency-groups') ?? new Map()).entries()].flatMap(([, v]) => tomlStrings(v.replace(/\{[^}]*\}/g, ''))),
     ...[...(toml.get('project.optional-dependencies') ?? new Map()).entries()].filter(([k]) => /^(tests?|testing|dev)$/i.test(k)).flatMap(([, v]) => tomlStrings(v)),
   ].filter((r) => !/^\{/.test(r));
   const declared = (tool: string) => toml.has(`tool.${tool}`) || dev.some((r) => pkgName(r) === tool) || (tool === 'ruff' && !!read('ruff.toml')) || (tool === 'mypy' && !!read('mypy.ini')) || (tool === 'flake8' && !!read('.flake8'));
   const tools = TOOLS.filter(declared).map((tool) => dev.find((r) => pkgName(r) === tool && safeRequirement(r)) ?? tool);
+  const toolsCapped = (tools: string[]) => tools.map((t) => (t === pkgName(t) ? capped(t) : t));
   const testDeps = dev.filter((r) => {
     const n = pkgName(r);
     return n && !TOOLS.includes(n) && !NOT_FOR_TESTS.test(n);
   });
-  const pytest = [...runtime, ...testDeps].some((r) => pkgName(r) === 'pytest') ? [] : ['pytest'];
+  // pytest and the checkers the project names without a version: no newer than the ones in its own
+  // environment, so a new release's deprecations don't fail a suite that passes for the person.
+  const capped = (r: string) => {
+    const n = pkgName(r);
+    const max = opts.ceilings?.[n];
+    return max && /^\s*[A-Za-z0-9._-]+\s*$/.test(r) && /^\d+(\.\d+)*$/.test(max) ? `${n}<=${max}` : r;
+  };
+  const pytest = [...runtime, ...testDeps].some((r) => pkgName(r) === 'pytest') ? [] : [capped('pytest')];
   const dedupe = (list: string[]) => [...new Map(list.filter(safeRequirement).map((r) => [pkgName(r), r.trim()])).values()];
-  const minimal = dedupe([...runtime, ...pytest, ...testDeps.filter((r) => pkgName(r) === 'pytest')]);
+  const minimal = dedupe([...runtime, ...pytest, ...testDeps.filter((r) => pkgName(r) === 'pytest').map(capped)]);
   let srcLayout = false;
   try {
     srcLayout = readdirSync(join(root, 'src')).some((d) => existsSync(join(root, 'src', d, '__init__.py')));
   } catch {
     // no src folder
   }
-  return { pythons, packages: dedupe([...runtime, ...testDeps, ...pytest]), minimal, tools, srcLayout };
+  return { pythons, packages: dedupe([...runtime, ...testDeps.map(capped), ...pytest]), minimal, tools: toolsCapped(tools), srcLayout };
 }
 
 /** Where prepared toolchains live: outside Orchez's home, which sandboxed commands can't read. */
@@ -286,8 +301,9 @@ export function toolchainCacheDir(env: NodeJS.ProcessEnv = process.env, platform
   return join(env.XDG_CACHE_HOME || join(home, '.cache'), 'orchez', 'toolchains');
 }
 
-export function toolchainsEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return !/^(0|off|false|no)$/i.test(env.ORCHEZ_TOOLCHAINS ?? '');
+export function toolchainsEnabled(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): boolean {
+  // The launchers are shell scripts, and only macOS and Linux sandbox the agents' commands.
+  return platform !== 'win32' && !/^(0|off|false|no)$/i.test(env.ORCHEZ_TOOLCHAINS ?? '');
 }
 
 // ---------------------------------------------------------------------------
@@ -370,6 +386,11 @@ export async function provisionToolchain(spec: ToolchainSpec, opts: ProvisionOpt
       const dir = join(envsDir, keyOf(spec, v, withTools, minimal));
       // Another run may be making this same environment right now: wait for it, then use it.
       const unlock = await lockDir(`${dir}.lock`, opts.signal);
+      if (!unlock) {
+        if (opts.signal?.aborted) return { ...empty('Stopped before the toolchains were ready.'), notes };
+        notes.push(`Python ${v}: couldn't lock its environment in the cache.`);
+        break;
+      }
       if (existsSync(join(dir, 'orchez-ready.json'))) {
         unlock();
         ready = dir;
@@ -414,29 +435,64 @@ export async function provisionToolchain(spec: ToolchainSpec, opts: ProvisionOpt
   return { bin, readPaths: [root], pythons, tools, srcLayout: spec.srcLayout, notes, ms: Date.now() - started };
 }
 
-/** Hold a lock folder; wait while another process holds it (one left over 30 minutes is stale). */
-async function lockDir(path: string, signal?: AbortSignal): Promise<() => void> {
+/**
+ * Hold a lock folder, with the holder's pid in it; wait while another live process holds it. One
+ * whose holder is gone (Orchez was killed mid-install), or older than 30 minutes, is stale.
+ * Null when it can't be had: stopped meanwhile, or the folder can't be made.
+ */
+export async function lockDir(path: string, signal?: AbortSignal): Promise<(() => void) | null> {
   for (;;) {
     try {
       mkdirSync(path);
+      writeFileSync(join(path, 'pid'), String(process.pid));
       return () => rmSync(path, { recursive: true, force: true });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return () => undefined;
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') return null;
       try {
-        if (Date.now() - statSync(path).mtimeMs > 30 * 60_000) rmSync(path, { recursive: true, force: true });
+        const pid = Number(readFileSync(join(path, 'pid'), 'utf8'));
+        const old = Date.now() - statSync(path).mtimeMs > 30 * 60_000;
+        if (old || (pid > 0 && !alive(pid))) rmSync(path, { recursive: true, force: true });
       } catch {
-        // gone meanwhile
+        // gone meanwhile, or its pid not written yet
       }
-      if (signal?.aborted) return () => undefined;
+      if (signal?.aborted) return null;
       await new Promise((r) => setTimeout(r, 500));
     }
   }
 }
 
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** The versions of the packages in a project's venv, by normalised name. */
+export function installedVersions(venv: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  try {
+    for (const lib of readdirSync(join(venv, 'lib')).filter((d) => /^python3\.\d+$/.test(d))) {
+      for (const d of readdirSync(join(venv, 'lib', lib, 'site-packages'))) {
+        const m = /^([A-Za-z0-9._]+?)-(\d[\w.]*)\.dist-info$/.exec(d);
+        if (m) out[m[1].toLowerCase().replace(/[_.]/g, '-')] = m[2];
+      }
+    }
+  } catch {
+    // not a venv we can read
+  }
+  return out;
+}
+
 /** A tiny launcher: a venv's python has to be started by its own path to find its packages. */
 function script(at: string, target: string) {
-  writeFileSync(at, `#!/bin/sh\nexec '${target.replace(/'/g, `'\\''`)}' "$@"\n`);
-  chmodSync(at, 0o755);
+  // Written aside and renamed into place: another run may be starting this launcher right now.
+  const tmp = `${at}.${process.pid}.tmp`;
+  writeFileSync(tmp, `#!/bin/sh\nexec '${target.replace(/'/g, `'\\''`)}' "$@"\n`, { mode: 0o755 });
+  chmodSync(tmp, 0o755);
+  renameSync(tmp, at);
 }
 
 /** "3.8–3.13", or "3.8, 3.11" when there are gaps. */

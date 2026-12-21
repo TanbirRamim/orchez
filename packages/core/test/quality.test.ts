@@ -8,6 +8,7 @@ import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANN
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
+import { lockDir } from '../src/toolchains.ts';
 import type { SuiteRunner } from '../src/suite.ts';
 import { setup } from './helpers.ts';
 
@@ -29,7 +30,7 @@ test('no lost work: a maker that leaves `sleep 9999` running still hands its wor
   process.env.FAKE_CLAUDE_MODE = 'linger';
   process.env.FAKE_CLAUDE_PIDS = join(pidDir, 'pids.json');
   // A turn limit far longer than the test: the turn has to end because the agent answered.
-  const t = setup({ extra: [new ClaudeCliProvider(FAKE, 120_000, () => false, 200)] });
+  const t = setup({ extra: [new ClaudeCliProvider(FAKE, 120_000, () => false, 1000)] });
   try {
     const run = await t.engine.createRun({ task: 'write hello.txt', providerId: 'claude-cli', teamSize: 2, settings: { maxTurns: 3 } });
     const started = Date.now();
@@ -98,6 +99,7 @@ class Scripted implements Provider {
   kind = 'agentic' as const;
   billing = 'subscription-cli' as const;
   defaultModel = null;
+  takesPath = true;
   readonly requests: ProviderRequest[] = [];
   constructor(
     private ticks: { review: unknown; check: unknown },
@@ -577,4 +579,98 @@ test('proven tests: Orchez runs the maker’s new tests on the starting code; a 
       p.done();
     }
   }
+});
+
+// ---------------------------------------------------------------------------
+// From the independent review
+
+test('toolchains only for sandboxed turns of a provider that takes the PATH; a turn waits for them only so long', async () => {
+  const write = (p: { dir: string }) => writeFileSync(join(p.dir, 'pyproject.toml'), '[project]\nname = "app"\nrequires-python = ">=3.12"\n');
+  // A provider that ignores the PATH, and a run with shell access on: nothing is prepared.
+  for (const [takesPath, allowShell] of [[false, false], [true, true]] as const) {
+    const agent = new Scripted({ review: [], check: [] });
+    agent.takesPath = takesPath;
+    let asked = 0;
+    const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
+    const store = new Store(join(home, 'state.db'));
+    const engine = new Engine({ store, providers: new ProviderRegistry([agent]), home, pollMs: 20, renderer: null, projectRoots: [tmpdir()], provisionToolchain: async () => (asked++, { bin: null, readPaths: [], pythons: [], tools: [], srcLayout: false, notes: [], ms: 0 }) });
+    const p = await project();
+    write(p);
+    await git(p.dir, ['add', '-A']);
+    await git(p.dir, ['commit', '-q', '-m', 'py']);
+    try {
+      const run = await engine.createRun({ task: 'Say hello', providerId: 'scripted', project: p.dir, settings: { allowShell } });
+      assert.equal(asked, 0, `takesPath ${takesPath}, allowShell ${allowShell}`);
+      assert.doesNotMatch(agent.requests[0].prompt, /Orchez is preparing Python/);
+      void run;
+    } finally {
+      await engine.shutdown();
+      store.close();
+      rmSync(home, { recursive: true, force: true });
+      p.done();
+    }
+  }
+  // A toolchain that never finishes: the turn goes on after the wait, without it.
+  const agent = new Scripted({ review: [], check: [] });
+  const home = mkdtempSync(join(tmpdir(), 'pg-test-'));
+  const store = new Store(join(home, 'state.db'));
+  const engine = new Engine({ store, providers: new ProviderRegistry([agent]), home, pollMs: 20, renderer: null, projectRoots: [tmpdir()], provisionToolchain: (_spec, o) => new Promise((res) => o.signal.addEventListener('abort', () => res({ bin: null, readPaths: [], pythons: [], tools: [], srcLayout: false, notes: [], ms: 0 }))), toolchainWaitMs: 100 });
+  const p = await project();
+  write(p);
+  await git(p.dir, ['add', '-A']);
+  await git(p.dir, ['commit', '-q', '-m', 'py']);
+  try {
+    const run = await engine.createRun({ task: 'Say hello', providerId: 'scripted', project: p.dir });
+    await engine.start(run.id);
+    await engine.waitForLoop(run.id);
+    assert.equal(store.getRun(run.id)!.status, 'done');
+    const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
+    assert.equal(make.path, undefined);
+  } finally {
+    await engine.shutdown();
+    store.close();
+    rmSync(home, { recursive: true, force: true });
+    p.done();
+  }
+});
+
+test('toolchainSpec: dependency-group includes are not packages, Poetry ~3.8 is one minor, and pytest and checkers stay at the project venv’s versions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oz-tc-'));
+  try {
+    writeFileSync(join(dir, 'pyproject.toml'), '[project]\nname = "x"\nrequires-python = ">=3.10"\n[dependency-groups]\ntest = ["pytest-timeout"]\ndev = [{include-group = "test"}, "mypy", "docs"]\n[tool.mypy]\nstrict = true\n');
+    const spec = toolchainSpec(dir, { ceilings: { pytest: '8.4.2', mypy: '1.11.0' } })!;
+    assert.ok(!spec.packages.includes('test'), spec.packages.join(' '));
+    assert.ok(spec.packages.includes('pytest<=8.4.2'));
+    assert.deepEqual(spec.tools, ['mypy<=1.11.0']);
+    writeFileSync(join(dir, 'pyproject.toml'), '[tool.poetry]\nname = "x"\n[tool.poetry.dependencies]\npython = "~3.9"\n');
+    assert.deepEqual(toolchainSpec(dir)!.pythons, ['3.9']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a toolchain lock left by a process that is gone is taken over; an abort gives no lock', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oz-lock-'));
+  try {
+    const at = join(dir, 'env.lock');
+    mkdirSync(at);
+    writeFileSync(join(at, 'pid'), '999999');
+    const unlock = await lockDir(at);
+    assert.ok(unlock, 'the dead holder’s lock is stale');
+    assert.equal(readFileSync(join(at, 'pid'), 'utf8'), String(process.pid));
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 50);
+    assert.equal(await lockDir(at, ac.signal), null, 'held by this live process: an abort gives up');
+    unlock!();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('proofState: tests that can only error on the starting code prove nothing', () => {
+  const base = { files: ['tests/test_a.py'], commit: 'c', failing: [], ms: 1, at: 1 };
+  assert.equal(proofState({ ...base, counts: { passed: 0, failed: 0, errors: 1, skipped: 0 }, failing: ['tests/test_a.py'] }), 'unknown');
+  assert.equal(proofState({ ...base, counts: { passed: 3, failed: 0, errors: 1, skipped: 0 } }), 'unknown');
+  assert.equal(proofState({ ...base, counts: { passed: 3, failed: 1, errors: 0, skipped: 0 } }), 'proven');
+  assert.equal(proofState({ ...base, counts: { passed: 3, failed: 0, errors: 0, skipped: 0 } }), 'unproven');
 });

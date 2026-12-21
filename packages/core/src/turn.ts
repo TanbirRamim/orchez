@@ -23,6 +23,9 @@ import { toolchainRules } from './toolchains.ts';
 import { diffHygiene, secondLookBriefing } from './hygiene.ts';
 import { proofBriefing, proveTests, provesWithPytest, type TestProof } from './proof.ts';
 
+/** A turn waits at most this long for Orchez's toolchains, then runs with what is there. */
+export const TOOLCHAIN_WAIT_MS = 10 * 60_000;
+
 export interface TurnContext {
   store: Store;
   providers: ProviderRegistry;
@@ -42,6 +45,8 @@ export interface TurnContext {
   closedPorts?: () => number[];
   /** While Orchez is still preparing the run's interpreters and checkers: settles when it's done. */
   toolchainPending?: (runId: string) => Promise<void> | undefined;
+  /** How long a turn waits for them (default TOOLCHAIN_WAIT_MS). */
+  toolchainWaitMs?: number;
 }
 
 /** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
@@ -181,14 +186,22 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const verifying = pick.kind === 'review' || task.kind === 'check';
     const verify = verifying && run.settings.verify;
     const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: run.settings.verify });
-    // The Python versions and checkers the project declares: a turn that can run code waits until they are ready.
-    const pending = code !== 'none' ? ctx.toolchainPending?.(runId) : undefined;
+    // The Python versions and checkers the project declares, for a turn in the sandbox: it waits
+    // until they are ready, for at most TOOLCHAIN_WAIT_MS, then goes on with what is there.
+    const sandboxed = run.settings.verify && code === 'sandbox' && !run.settings.allowShell && !!provider.takesPath;
+    const pending = sandboxed ? ctx.toolchainPending?.(runId) : undefined;
     if (pending) {
       emit(runId, 'turn.activity', { kind: 'status', summary: 'Waiting for Orchez to finish preparing the project’s Python versions' }, ref);
-      await Promise.race([pending, new Promise<void>((res) => signal.addEventListener('abort', () => res(), { once: true }))]);
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        pending,
+        new Promise<void>((res) => signal.addEventListener('abort', () => res(), { once: true })),
+        new Promise<void>((res) => (timer = setTimeout(res, ctx.toolchainWaitMs ?? TOOLCHAIN_WAIT_MS))),
+      ]);
+      clearTimeout(timer);
       if (signal.aborted) throw new ProviderError('Stopped', provider.id);
     }
-    const toolchain = code !== 'none' ? toolchainOf(store, runId) : null;
+    const toolchain = sandboxed ? toolchainOf(store, runId) : null;
     const toolRules = toolchain ? toolchainRules(toolchain) : null;
     const readOnly = [...new Set([...(run.project?.envs ?? []).flatMap((e) => e.readPaths), ...(toolRules ? toolchain!.readPaths : [])])];
     const sandbox = run.settings.verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id, readOnly) : undefined;

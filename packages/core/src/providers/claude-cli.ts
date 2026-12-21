@@ -70,6 +70,7 @@ export class ClaudeCliProvider implements Provider {
   id = 'claude-cli';
   label = 'Claude Code (your subscription)';
   kind = 'agentic' as const;
+  readonly takesPath = true;
   billing = 'subscription-cli' as const;
   defaultModel: string | null = null; // whatever the user's Claude Code defaults to
 
@@ -184,10 +185,13 @@ export class ClaudeCliProvider implements Provider {
         } catch {
           return;
         }
-        if (ev.type === 'system' && ev.subtype === 'init') {
-          // A new turn after the answer (a background command finished and Claude Code went on): let it finish too.
-          if (lingerTimer) clearTimeout(lingerTimer);
+        // Anything after the answer but another answer means Claude Code went on (a background
+        // command finished and it started a new turn): let that turn finish too.
+        if (ev.type !== 'result' && lingerTimer) {
+          clearTimeout(lingerTimer);
           lingerTimer = undefined;
+        }
+        if (ev.type === 'system' && ev.subtype === 'init') {
           const src = ev.apiKeySource as string | undefined;
           if (src && src !== 'none' && !apiKeyWarning) {
             apiKeyWarning = true;
