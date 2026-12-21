@@ -415,9 +415,11 @@ test('toolchains in a run: the planner is told, makers wait for them, get them o
     assert.match(agent.requests[0].prompt, /Orchez is preparing Python 3\.11–3\.14 for the team, each with the project's dependencies and pytest, and the project's checkers \(mypy\)/);
     const loop = engine.start(run.id);
     // The maker can run code, so it waits for the toolchains.
-    await new Promise((r) => setTimeout(r, 300));
+    const waiting = () => store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'turn.activity' && /Waiting for Orchez to finish preparing/.test(String(e.data.summary)));
+    for (let i = 0; i < 200 && !waiting(); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(waiting(), 'the maker says it is waiting');
+    await new Promise((r) => setTimeout(r, 200));
     assert.equal(agent.requests.length, 1, 'no turn ran before the toolchains were ready');
-    assert.ok(store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'turn.activity' && /Waiting for Orchez to finish preparing/.test(String(e.data.summary))));
     release();
     await loop;
     const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
