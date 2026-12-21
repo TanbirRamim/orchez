@@ -4,7 +4,9 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
+import { gitCommand } from '../src/git.ts';
+import { READ_CHECK, resolveInside, writeFilesInside } from '../src/safe-path.ts';
 import {
   cmdQuote,
   emptyHooksDir,
@@ -35,6 +37,23 @@ const winFiles = (...paths: string[]) => {
 
 // ---------------------------------------------------------------------------
 // which() with PATHEXT
+
+test('findExecutable skips relative PATH entries, which would name another file in the agent folder', () => {
+  const winEnv = { Path: '.;node_modules\\.bin;C:\\bin', PATHEXT: '.EXE' };
+  const win = winFiles('.\\git.exe', 'node_modules\\.bin\\git.exe', 'C:\\bin\\git.exe');
+  assert.equal(findExecutable('git', { platform: 'win32', env: winEnv, isExecutable: win }), 'C:\\bin\\git.exe');
+  const posixHas = (p: string) => p === 'bin/git' || p === '/usr/bin/git';
+  assert.equal(findExecutable('git', { platform: 'linux', env: { PATH: 'bin:/usr/bin' }, isExecutable: posixHas }), '/usr/bin/git');
+  assert.equal(findExecutable('git', { platform: 'linux', env: { PATH: 'bin' }, isExecutable: posixHas }), null);
+});
+
+test('gitCommand is a full path on Windows, and one that fails like a missing git when git is not on PATH', () => {
+  assert.equal(gitCommand('linux', { PATH: '/usr/bin' }), 'git');
+  assert.equal(gitCommand('linux', { PATH: '/usr/bin', ORCHEZ_GIT: '/opt/git' }), '/opt/git');
+  const missing = gitCommand('win32', { Path: 'Z:\\nowhere-orchez-test', PATHEXT: '.EXE', SystemRoot: 'C:\\Windows' });
+  assert.ok(win32.isAbsolute(missing), missing);
+  assert.match(missing, /git\.exe$/);
+});
 
 test('findExecutable on Windows tries PATHEXT and skips the extensionless sh script npm also installs', () => {
   const env = { Path: 'C:\\npm;C:\\bin', PATHEXT: '.COM;.EXE;.BAT;.CMD' };
@@ -156,14 +175,15 @@ test('planSpawn on Windows: a shim it cannot read, or whose script is missing, g
   }
 });
 
-test('planSpawn on Windows: .exe runs directly; a .js/.mjs script runs with node; an unknown name is left for spawn to report', () => {
+test('planSpawn on Windows: .exe runs directly; a .js/.mjs script runs with node; an unknown name is ENOENT, never a bare name for spawn', () => {
   const env = { PATH: 'C:\\bin;C:\\node', PATHEXT: '.EXE;.CMD' };
   const isExecutable = winFiles('C:\\bin\\claude.exe', 'C:\\node\\node.exe', 'C:\\t\\fake-claude.mjs');
   assert.deepEqual(planSpawn('claude', ['-p'], { platform: 'win32', env, isExecutable }), { command: 'C:\\bin\\claude.exe', args: ['-p'], windowsVerbatimArguments: false, via: 'direct' });
   const js = planSpawn('C:\\t\\fake-claude.mjs', ['-p'], { platform: 'win32', env, isExecutable });
   assert.equal(js.via, 'node');
   assert.deepEqual(js.args, ['C:\\t\\fake-claude.mjs', '-p']);
-  assert.deepEqual(planSpawn('nope', ['x'], { platform: 'win32', env, isExecutable }), { command: 'nope', args: ['x'], windowsVerbatimArguments: false, via: 'direct' });
+  // a bare name would make Windows look in the agent's folder before PATH
+  assert.throws(() => planSpawn('nope', ['x'], { platform: 'win32', env, isExecutable }), (err: NodeJS.ErrnoException) => err.code === 'ENOENT' && /spawn nope ENOENT/.test(err.message));
 });
 
 test('planSpawn on POSIX changes nothing', () => {
@@ -412,6 +432,23 @@ test('portable names: trailing dots and spaces (Windows drops them, so two names
   for (const s of ['.env', '.gitignore', 'a.b.c', 'file name.txt', '.hidden']) assert.equal(portableNameProblem(s), null, s);
 });
 
+test('portable names are a rule for writing; a file that is already there (aux.ts, con.go) can still be previewed off Windows', () => {
+  const root = mkdtempSync(join(tmpdir(), 'orchez-names-'));
+  try {
+    assert.throws(() => writeFilesInside(root, [{ path: 'src/aux.ts', content: 'x' }]), /reserved/);
+    assert.throws(() => resolveInside(root, 'con.go'), /reserved/);
+    if (process.platform !== 'win32') {
+      mkdirSync(join(root, 'src'));
+      writeFileSync(join(root, 'src', 'aux.ts'), 'export {}');
+      assert.equal(resolveInside(root, 'src/aux.ts', READ_CHECK).rel, 'src/aux.ts');
+    }
+    // on Windows con.go opens the console, so reading checks the name there
+    assert.equal(READ_CHECK.portable, process.platform === 'win32');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Opening a folder
 
@@ -450,10 +487,21 @@ test('onShutdown: SIGINT and SIGTERM everywhere, SIGBREAK on Windows, and an IPC
   win.emit('message', 'shutdown');
   win.emit('message', { type: 'other' });
   assert.equal(m, 3);
+  win.emit('disconnect'); // the host sent shutdown, then quit: not a second request
+  assert.equal(m, 3);
   off();
   win.emit('SIGTERM');
   win.emit('SIGBREAK');
+  win.emit('disconnect');
   assert.equal(m, 3);
+
+  // the host that started us is gone without a word: stop once
+  const orphan = new FakeProc();
+  orphan.send = () => undefined;
+  let k = 0;
+  onShutdown(() => k++, { platform: 'win32', proc: orphan });
+  orphan.emit('disconnect');
+  assert.equal(k, 1);
 });
 
 // ---------------------------------------------------------------------------

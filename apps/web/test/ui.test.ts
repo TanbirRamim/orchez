@@ -879,7 +879,9 @@ test('the file list does not move when the check report arrives after it', { ski
   await unfault();
   await page.until(`!!document.querySelector('.checks')`, 'the check card');
   const after = await page.until<number>(firstFile, 'the file list');
-  assert.ok(before === null || before === after, `the list moved from ${before} to ${after} when the report came in`);
+  // The list waits for the report, so it is drawn once, already in its final place. (Before
+  // the fix it was drawn at once and moved, from 199 to 420 px here.)
+  assert.equal(before, null, `the list was drawn at ${before} before the report came in, then moved to ${after}`);
 });
 
 test('when the check report fails, the files still show', { skip }, async () => {

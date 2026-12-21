@@ -61,7 +61,7 @@ function candidates(cmd: string, platform: NodeJS.Platform, env: NodeJS.ProcessE
 /**
  * Find an executable without spawning a shell: a path is checked as is, a bare name is
  * looked up on PATH. On Windows the PATHEXT extensions are tried in order and quoted PATH
- * entries are unquoted. The current folder is never searched.
+ * entries are unquoted. The current folder and relative PATH entries are never searched.
  */
 export function findExecutable(cmd: string, opts: FindOptions = {}): string | null {
   const platform = opts.platform ?? process.platform;
@@ -74,7 +74,9 @@ export function findExecutable(cmd: string, opts: FindOptions = {}): string | nu
   const dirs = (envValue(env, 'PATH', platform) ?? '')
     .split(sep)
     .map((d) => (platform === 'win32' ? d.trim().replace(/^"(.*)"$/, '$1') : d))
-    .filter(Boolean);
+    // A relative entry (`.`, `node_modules\.bin`) would be checked here against Orchez's
+    // folder and then started from the agent's folder: a different file. Skip them.
+    .filter((d) => d && path.isAbsolute(d));
   for (const d of dirs) {
     for (const c of candidates(path.join(d, cmd), platform, env)) if (ok(c)) return c;
   }

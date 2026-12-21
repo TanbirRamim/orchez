@@ -507,7 +507,7 @@ test('a page check that fails: one retry for a dropped connection, none for a sl
   }
 });
 
-test('Chrome that is missing, crashes or never starts: a clear error, and nothing left behind', async () => {
+test('Chrome that is missing, crashes or never starts: a clear error, and nothing left behind', { skip: process.platform === 'win32' && 'the fakes are sh scripts' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-chrome-'));
   // Each fake Chrome writes down the profile folder it was given, to check it was removed.
   const record = 'for a in "$@"; do case "$a" in --user-data-dir=*) echo "${a#--user-data-dir=}" >> "$0.profiles";; esac; done\n';
@@ -541,7 +541,7 @@ test('Chrome that is missing, crashes or never starts: a clear error, and nothin
   }
 });
 
-test('claude-cli: a sandbox that cannot start is a plain, non-retryable error; other failures may be retried', async () => {
+test('claude-cli: a sandbox that cannot start is a plain, non-retryable error; other failures may be retried', { skip: process.platform === 'win32' && 'the fakes are sh scripts' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-claude-'));
   try {
     const bin = join(dir, 'claude');

@@ -2,7 +2,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { closeSync, constants, existsSync, fstatSync, openSync, readSync } from 'node:fs';
 import { extname, join } from 'node:path';
 import type { AddressInfo } from 'node:net';
-import { UnsafePathError, resolveInside } from './safe-path.ts';
+import { READ_CHECK, UnsafePathError, resolveInside } from './safe-path.ts';
 
 /**
  * Serves one result folder on 127.0.0.1, read-only, so a web page the team built can be
@@ -79,7 +79,7 @@ export function sitePath(root: string, urlPath: string): string | null {
   // A folder serves its index.html; resolveInside refuses links and anything outside the root.
   for (const candidate of [rel, `${rel}/index.html`]) {
     try {
-      return resolveInside(root, candidate).abs;
+      return resolveInside(root, candidate, READ_CHECK).abs;
     } catch (err) {
       if (!(err instanceof UnsafePathError && /is a folder/.test(err.message))) return null;
     }

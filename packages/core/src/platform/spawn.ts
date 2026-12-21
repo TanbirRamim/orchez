@@ -95,7 +95,9 @@ export function planSpawn(cmd: string, args: string[], opts: SpawnPlanOptions = 
     return { command: node() ?? process.execPath, args: [cmd, ...args], windowsVerbatimArguments: false, via: 'node' };
   }
   const resolved = findExecutable(cmd, find);
-  if (!resolved) return direct; // spawn reports ENOENT
+  // Never hand Windows a bare name: CreateProcess would look in the child's folder (an
+  // agent's worktree) before PATH, so a git.exe or claude.com written there would run.
+  if (!resolved) throw Object.assign(new Error(`spawn ${cmd} ENOENT`), { code: 'ENOENT', errno: -4058, syscall: `spawn ${cmd}`, path: cmd });
   if (!BATCH.has(win32.extname(resolved).toLowerCase())) return { ...direct, command: resolved };
 
   let target: string | null = null;

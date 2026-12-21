@@ -6,23 +6,38 @@ interface Proc {
 
 /**
  * Call `stop` when this process is asked to stop: SIGINT and SIGTERM, SIGBREAK (Ctrl-Break)
- * on Windows, and a `shutdown` message over IPC. Windows never delivers SIGTERM, so a
- * desktop host stops the daemon with that message (or by closing its stdin), never with a
- * signal. Returns a function that removes the listeners.
+ * on Windows, a `shutdown` message over IPC, and the IPC channel closing (the parent that
+ * started us is gone). Windows never delivers SIGTERM, so a desktop host stops the daemon
+ * with that message, never with a signal. Returns a function that removes the listeners.
  */
 export function onShutdown(stop: () => void, opts: { platform?: NodeJS.Platform; proc?: Proc } = {}): () => void {
   const platform = opts.platform ?? process.platform;
   const proc: Proc = opts.proc ?? process;
   const signals = ['SIGINT', 'SIGTERM', ...(platform === 'win32' ? ['SIGBREAK'] : [])];
-  const onSignal = () => stop();
+  // A second Ctrl-C means "stop now", so signals always go through. A host that sent
+  // `shutdown` and then exits closes the channel too; that is not a second request.
+  let asked = false;
+  const onSignal = () => {
+    asked = true;
+    stop();
+  };
   const onMessage = (m: unknown) => {
-    if (m === 'shutdown' || (!!m && typeof m === 'object' && (m as { type?: unknown }).type === 'shutdown')) stop();
+    if (m === 'shutdown' || (!!m && typeof m === 'object' && (m as { type?: unknown }).type === 'shutdown')) onSignal();
+  };
+  const onDisconnect = () => {
+    if (!asked) onSignal();
   };
   for (const s of signals) proc.on(s, onSignal);
   const ipc = typeof proc.send === 'function';
-  if (ipc) proc.on('message', onMessage);
+  if (ipc) {
+    proc.on('message', onMessage);
+    proc.on('disconnect', onDisconnect);
+  }
   return () => {
     for (const s of signals) proc.off(s, onSignal);
-    if (ipc) proc.off('message', onMessage);
+    if (ipc) {
+      proc.off('message', onMessage);
+      proc.off('disconnect', onDisconnect);
+    }
   };
 }

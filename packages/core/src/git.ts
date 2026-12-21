@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, relative, sep } from 'node:path';
-import { UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
-import { gitPlatformConfig } from './platform/index.ts';
+import { READ_CHECK, UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
+import { findExecutable, gitPlatformConfig } from './platform/index.ts';
 
 export class GitError extends Error {
   constructor(
@@ -15,7 +15,27 @@ export class GitError extends Error {
   }
 }
 
-const GIT = () => process.env.ORCHEZ_GIT || 'git';
+const gitPaths = new Map<string, string>();
+
+/**
+ * The git to run. On Windows it is always a full path: given a bare name, Windows looks in
+ * the working folder (an agent's worktree) before PATH, so a git.exe an agent wrote there
+ * would run with Orchez's rights. Not found on PATH means a path that doesn't exist, which
+ * fails with ENOENT like a missing git does elsewhere.
+ */
+export function gitCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  const name = env.ORCHEZ_GIT || 'git';
+  if (platform !== 'win32') return name;
+  const key = `${name}\0${env.PATH ?? env.Path ?? ''}`;
+  let found: string | null | undefined = gitPaths.get(key);
+  if (found === undefined) {
+    found = findExecutable(name, { platform, env });
+    // only a hit is remembered, so installing git while Orchez runs is picked up
+    if (found) gitPaths.set(key, found);
+  }
+  return found ?? `${env.SystemRoot || 'C:\\Windows'}\\orchez-git-not-found\\git.exe`;
+}
+const GIT = () => gitCommand();
 
 /**
  * The environment git runs with. Every GIT_* variable is dropped: GIT_DIR, GIT_WORK_TREE,
@@ -424,7 +444,7 @@ export class Workspace {
 
   /** One file of the result for a preview, with the same path checks as model output. */
   readResult(path: string, maxBytes = 512 * 1024): { path: string; size: number; text: string | null; reason?: string } {
-    const { abs, rel } = resolveInside(this.repo, path);
+    const { abs, rel } = resolveInside(this.repo, path, READ_CHECK);
     const st = lstatSync(abs); // throws ENOENT for a missing file
     if (!st.isFile()) throw new UnsafePathError(path, 'not a file');
     // Read what was checked: a link swapped in after the check is refused by the open itself.
