@@ -1,6 +1,6 @@
 import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { HandBack, ProjectEnv, ProjectRef, Run, Task } from './types.ts';
 import { GitError, git } from './git.ts';
 import { slugify } from './prompt.ts';
@@ -51,6 +51,15 @@ export interface InspectOptions {
 }
 
 export const MAX_PROJECT_FILES = 100_000;
+
+/**
+ * Where projects may be: the home folder, plus any folders in ORCHEZ_PROJECT_ROOTS (separated
+ * like PATH), for code kept on another disk.
+ */
+export function defaultProjectRoots(env: NodeJS.ProcessEnv = process.env): string[] {
+  const extra = (env.ORCHEZ_PROJECT_ROOTS ?? '').split(delimiter).filter((p) => p && isAbsolute(p));
+  return [homedir(), ...extra];
+}
 const BIG_PROJECT_FILES = 20_000;
 
 const real = (p: string) => {
@@ -90,7 +99,7 @@ export function expandPath(input: string, base?: string): string {
  */
 export async function inspectProject(input: string, opts: InspectOptions & { cwd?: string } = {}): Promise<ProjectInfo> {
   const home = real(homedir());
-  const roots = (opts.roots ?? [home]).map(real);
+  const roots = (opts.roots ?? defaultProjectRoots()).map(real);
   const forbidden = (opts.forbidden ?? []).map(real);
   const picked = expandPath(input, opts.cwd);
   if (!existsSync(picked)) throw new ProjectError(`There's no folder at ${tilde(picked)}.`);

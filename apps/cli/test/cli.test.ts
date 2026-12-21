@@ -274,3 +274,45 @@ test('on a Node older than 22.13, a reason instead of a stack trace', () => {
     }
   }
 });
+
+test('orchez run --project works in a git repository and hands the work back as a branch', async () => {
+  const { git } = await import('@orchez/core');
+  const home = mkdtempSync(join(tmpdir(), 'orchez-cli-'));
+  const proj = mkdtempSync(join(tmpdir(), 'orchez-cli-proj-'));
+  const env = { ORCHEZ_PROJECT_ROOTS: tmpdir() };
+  try {
+    writeFileSync(join(proj, 'README.md'), '# P\n');
+    await git(proj, ['init', '-q', '-b', 'main']);
+    await git(proj, ['add', '-A']);
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    const r = orchez(home, ['run', 'Add notes to the project', '--project', proj, '--provider', 'mock', '--agents', '2', '-y'], env);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /Working in .* from [0-9a-f]{7} \(main\), 1 files/);
+    assert.match(r.stdout, /Branch {2}orchez\/add-notes-to-the-project \(\d+ changed files?; your checked-out branch wasn't touched\)/);
+    assert.match(r.stdout, /^Review it and merge it yourself\n {2}`cd .*`\n {2}`git diff [0-9a-f]{7} orchez\/add-notes-to-the-project {3}# see every change`/m);
+    assert.match((await git(proj, ['branch', '--list', 'orchez/*'])).stdout, /orchez\/add-notes-to-the-project/);
+    assert.equal((await git(proj, ['status', '--porcelain'])).stdout, '');
+    const json = JSON.parse(orchez(home, ['status', 'last', '--json']).stdout);
+    assert.equal(json.run?.project?.handback?.branch ?? json.project?.handback?.branch, 'orchez/add-notes-to-the-project');
+
+    const again = orchez(home, ['handback', 'last'], env);
+    assert.equal(again.status, 0, again.stderr);
+    assert.match(again.stdout, /Branch orchez\/add-notes-to-the-project in .*: \d+ changed files?\. Your checked-out branch wasn't touched\./);
+
+    // A dirty project is refused before anything runs.
+    writeFileSync(join(proj, 'README.md'), '# changed\n');
+    const dirty = orchez(home, ['run', 'job', '--project', proj, '--provider', 'mock', '-y'], env);
+    assert.equal(dirty.status, 1);
+    assert.match(dirty.stderr, /uncommitted changes \(README\.md\)/);
+    // Outside the allowed folders (no ORCHEZ_PROJECT_ROOTS): refused too.
+    const outside = orchez(home, ['plan', 'job', '--project', proj, '--provider', 'mock']);
+    assert.equal(outside.status, 1);
+    assert.match(outside.stderr, /only opens projects inside your home folder/);
+    // A run without a project has nothing to hand back.
+    orchez(home, ['plan', 'job', '--provider', 'mock']);
+    assert.match(orchez(home, ['handback', 'last']).stderr, /doesn’t work in a project of yours/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+    rmSync(proj, { recursive: true, force: true });
+  }
+});

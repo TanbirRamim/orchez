@@ -7,28 +7,35 @@ after the current step, twice to stop.
 Usage: orchez run "<job>" [flags]
 
 Flags:
-      --provider <id>   Which AI runs the team: claude-cli, codex-cli, agy-cli,
-                        anthropic, openai, google, openrouter, nebius,
-                        openai-compatible, ollama, mock (default: the first
-                        tested one that is set up; experimental ones only by
-                        name; "mock" is a demo that uses no AI)
-      --model <name>    Model for that provider (default: the provider's own)
-      --agents <n>      Rough team size, 1 to 8
-      --max-turns <n>   Turn budget for the whole run (default: 24)
-      --parallel <n>    Agents working at the same time (default: 2)
-      --steps <n>       Tool steps per agent turn, CLI providers only (default:
-                        12)
-      --no-verify       Don't let checks run code in a sandbox or open web
-                        pages; reviews only read the files
-      --allow-shell     Let CLI agents run shell commands. They can run any
-                        command on your computer, with your permissions; Orchez
-                        asks first
-  -y, --yes             Answer yes to the question this command asks
-  -q, --quiet           Print only the final summary
-  -v, --verbose         Also show minor steps: tool calls, merges, retries
-  -h, --help            Show help for a command
+      --project <folder>   Work in this git repository instead of an empty
+                           folder. The team starts from its last commit, and
+                           the result comes back as a new branch there
+                           (orchez/<job>); your checked-out branch and files
+                           are never touched
+      --provider <id>      Which AI runs the team: claude-cli, codex-cli,
+                           agy-cli, anthropic, openai, google, openrouter,
+                           nebius, openai-compatible, ollama, mock (default:
+                           the first tested one that is set up; experimental
+                           ones only by name; "mock" is a demo that uses no AI)
+      --model <name>       Model for that provider (default: the provider's
+                           own)
+      --agents <n>         Rough team size, 1 to 8
+      --max-turns <n>      Turn budget for the whole run (default: 24)
+      --parallel <n>       Agents working at the same time (default: 2)
+      --steps <n>          Tool steps per agent turn, CLI providers only
+                           (default: 12)
+      --no-verify          Don't let agents run code in a sandbox or checks
+                           open web pages; everyone works by reading the files
+      --allow-shell        Let CLI agents run shell commands. They can run any
+                           command on your computer, with your permissions;
+                           Orchez asks first
+  -y, --yes                Answer yes to the question this command asks
+  -q, --quiet              Print only the final summary
+  -v, --verbose            Also show minor steps: tool calls, merges, retries
+  -h, --help               Show help for a command
 
 Examples:
   orchez run "Make a tic-tac-toe game in one HTML file"
   orchez run "Write a one-page git cheat sheet" --provider claude-cli --model sonnet --max-turns 8 -y
   orchez run "Show me how a run works" --provider mock -y
+  orchez run "Fix issue #12: dates are off by one day" --project ~/code/myapp

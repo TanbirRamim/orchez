@@ -20,6 +20,7 @@ Steer:
   add-agent     Add an agent to a run
   remove-agent  Remove an agent; their open tasks go to teammates
   pause         Pause a run after the current step
+  handback      Hand a project run's work back as a branch now
   stop          Stop a run now
   delete        Delete a run and its folder
 

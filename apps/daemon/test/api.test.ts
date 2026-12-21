@@ -3,13 +3,20 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AnthropicProvider, Engine, MockProvider, ProviderRegistry, Store, type RunEvent } from '@orchez/core';
+import { AnthropicProvider, Engine, MockProvider, ProviderRegistry, Store, git, type RunEvent } from '@orchez/core';
 import { SiteServers, createApp, startDaemon } from '../src/server.ts';
 
 function make(opts: Parameters<typeof createApp>[1] = {}) {
   const home = mkdtempSync(join(tmpdir(), 'orchez-api-'));
   const store = new Store(join(home, 'state.db'));
-  const engine = new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), new AnthropicProvider({ env: {} })]), home, pollMs: 20, renderer: null });
+  const engine = new Engine({
+    store,
+    providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 }), new AnthropicProvider({ env: {} })]),
+    home,
+    pollMs: 20,
+    renderer: null,
+    projectRoots: [tmpdir()],
+  });
   const app = createApp(engine, opts);
   const req = (path: string, init: RequestInit & { json?: unknown } = {}) => {
     const headers: Record<string, string> = { host: 'localhost:4317', ...(init.headers as Record<string, string>) };
@@ -580,5 +587,56 @@ test('many open run pages add no listener per stream to one shared signal (no Ma
       await d.close();
     }
     rmSync(home, { recursive: true, force: true });
+
+test('a run in the person’s project over the API: inspect, create, changes, a diff, the branch and the cost', async () => {
+  const t = make();
+  const proj = mkdtempSync(join(tmpdir(), 'orchez-api-proj-'));
+  try {
+    // Not a repository yet: the app shows why, and nothing is created.
+    let r = await t.req('/api/projects/inspect', { method: 'POST', json: { path: proj } });
+    assert.equal(r.status, 400);
+    assert.match((await r.json()).error, /isn't a git repository/);
+    assert.equal((await t.req('/api/runs', { method: 'POST', json: { task: 'job', providerId: 'mock', project: proj } })).status, 400);
+    assert.equal(t.store.listRuns().length, 0);
+
+    writeFileSync(join(proj, 'README.md'), '# P\n');
+    await git(proj, ['init', '-q', '-b', 'main']);
+    await git(proj, ['add', '-A']);
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    r = await t.req('/api/projects/inspect', { method: 'POST', json: { path: proj } });
+    assert.equal(r.status, 200);
+    const info = await r.json();
+    assert.equal(info.branch, 'main');
+    assert.equal(info.files, 1);
+
+    const created = await (await t.req('/api/runs', { method: 'POST', json: { task: 'job', providerId: 'mock', teamSize: 2, project: proj } })).json();
+    assert.equal(created.project.name, info.name);
+    await until(() => t.store.getRun(created.id)!.status === 'draft');
+    await t.engine.start(created.id);
+    const done = t.store.getRun(created.id)!;
+    assert.equal(done.status, 'done', done.statusNote ?? '');
+
+    const changes = await (await t.req(`/api/runs/${created.id}/changes`)).json();
+    assert.ok(changes.files.some((f: { path: string }) => f.path === 'work/T1.md'));
+    assert.ok(!changes.files.some((f: { path: string }) => f.path.startsWith('.team')));
+    assert.match(changes.handback.branch, /^orchez\//);
+    assert.match(changes.steps.join('\n'), /git merge orchez\//);
+    const diff = await (await t.req(`/api/runs/${created.id}/diff?path=work/T1.md`)).json();
+    assert.match(diff.diff, /^\+.*Written by builder/m);
+    assert.equal((await t.req(`/api/runs/${created.id}/diff?path=README.md`)).status, 400);
+    assert.equal((await t.req(`/api/runs/${created.id}/handback`, { method: 'POST' })).status, 200);
+
+    const recent = await (await t.req('/api/projects/recent')).json();
+    assert.equal(recent[0].name, info.name);
+    const usage = await (await t.req(`/api/runs/${created.id}/usage`)).json();
+    assert.ok(usage.turns > 0);
+    assert.equal(usage.costUsd, 0);
+
+    // A run without a project has no changes view.
+    const plain = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+    assert.equal((await t.req(`/api/runs/${plain.id}/changes`)).status, 404);
+  } finally {
+    await t.done();
+    rmSync(proj, { recursive: true, force: true });
   }
 });

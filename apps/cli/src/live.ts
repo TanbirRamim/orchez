@@ -4,6 +4,8 @@
 import {
   Workspace,
   describeEvent,
+  handBackSteps,
+  runUsage,
   estimateTurns,
   findEntryPage,
   moreTurns,
@@ -153,23 +155,9 @@ export function printBoard(ctx: Ctx, runId: string) {
 
 const ENDED = new Set(['done', 'stopped', 'failed']);
 
-function costOf(ctx: Ctx, runId: string): number | null {
-  let total = 0;
-  let known = false;
-  let after = 0;
-  for (;;) {
-    const batch = ctx.engine.store.eventsAfter(runId, after, 2000);
-    for (const e of batch) {
-      const u = e.data.usage as { costUsd?: unknown } | null | undefined;
-      if (e.type === 'turn.end' && u && typeof u.costUsd === 'number') {
-        total += u.costUsd;
-        known = true;
-      }
-      after = e.seq;
-    }
-    if (batch.length < 2000) break;
-  }
-  return known ? total : null;
+/** Every cost the providers reported for the run, planning included. */
+function costOf(ctx: Ctx, runId: string) {
+  return runUsage(ctx.engine.store, runId);
 }
 
 function statusText(ctx: Ctx, runId: string, startedAt: number) {
@@ -363,13 +351,27 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   rows.push(['Tasks', `${done} of ${tasks.length} done${blocked ? `, ${blocked} blocked` : ''}`]);
   rows.push(['Turns', `${run.turnsUsed} of ${run.settings.maxTurns}`]);
   if (opts.elapsedMs !== null) rows.push(['Time', formatDuration(opts.elapsedMs)]);
-  const cost = costOf(ctx, run.id);
-  if (cost !== null && billing !== 'none') rows.push(['Cost', `$${cost.toFixed(2)}${billing === 'subscription-cli' ? ' (API-equivalent; your plan covers it)' : ''}`]);
+  const usage = costOf(ctx, run.id);
+  if (usage.costUsd !== null && billing !== 'none') {
+    const notes = [
+      ...(billing === 'subscription-cli' ? ['API-equivalent; your plan covers it'] : []),
+      ...(usage.planning.costUsd !== null ? [`planning $${usage.planning.costUsd.toFixed(2)}`] : []),
+    ];
+    rows.push(['Cost', `$${usage.costUsd.toFixed(2)}${notes.length ? ` (${notes.join('; ')})` : ''}`]);
+  }
+  const hb = run.project?.handback;
+  if (run.project) rows.push(['Project', tildify(run.project.root)]);
+  if (hb) rows.push(['Branch', `${hb.branch} (${hb.files} changed file${hb.files === 1 ? '' : 's'}; your checked-out branch wasn't touched)`]);
   rows.push(['Result', tildify(`${run.workspace}/main`)]);
   for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
   printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run) });
+  if (hb && run.project) {
+    p.line();
+    p.line(p.c.bold('Review it and merge it yourself'));
+    for (const step of handBackSteps(run.project)) p.line(`  ${p.cmd('`' + step + '`')}`);
+  }
   const next = nextStep(ctx, run, blocked > 0);
   if (next) {
     p.line();
@@ -419,6 +421,11 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
 
 function nextStep(ctx: Ctx, run: Run, blocked: boolean): string | null {
   const bin = ctx.ui.bin;
+  if (run.project && run.status === 'done') return run.project.handback ? null : `Make the branch again: \`${bin} handback ${run.id}\``;
+  if (run.project && run.status !== 'running') {
+    const more = nextStep(ctx, { ...run, project: null }, blocked);
+    return `${more ? `${more}. ` : ''}Or take what is merged so far as a branch: \`${bin} handback ${run.id}\``;
+  }
   if (run.status === 'done') {
     const ws = new Workspace(run.workspace);
     const page = existsSync(ws.repo) ? findEntryPage(ws.repo, ws.listResult().map((f) => f.path)) : null;
