@@ -77,6 +77,9 @@ const review =
     commandsRun: (opts.steps ?? []).filter((s) => s.tool === 'Bash').length,
   });
 
+/** A final check that only reads the code. */
+const readCheck: Turn = () => ({ text: '<report>{"status":"done","summary":"Read it.","verified":{"method":"read","how":"read the diff"}}</report>', steps: [], commandsRun: 0 });
+
 /**
  * Orchez's own test runs: the first call is the starting commit, later ones a maker's handed-over
  * code. By default those later runs fail to start, so a test sees only what the agents ran.
@@ -230,6 +233,8 @@ test('a flaky suite: the same code passes for the maker and fails for the review
     fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] })],
     // The reviewer runs it anyway, on the same code, and a test fails that passed for the maker.
     review: [review('approve', { steps: [pytest('FAILED tests/test_app.py::test_timing - TimeoutError\n1 failed, 9 passed in 0.5s', true)] })],
+    // Runs that disagree aren't evidence, so the final check isn't skipped.
+    check: [readCheck],
   });
   const t = await setupLean(p, new FakeRunner({ ok: true, output: '9 passed in 0.5s' }));
   try {
@@ -246,7 +251,8 @@ test('a flaky suite: the same code passes for the maker and fails for the review
 });
 
 test('a starting commit whose suite fails to run: said plainly, failures can’t be called old, and the run goes on', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
+  // With nothing to compare the failure with, the review's run doesn't cover the final check either.
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
   const t = await setupLean(p, new FakeRunner({ ok: false, output: "/bin/sh: python3: command not found" }));
   try {
     const run = await t.go();
@@ -409,6 +415,22 @@ test('a review that edits the code can’t lean on a run of the code it started 
   }
 });
 
+test('a review that ran only `ls` and says it executed the work doesn’t make the final check redundant', async () => {
+  // No recorded run of the suite on the reviewed code: the maker ran none, and Orchez's own run
+  // couldn't start. The review's one command looked at files.
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [{ tool: 'Bash', command: 'ls', failed: false, output: 'src tests' }] })], check: [check] });
+  const t = await setupLean(p);
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    assert.equal(prompts(p, /## Your turn: T2/).length, 1, 'the final check ran');
+    assert.equal(runReport(t.store, run.id).verified.find((v) => v.taskId === 'T2')?.coveredBy, undefined);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
   const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });
@@ -489,7 +511,7 @@ test('a run that finishes before its baseline doesn’t wait for it, and says it
 
 test('tests failing on the final code with nothing to compare against are a note, never quietly green', async () => {
   const FAIL = 'FAILED tests/test_app.py::test_x - boom\n1 failed, 10 passed in 0.5s';
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(FAIL, true)] })], review: [review('approve', { steps: [pytest(FAIL, true)] })] });
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(FAIL, true)] })], review: [review('approve', { steps: [pytest(FAIL, true)] })], check: [readCheck] });
   const t = await setupLean(p, null);
   try {
     const run = await t.go();

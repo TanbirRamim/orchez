@@ -15,8 +15,8 @@ import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { devToolsPorts } from './chrome.ts';
-import { doneNote, runReport, suiteBaseline } from './report.ts';
-import { defaultSuiteRunner, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
+import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
+import { defaultSuiteRunner, judgeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import {
   ProjectError,
@@ -1058,11 +1058,12 @@ export class Engine {
   }
 
   /**
-   * A one-task job doesn't need a separate final check when the task's review already ran the work
-   * on exactly the code the run ends with: the check would do the same again. (A review that only
-   * opened the page keeps the check: running is the stronger look.)
-   * Orchez marks it done without a turn and says why. Anything else (more tasks, a review that only
-   * read, a change since the review, a check the person added) keeps the check.
+   * A one-task job doesn't need a separate final check when the task's review approved exactly the
+   * code the run ends with and the whole test suite ran on that code, by Orchez or by the reviewer
+   * itself, with no failure that wasn't there before: the check would run the same again.
+   * Orchez marks it done without a turn and says why. Anything else (more tasks, no test command,
+   * a review that only relied on the maker's own run or ran some other command, a change since the
+   * review, a check the person added) keeps the check.
    */
   private async coverFinalCheck(runId: string) {
     const tasks = this.store.getTasks(runId);
@@ -1077,19 +1078,27 @@ export class Engine {
     const v = last?.data.verified as { method?: string } | undefined;
     if (!last || last.data.kind !== 'review' || last.data.verdict !== 'approve' || last.data.merged || typeof last.data.reviewedTree !== 'string') return;
     if (v?.method !== 'executed') return;
-    // A review that only relied on the maker's own run of the suite: nobody else ran the work.
-    const reused = (v as { reused?: { by?: string } }).reused;
-    if (reused && reused.by !== 'orchez') return;
     const run = this.mustRun(runId);
+    const command = run.project?.testCommand;
+    if (!command) return;
+    const tree = last.data.reviewedTree;
+    // "Executed" alone can mean any command at all. What counts is a recorded run of the whole
+    // suite on exactly the reviewed code, not the maker's own, that every run there agrees with.
+    const records = suiteRecords(this.store, runId);
+    const baseline = suiteBaseline(this.store, runId);
+    if (!reusableEvidence(records, tree, command, baseline)) return;
+    const ran = records.filter((r) => r.tree === tree && r.command === command && r.counts && (r.by === 'orchez' || r.by === last.agentId)).at(-1);
+    if (!ran || !['passed', 'known-failures'].includes(judgeSuite(ran, baseline).state)) return;
     const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
-    if (now !== last.data.reviewedTree) return;
+    if (now !== tree) return;
     const reviewer = this.store.getAgent(runId, w.reviewer)?.name ?? w.reviewer;
     for (const c of checks) {
       const fresh = this.store.getTask(runId, c.id);
       if (fresh?.status !== 'todo') continue;
-      const note = reused
-        ? `Skipped: Orchez ran the tests on this exact code and ${reviewer} reviewed ${w.id} with them, so a separate final check would repeat it.`
-        : `Skipped: ${reviewer}'s review of ${w.id} already ran the work on this exact code, so a separate final check would repeat it.`;
+      const note =
+        ran.by === 'orchez'
+          ? `Skipped: Orchez ran the tests on this exact code and ${reviewer} reviewed ${w.id} with them, so a separate final check would repeat it.`
+          : `Skipped: ${reviewer}'s review of ${w.id} already ran the work on this exact code, so a separate final check would repeat it.`;
       const nt = this.store.updateTask(runId, c.id, { status: 'done', note });
       this.emit(runId, 'task.updated', { status: 'done', assignee: nt.assignee, note, coveredBy: w.id, by: 'orchez' }, { taskId: c.id });
     }

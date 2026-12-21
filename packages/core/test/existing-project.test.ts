@@ -45,6 +45,8 @@ class Agentic implements Provider {
       return {
         text: '<report>{"status":"done","summary":"Ran the tests.","review":{"verdict":"approve","notes":""},"verified":{"method":"executed","how":"pytest passed"}}</report>',
         usage: { costUsd: 0.1 },
+        // The whole suite, on exactly the code under review: that is what makes the final check redundant.
+        steps: [{ tool: 'Bash', command: 'python3 -m pytest', failed: false, output: '2 passed in 0.01s' }],
         commandsRun: 1,
       };
     }
