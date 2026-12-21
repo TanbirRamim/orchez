@@ -124,10 +124,11 @@ test('a dirty repository is refused and says what to do; untracked files only wa
 });
 
 test('a folder that is not a git repository is refused, with the commands to make it one', async () => {
-  const dir = realpathSync(mkdtempSync(join(TMP, 'oz-plain-')));
+  const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-plain-')));
   try {
     writeFileSync(join(dir, 'a.txt'), 'a\n');
-    await rejects(inspectProject(dir, { roots }), /isn't a git repository[\s\S]*git init && git add -A && git commit/);
+    const then = process.platform === 'win32' ? '; ' : ' && ';
+    await rejects(inspectProject(dir, { roots }), new RegExp(`isn't a git repository[\\s\\S]*git init${then}git add -A${then}git commit`));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -785,8 +786,15 @@ test('commands to paste work for folders with spaces under the home folder', () 
   const steps = handBackSteps({ root, name: 'My Project', subdir: null, base: 'a'.repeat(40), branch: 'main', testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } });
   assert.equal(steps[0], "cd ~/'My Project'");
   assert.equal(handBackSteps({ root: join(homedir(), 'code', 'plain'), name: 'plain', subdir: null, base: 'a'.repeat(40), branch: null, testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } })[0], 'cd ~/code/plain');
-  assert.equal(shellPath("~/it's"), `~/'it'\\''s'`);
-  assert.equal(shellPath('/tmp/a b'), "'/tmp/a b'");
+  assert.equal(shellPath("~/it's", 'linux'), `~/'it'\\''s'`);
+  assert.equal(shellPath('/tmp/a b', 'darwin'), "'/tmp/a b'");
+  // Windows: PowerShell quoting (Git Bash takes the cd lines too), forward slashes after ~.
+  assert.equal(shellPath('~\\My Project\\src', 'win32'), "~/'My Project/src'");
+  assert.equal(shellPath('~\\code\\plain', 'win32'), '~/code/plain');
+  assert.equal(shellPath("~\\it's", 'win32'), "~/'it''s'");
+  assert.equal(shellPath('~\\it\u2019s', 'win32'), "~/'it\u2019\u2019s'");
+  assert.equal(shellPath('D:\\code\\a,b', 'win32'), "'D:\\code\\a,b'");
+  assert.equal(shellPath('D:\\code\\plain', 'win32'), 'D:\\code\\plain');
 });
 
 test('a huge repository is refused before git looks at its working files', async () => {

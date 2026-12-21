@@ -160,7 +160,7 @@ export function expandPath(input: string, base?: string): string {
   const tildeSlash = p.startsWith('~/') || (sep === '\\' && p.startsWith('~\\'));
   const expanded = p === '~' ? home : tildeSlash ? join(home, p.slice(2)) : p;
   if (isAbsolute(expanded)) return resolve(expanded);
-  if (!base) throw new ProjectError('Give the full path of the folder, starting with / or ~/.');
+  if (!base) throw new ProjectError(`Give the full path of the folder, starting with ${process.platform === 'win32' ? 'a drive (C:\\) or ~\\' : '/ or ~/'}.`);
   return resolve(base, expanded);
 }
 
@@ -188,7 +188,7 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
       throw new ProjectError(`${tilde(picked)} is a bare repository, with no files checked out. Pick a folder with a normal checkout.`);
     }
     throw new ProjectError(
-      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: cd ${shellPath(tilde(picked))} && git init && git add -A && git commit -m "Start"`,
+      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: ${andThen([`cd ${shellPath(tilde(picked))}`, 'git init', 'git add -A', 'git commit -m "Start"'])}`,
     );
   }
   const root = real(top.stdout.trim());
@@ -409,16 +409,37 @@ export function detectTestCommand(root: string, envs: ProjectEnv[] = []): string
   return null;
 }
 
+/*
+ * Commands the person pastes into a terminal: a POSIX shell on macOS and Linux, PowerShell on
+ * Windows (the terminal Windows opens; Git Bash takes the same `cd` lines). cmd.exe has no `~`
+ * and no single quotes, so its users get the folder from the message instead.
+ */
+
 /** For a command line shown to the person: quote a path that needs it. */
-export function shellQuote(s: string): string {
+export function shellQuote(s: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    // PowerShell: a comma, @ or $ means something in a bare word; in single quotes only the
+    // quote itself does (any of its four forms), written twice.
+    if (/^[\w./\\:~-]+$/.test(s)) return s;
+    return `'${s.replace(/['\u2018\u2019\u201a\u201b]/g, (q) => q + q)}'`;
+  }
   if (/^[\w@%+=:,./~-]+$/.test(s)) return s;
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/** Like shellQuote, but a leading ~/ stays outside the quotes, so the shell still expands it. */
-export function shellPath(p: string): string {
-  return p.startsWith('~/') ? `~/${shellQuote(p.slice(2))}` : shellQuote(p);
+/**
+ * Like shellQuote, but a leading ~ stays outside the quotes, so the shell still expands it. On
+ * Windows the rest is written with forward slashes, which PowerShell and Git Bash both take.
+ */
+export function shellPath(p: string, platform: NodeJS.Platform = process.platform): string {
+  const home = platform === 'win32' ? /^~[\\/]/ : /^~\//;
+  if (!home.test(p)) return shellQuote(p, platform);
+  const rest = p.slice(2);
+  return `~/${shellQuote(platform === 'win32' ? rest.replace(/\\/g, '/') : rest, platform)}`;
 }
+
+/** Commands to run one after another. Windows PowerShell 5 has no `&&`. */
+const andThen = (commands: string[], platform: NodeJS.Platform = process.platform) => commands.join(platform === 'win32' ? '; ' : ' && ');
 
 /** Store form of what was inspected. */
 export function projectRef(info: ProjectInfo): ProjectRef {
