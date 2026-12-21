@@ -154,6 +154,8 @@ before(async () => {
     opener: async (p) => {
       opened.push(p);
     },
+    // Test projects live in the temp folder.
+    projectRoots: [tmpdir()],
   });
   const launched = Date.now();
   chrome = spawn(
@@ -1216,4 +1218,74 @@ test('⌘S saves the job card wherever focus is in the sheet, even after a click
   await sleep(200);
   assert.equal(store.getAgent(run.id, agent.id)!.name, 'Saved Again', 'neither key saved');
   assert.equal(await page.eval(`!!document.querySelector('dialog.drawer')?.open`), true);
+});
+
+test('work in an existing project: the folder is checked as it is typed, and the result shows only the changes and the branch', { skip }, async () => {
+  const { git } = await import('@orchez/core');
+  const proj = mkdtempSync(join(tmpdir(), 'orchez-ui-proj-'));
+  try {
+    writeFileSync(join(proj, 'README.md'), '# Notes app\n');
+    await git(proj, ['init', '-q', '-b', 'main']);
+    await git(proj, ['add', '-A']);
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    writeFileSync(join(proj, 'README.md'), '# Notes app, edited\n');
+
+    await page.goto(`${base()}/#/new`);
+    await page.eval(`(() => { const t = document.querySelector('textarea'); const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set; set.call(t, 'Add a notes section'); t.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    // The demo, not the stand-in for Claude Code (which never runs).
+    await page.until(`!!document.querySelector('.provider-pick option[value="mock"]')`, 'the AI list');
+    await page.eval(`(() => { const s = document.querySelector('.provider-pick'); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(s, 'mock'); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await page.click('Work in an existing project');
+    const type = (v: string) =>
+      page.eval(`(() => { const i = document.querySelector('#project-path'); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(i, ${JSON.stringify(v)}); i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    // A dirty repository: the reason shows, and the team can't be proposed.
+    await type(proj);
+    await page.until(`document.querySelector('.project-error')?.textContent.includes('uncommitted changes (README.md)')`, 'the dirty-repo message');
+    assert.ok(await page.eval<boolean>(`[...document.querySelectorAll('button')].find((b) => b.textContent.includes('Propose a team')).disabled`));
+    await page.shot('project-dirty');
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-qam', 'edit']);
+    await type(proj + '/');
+    await page.until(`document.querySelector('.project-found')?.textContent.includes('1 files')`, 'the project summary');
+    assert.match(await page.eval<string>(`document.querySelector('.project-status').textContent`), /main at [0-9a-f]{7}[\s\S]*new branch, orchez\/…/);
+    await page.shot('project-ok');
+    const before = daemon.engine.store.listRuns().length;
+    // ⌘↵ from the project field proposes the team, as from the description.
+    await page.eval(`document.querySelector('#project-path').focus()`);
+    await page.press('Enter', 4);
+    await page.until(`location.hash.startsWith('#/run/')`, 'the new run');
+    const run = daemon.engine.store.listRuns()[0];
+    assert.equal(daemon.engine.store.listRuns().length, before + 1);
+    assert.ok(run.project, 'the run works in the project');
+    await page.until(`!!document.querySelector('.app')`, 'the run');
+    const until = Date.now() + 10_000;
+    while (daemon.engine.store.getRun(run.id)!.status === 'planning' && Date.now() < until) await sleep(50);
+    assert.equal(daemon.engine.store.getRun(run.id)!.status, 'draft', daemon.engine.store.getRun(run.id)!.statusNote ?? '');
+    await daemon.engine.start(run.id);
+    assert.equal(daemon.engine.store.getRun(run.id)!.status, 'done');
+
+    await page.goto(`${base()}/#/run/${run.id}`);
+    await page.click('Result');
+    await page.until(`document.querySelector('.handback')?.textContent.includes('Branch orchez/')`, 'the branch card');
+    await page.until(`[...document.querySelectorAll('.files.changes .file-list button')].some((b) => b.textContent.includes('work/T1.md'))`, 'the changed files');
+    const listed = await page.eval<string[]>(`[...document.querySelectorAll('.files.changes .file-list button .file-name')].map((b) => b.textContent)`);
+    assert.ok(!listed.includes('README.md'), 'unchanged files are not listed');
+    assert.ok(!listed.some((f) => f.startsWith('.team')), "Orchez's own folder is not listed");
+    await page.until(`!!document.querySelector('pre.diff .dl.add')`, 'the diff');
+    assert.match(await page.eval<string>(`document.querySelector('.handback-steps').textContent`), /git merge orchez\//);
+    await page.until(`document.querySelector('.usage')?.textContent.includes('Cost')`, 'the cost line');
+    assert.match(await page.eval<string>(`document.querySelector('.usage').textContent`), /demo, no AI used/);
+    await page.shot('project-result');
+    // At phone width the page doesn't scroll sideways.
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    try {
+      await sleep(300);
+      assert.ok(await page.eval<boolean>(`document.documentElement.scrollWidth <= 390`), 'no sideways scroll at 390px');
+      await page.shot('project-result-390');
+    } finally {
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+    assert.equal((await git(proj, ['status', '--porcelain'])).stdout, '');
+  } finally {
+    rmSync(proj, { recursive: true, force: true });
+  }
 });

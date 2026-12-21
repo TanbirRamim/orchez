@@ -4,6 +4,7 @@ import type { Agent, Run } from '@orchez/core/types';
 import { api, type CheckedTask, type ResultFile, type ResultFilePreview, type RunCheckReport } from './api.ts';
 import type { Toast } from './hooks.ts';
 import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
+import { ProjectResult, UsageLine } from './ProjectResult.tsx';
 
 const SHOWN = 300;
 
@@ -40,10 +41,13 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
     if (run.status === 'planning') return;
     let live = true;
     const t = window.setTimeout(() => {
-      void Promise.allSettled([api.resultFiles(run.id), api.report(run.id)]).then(([f, r]) => {
+      // A run in the person's project shows its changes instead (ProjectResult), so no file list.
+      const files = run.project ? Promise.resolve(null) : api.resultFiles(run.id);
+      void Promise.allSettled([files, api.report(run.id)]).then(([f, r]) => {
         if (!live) return;
-        if (f.status === 'fulfilled') setFiles(f.value);
-        else toast((f.reason as Error).message, 'error');
+        if (f.status === 'fulfilled') {
+          if (f.value) setFiles(f.value);
+        } else toast((f.reason as Error).message, 'error');
         // A failed report leaves the last card; the files still show and the next event retries.
         if (r.status === 'fulfilled') setReport(r.value);
       });
@@ -52,7 +56,7 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
       live = false;
       window.clearTimeout(t);
     };
-  }, [run.id, run.status, lastSeq, toast]);
+  }, [run.id, run.status, run.project, lastSeq, toast]);
 
   // A new file shows the spinner, not the last file's contents under its name.
   useEffect(() => setPreview(null), [selected]);
@@ -136,7 +140,10 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
         </div>
       </div>
       {report && <CheckCard run={run} agents={agents} report={report} />}
-      {files === null ? (
+      <UsageLine run={run} agents={agents} lastSeq={lastSeq} />
+      {run.project ? (
+        <ProjectResult run={run} lastSeq={lastSeq} toast={toast} />
+      ) : files === null ? (
         <div className="files" aria-hidden>
           <div className="file-list">
             {[64, 48, 72, 40].map((w, i) => (

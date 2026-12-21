@@ -306,7 +306,12 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
   });
 
   /** What the run used so far: planning and every turn. */
-  app.get('/api/runs/:id/usage', (c) => c.json(runUsage(store, run(c).id)));
+  app.get('/api/runs/:id/usage', (c) => {
+    const r = run(c);
+    // How the person pays decides what the figure means: API-equivalent on a subscription, billed on a key.
+    const billing = engine.providers.has(r.providerId) ? engine.providers.get(r.providerId).billing : null;
+    return c.json({ ...runUsage(store, r.id), billing });
+  });
 
   // A run in the person's project: what changed, one file's diff, and the branch it goes back as.
   app.get('/api/runs/:id/changes', async (c) => {
@@ -535,11 +540,13 @@ export async function startDaemon(
     webDist?: string | null;
     /** The version /api/health reports. */
     version?: string;
+    /** Folders a project may be in (default: the home folder and ORCHEZ_PROJECT_ROOTS). */
+    projectRoots?: string[];
   } = {},
 ): Promise<DaemonHandle> {
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
-  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
+  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots });
   const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
   const sites = new SiteServers();
   const streams = new EventStreams();

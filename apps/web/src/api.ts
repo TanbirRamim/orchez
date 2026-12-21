@@ -1,4 +1,4 @@
-import type { Agent, Message, Run, RunEvent, RunSettings, RunSnapshot, Task } from '@orchez/core/types';
+import type { Agent, HandBack, Message, ProjectEnv, Run, RunEvent, RunSettings, RunSnapshot, Task } from '@orchez/core/types';
 
 export interface ProviderInfo {
   id: string;
@@ -49,8 +49,16 @@ export const api = {
   testProvider: (id: string) => call<{ ok: boolean; detail: string }>('POST', `/api/providers/${encodeURIComponent(id)}/test`),
   runs: () => call<Run[]>('GET', '/api/runs'),
   run: (id: string) => call<RunSnapshot>('GET', `/api/runs/${id}`),
-  createRun: (b: { task: string; providerId: string; model?: string; teamSize?: number; settings?: Partial<RunSettings> }) =>
+  createRun: (b: { task: string; providerId: string; model?: string; teamSize?: number; settings?: Partial<RunSettings>; project?: string }) =>
     call<Run>('POST', '/api/runs', b),
+  /** Can a run work in this folder? What Orchez found there, or why not (as the error). */
+  inspectProject: (path: string) => call<ProjectInfo>('POST', '/api/projects/inspect', { path }),
+  recentProjects: () => call<{ root: string; name: string; lastUsed: number }[]>('GET', '/api/projects/recent'),
+  changes: (id: string) => call<ProjectChanges>('GET', `/api/runs/${id}/changes`),
+  fileDiff: (id: string, path: string) => call<FileDiff>('GET', `/api/runs/${id}/diff?path=${encodeURIComponent(path)}`),
+  /** Make (or move) the branch in the person's repository with what the team merged so far. */
+  handBack: (id: string) => call<{ handback: HandBack | null }>('POST', `/api/runs/${id}/handback`),
+  usage: (id: string) => call<RunUsage>('GET', `/api/runs/${id}/usage`),
   updateRun: (id: string, b: { title?: string; settings?: Partial<RunSettings> }) => call<Run>('PATCH', `/api/runs/${id}`, b),
   /** Start or continue; `addTurns` raises a used-up budget by that many. */
   start: (id: string, addTurns?: number) => call<Run>('POST', `/api/runs/${id}/start`, addTurns ? { addTurns } : undefined),
@@ -99,6 +107,54 @@ export interface RunCheckReport {
   /** The result's web page (index.html), if it has one. */
   page: string | null;
   abilities: { checksRunCode: 'none' | 'sandbox' | 'unconfined'; workRunsCode: 'none' | 'sandbox' | 'unconfined'; pageCheck: boolean } | null;
+}
+
+/** POST /api/projects/inspect: a folder a run can work in. */
+export interface ProjectInfo {
+  root: string;
+  name: string;
+  subdir: string | null;
+  head: string;
+  branch: string | null;
+  files: number;
+  untracked: number;
+  submodules: string[];
+  envs: ProjectEnv[];
+  testCommand: string | null;
+  warnings: string[];
+}
+
+export interface ChangedFile {
+  path: string;
+  status: 'A' | 'M' | 'D' | 'T';
+  additions: number | null;
+  deletions: number | null;
+}
+
+/** GET /api/runs/:id/changes: what the team changed in the person's project, and where it went back. */
+export interface ProjectChanges {
+  base: string;
+  files: ChangedFile[];
+  handback: HandBack | null;
+  steps: string[];
+}
+
+export interface FileDiff {
+  path: string;
+  diff: string | null;
+  reason?: string;
+}
+
+/** GET /api/runs/:id/usage: planning plus every agent turn. Costs are what the providers reported. */
+export interface RunUsage {
+  costUsd: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  planning: { costUsd: number | null; inputTokens: number | null; outputTokens: number | null; ms: number | null };
+  turns: number;
+  turnMs: number;
+  agents: { agentId: string; turns: number; costUsd: number | null; ms: number }[];
+  billing: ProviderInfo['billing'] | null;
 }
 
 export interface ResultFile {

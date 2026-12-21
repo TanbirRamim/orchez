@@ -50,6 +50,8 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
       return { ...base, who: null, text: 'Picked the run back up after a restart', tone: 'warning' };
     case 'run.warning':
       return { ...base, text: s(d.message), tone: 'warning' };
+    case 'run.handback':
+      return { ...base, text: `Handed the work back as the branch ${s(d.branch)} in your project (${d.files} changed file${d.files === 1 ? '' : 's'})`, tone: 'success' };
     case 'agent.added':
       return { ...base, text: d.by === 'user' ? 'Joined the team (added by you)' : `Joined the team: ${s(d.role)}`, tone: 'neutral', minor: d.by !== 'user' };
     case 'agent.updated':

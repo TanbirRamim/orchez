@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PLANNER_MARKER, ProjectError, claudeSandboxSettings, git, runUsage, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { PLANNER_MARKER, ProjectError, claudeSandboxSettings, describeEvent, git, runUsage, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 const TMP = realpathSync(tmpdir());
@@ -107,7 +107,8 @@ test('a run in an existing project: planned against the code, built in a copy, h
     assert.equal(done.status, 'done', done.statusNote ?? '');
     assert.match(done.statusNote!, /Your project has a new branch, orchez\/fix-the-greeting, with the changes \(2 files\)\. Review it and merge it yourself\./);
     assert.equal(done.project!.handback!.branch, 'orchez/fix-the-greeting');
-    assert.ok(t.store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'run.handback'));
+    const handed = t.store.eventsAfter(run.id, 0, 999).find((e) => e.type === 'run.handback')!;
+    assert.equal(describeEvent(handed, t.store.getAgents(run.id)).text, 'Handed the work back as the branch orchez/fix-the-greeting in your project (2 changed files)');
 
     // The maker ran in the same sandbox as the checks, with the project's dependencies readable.
     const fix = agentic.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
