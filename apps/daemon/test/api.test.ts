@@ -493,3 +493,24 @@ test('a bundled host passes its own web folder and version: /api/health reports 
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a daemon that cannot take its port closes the database it opened', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-port-'));
+  const providers = new ProviderRegistry([new MockProvider({ latencyMs: 0 })]);
+  const first = await startDaemon({ home, port: 0, providers, quiet: true, webDist: null });
+  const realClose = Store.prototype.close;
+  let closed = 0;
+  Store.prototype.close = function (this: Store) {
+    closed++;
+    return realClose.call(this);
+  };
+  try {
+    // The desktop host tries one port after another; each miss must not leave a database open.
+    await assert.rejects(startDaemon({ home, port: first.port, providers, quiet: true, webDist: null }), /EADDRINUSE/);
+    assert.equal(closed, 1);
+  } finally {
+    Store.prototype.close = realClose;
+    await first.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

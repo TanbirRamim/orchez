@@ -44,7 +44,7 @@ To build an updater bundle, set `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_P
 
 ## Release
 
-Push a `desktop-v<version>` tag. The workflow builds on macOS (arm64 and x64), Windows and Linux, smoke-tests each sidecar, and uploads everything to a draft release with `latest.json`. The draft is published by hand.
+Push a `desktop-v<version>` tag. The workflow builds on macOS (arm64 and x64), Windows and Linux, smoke-tests each sidecar, and uploads everything to a draft release with `latest.json`. The draft is published by hand. Publishing it copies its `latest.json` to the `desktop-latest` release, which the updater reads; the CLI's `v*` releases also become GitHub's "latest", so the updater can't use that.
 
 Repository secrets: `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
 

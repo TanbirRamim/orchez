@@ -16,7 +16,7 @@ use status::{RunLite, Summary};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{AboutMetadata, Menu, MenuBuilder, MenuItem, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::webview::NewWindowResponse;
@@ -207,11 +207,24 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
     }
 }
 
+/// After this long without a crash, the engine gets its full three restarts again.
+const RESTART_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// The engine's crash count after one more crash: crashes far apart don't add up, so three
+/// crashes over a few days never turn the automatic restart off for good.
+fn next_restart_count(count: u32, since_last_crash: Option<Duration>) -> u32 {
+    match since_last_crash {
+        Some(d) if d < RESTART_WINDOW => count + 1,
+        _ => 1,
+    }
+}
+
 /// Watch the daemon: the tray, notifications, and recovery if the engine goes away.
 fn poll_loop(app: AppHandle) {
     let mut prev: HashMap<String, (String, bool)> = HashMap::new();
     let mut seeded = false;
     let mut failures = 0u32;
+    let mut last_crash: Option<Instant> = None;
     loop {
         std::thread::sleep(Duration::from_secs(2));
         if *state(&app).quitting.lock().unwrap() {
@@ -222,9 +235,10 @@ fn poll_loop(app: AppHandle) {
             log(&app, &format!("engine exited on its own ({status})"));
             let n = {
                 let mut r = st.engine.restarts.lock().unwrap();
-                *r += 1;
+                *r = next_restart_count(*r, last_crash.map(|t| t.elapsed()));
                 *r
             };
+            last_crash = Some(Instant::now());
             if n <= 3 {
                 set_tray(&app, Summary::default(), Some("Restarting the engine…"));
                 start_engine(&app);
@@ -317,7 +331,20 @@ fn shutdown(app: &AppHandle) {
 
 async fn check_updates(app: AppHandle, interactive: bool) -> Result<String, String> {
     let current = app.package_info().version.to_string();
-    let found = app.updater().map_err(|e| e.to_string())?.check().await;
+    // On Windows the installer exits the app from inside download_and_install, so the code
+    // after it never runs: stop the engine in the updater's exit hook, before the installer
+    // replaces a running orchez-host.exe. (The hook replaces the default one, so it also does
+    // the default cleanup.)
+    let hook = app.clone();
+    let updater = app
+        .updater_builder()
+        .on_before_exit(move || {
+            shutdown(&hook);
+            hook.cleanup_before_exit();
+        })
+        .build()
+        .map_err(|e| e.to_string())?;
+    let found = updater.check().await;
     match found {
         Ok(Some(update)) => {
             let version = update.version.clone();
@@ -817,4 +844,18 @@ pub fn run() {
         RunEvent::Reopen { .. } => show_main(app),
         _ => {}
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crashes_close_together_add_up_and_far_apart_ones_start_over() {
+        assert_eq!(next_restart_count(0, None), 1);
+        assert_eq!(next_restart_count(1, Some(Duration::from_secs(5))), 2);
+        assert_eq!(next_restart_count(3, Some(Duration::from_secs(60))), 4, "a fourth quick crash goes past the limit");
+        assert_eq!(next_restart_count(3, Some(Duration::from_secs(2 * 24 * 3600))), 1, "crashes days apart never use up the restarts");
+        assert_eq!(next_restart_count(2, Some(RESTART_WINDOW)), 1);
+    }
 }

@@ -471,6 +471,11 @@ export async function startDaemon(
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
     s.on('error', rej);
+  }).catch((err: unknown) => {
+    // Nothing has started yet (no recovery, no runs), so closing the database is all there is
+    // to undo. The desktop host tries the next port after this.
+    store.close();
+    throw err;
   });
   const bound = server.address() as { address: string; port: number };
   // Job-card and planner folders left in the temp folder by a daemon that was killed.
