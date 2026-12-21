@@ -282,6 +282,26 @@ test('the hand-back is a new branch with the changes, minus .team/, and touches 
   }
 });
 
+test('caches left by running the tests are never committed, unless the project tracks them', async () => {
+  const r = await repo({ 'README.md': '# Demo\n', 'calc.py': 'x = 1\n', 'build/keep.txt': 'tracked\n' });
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const run = await runFor(info, (main) => {
+      writeFileSync(join(main, 'calc.py'), 'x = 2\n');
+      for (const f of ['__pycache__/calc.cpython-313.pyc', 'tests/__pycache__/t.pyc', '.pytest_cache/v/cache/lastfailed', '.mypy_cache/x.json', '.ruff_cache/x', 'pkg.egg-info/PKG-INFO', '.coverage', '.DS_Store', 'node_modules/.cache/x', '.next/cache/x']) {
+        mkdirSync(join(main, f, '..'), { recursive: true });
+        writeFileSync(join(main, f), 'cache');
+      }
+      writeFileSync(join(main, 'build/keep.txt'), 'changed\n');
+    });
+    const changes = await projectChanges(join(run.workspace, 'main'), info.head);
+    assert.deepEqual(changes.map((c) => c.path), ['build/keep.txt', 'calc.py']);
+    rmSync(run.workspace, { recursive: true, force: true });
+  } finally {
+    r.done();
+  }
+});
+
 test('a project’s own .team/ folder goes back the way it was', async () => {
   const r = await repo({ 'README.md': '# x\n', '.team/notes.md': 'ours\n' });
   try {

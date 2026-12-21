@@ -332,9 +332,36 @@ export function projectRef(info: ProjectInfo): ProjectRef {
 // ---------------------------------------------------------------------------
 // The team's copy
 
-/** Names the team's copy must never commit: the linked environments. Added to the clone's info/exclude. */
+/**
+ * Caches and build output that running a project's tests or tools leaves behind. A project
+ * usually ignores these itself, but when it doesn't, the team's test runs must not end up in
+ * the hand-back branch. Ignoring only affects untracked files: anything the project tracks
+ * under these names is still committed when it changes.
+ */
+export const CACHE_EXCLUDES = [
+  '__pycache__/',
+  '*.py[cod]',
+  '.pytest_cache/',
+  '.mypy_cache/',
+  '.ruff_cache/',
+  '.hypothesis/',
+  '.tox/',
+  '.nox/',
+  '*.egg-info/',
+  '.coverage',
+  '.coverage.*',
+  'node_modules/',
+  '.next/',
+  '.turbo/',
+  '.parcel-cache/',
+  '.eslintcache',
+  '*.tsbuildinfo',
+  '.DS_Store',
+];
+
+/** Names the team's copy must never commit: the linked environments and test caches. Added to the clone's info/exclude. */
 export function envExcludes(project: ProjectRef): string[] {
-  return project.envs.map((e) => `/${e.name}`);
+  return [...project.envs.map((e) => `/${e.name}`), ...CACHE_EXCLUDES, ...(project.testCommand === 'cargo test' ? ['/target/'] : [])];
 }
 
 /**
