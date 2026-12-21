@@ -131,7 +131,8 @@ jobs:
         with:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }}
+          # MSI (WiX) can't take a version like 0.3.0-beta.1, so a pre-release ships the NSIS installer only.
+          args: --target ${{ matrix.target }} --bundles ${{ (contains(github.ref_name, '-') && runner.os == 'Windows') && 'nsis' || matrix.bundles }}
           tagName: ${{ github.ref_name }}
           releaseName: Orchez desktop __VERSION__
           releaseBody: |
@@ -140,7 +141,7 @@ jobs:
             - Windows: SmartScreen shows "Windows protected your PC": choose More info > Run anyway.
             - Linux: chmod +x the AppImage, or install the .deb.
           releaseDraft: true
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
 
