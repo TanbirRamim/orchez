@@ -16,6 +16,7 @@ import {
   checkPage,
   launchChrome,
   readBytesNoFollow,
+  readFileNoFollow,
   PLANNER_MARKER,
   Store,
   Workspace,
@@ -111,7 +112,7 @@ test('sandbox settings: no permission rule covers the worktree, even when the Or
   }
 });
 
-test('secretEnvNames and toolchainReadPaths', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
+test('secretEnvNames finds secrets by name and by value, on every system', () => {
   assert.deepEqual(
     secretEnvNames({
       AWS_SECRET_ACCESS_KEY: '1',
@@ -128,6 +129,9 @@ test('secretEnvNames and toolchainReadPaths', { skip: process.platform === 'win3
     }),
     ['AWS_SECRET_ACCESS_KEY', 'GITHUB_PAT', 'NPM_TOKEN', 'REDIS_URL', 'SENTRY_DSN', 'SENTRY_URL', 'SLACK_WEBHOOK_URL'],
   );
+});
+
+test('toolchainReadPaths', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'orchez-home-')));
   try {
     for (const d of ['.cargo/bin', '.nvm/versions/node/v24.1.0/bin']) mkdirSync(join(home, d), { recursive: true });
@@ -583,6 +587,14 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
     assert.equal((await fetch(`${site.origin}big.bin`)).status, 413);
     assert.equal((await fetch(`${site.origin}folder.png`)).status, 404);
     assert.equal(readBytesNoFollow(join(root, 'folder.png')), null);
+    // A link is never read through, here or in a run's files: on Windows, where the open itself
+    // follows links, by checking that the name is still the file that was opened.
+    writeFileSync(join(root, 'real.txt'), 'secret');
+    symlinkSync(join(root, 'real.txt'), join(root, 'link.txt'));
+    assert.equal(readBytesNoFollow(join(root, 'link.txt')), null);
+    assert.equal(readFileNoFollow(join(root, 'link.txt'), 1000), null);
+    assert.equal((await fetch(`${site.origin}link.txt`)).status, 404);
+    assert.equal(readBytesNoFollow(join(root, 'index.html'))?.toString(), 'hi');
     // the page check's own server keeps the page's connections at home
     const isolated = await startSiteServer(root, { isolate: true });
     try {
@@ -598,11 +610,15 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
   }
 });
 
-test('Orchez keeps its temp files in one private folder, which sandboxed checks cannot read', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
-  const root = orchezTempRoot();
-  const st = statSync(root);
-  if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o700); // no file modes on Windows
+test('Orchez keeps its temp files in one folder of its own, on every system', () => {
+  // Windows uses it too (job cards), so it must be made there as well.
+  const st = statSync(orchezTempRoot());
   assert.ok(st.isDirectory());
+  if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o700); // no file modes on Windows
+});
+
+test('sandboxed checks cannot read the temp folder', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
+  const root = orchezTempRoot();
   const ws = new Workspace('/runs/r1');
   const settings = claudeSandboxSettings(sandboxPolicy('/home/o', ws, 'tester'), { env: {}, home: '/home/u' });
   assert.ok(settings.sandbox.filesystem.denyRead.includes(realpathSync(root)), settings.sandbox.filesystem.denyRead.join('\n'));

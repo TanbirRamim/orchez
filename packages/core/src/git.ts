@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, sep } from 'node:path';
-import { READ_CHECK, UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
-import { findExecutable, gitPlatformConfig } from './platform/index.ts';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { READ_CHECK, UnsafePathError, openNoFollow, resolveInside, writeFilesInside } from './safe-path.ts';
+import { findExecutable, gitPlatformConfig, looksLikePath } from './platform/index.ts';
 
 export class GitError extends Error {
   constructor(
@@ -25,11 +25,14 @@ const gitPaths = new Map<string, string>();
  */
 export function gitCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
   const name = env.ORCHEZ_GIT || 'git';
-  if (platform !== 'win32') return name;
+  // A relative ORCHEZ_GIT means a file under Orchez's own folder, never one in the agent's.
+  if (platform !== 'win32') return looksLikePath(name, platform) ? resolve(name) : name;
   const key = `${name}\0${env.PATH ?? env.Path ?? ''}`;
   let found: string | null | undefined = gitPaths.get(key);
   if (found === undefined) {
-    found = findExecutable(name, { platform, env });
+    // Only .exe and .com, as Windows' own lookup for a program does: a git.cmd or git.bat
+    // wrapper earlier on PATH can't be started without a shell (EINVAL).
+    found = findExecutable(name, { platform, env: { ...env, PATHEXT: '.COM;.EXE' } });
     // only a hit is remembered, so installing git while Orchez runs is picked up
     if (found) gitPaths.set(key, found);
   }
@@ -516,27 +519,24 @@ export class Workspace {
  * folder can come as an 8.3 short name (C:\\Users\\RUNNER~1\\...). The native realpath
  * expands both, and Windows compares names without case.
  */
-export function canonicalPath(p: string, platform: NodeJS.Platform = process.platform): string {
-  const real = realpathSync.native(p);
-  return platform === 'win32' ? real.toLowerCase() : real;
+export function canonicalPath(p: string, platform: NodeJS.Platform = process.platform, native: (p: string) => string = realpathSync.native): string {
+  let real: string;
+  try {
+    real = native(p);
+  } catch {
+    // The native call fails on some Windows volumes (RAM disks, some virtual and synced
+    // drives) where walking the path still works; it just won't expand 8.3 short names there.
+    real = realpathSync(p);
+  }
+  return platform === 'win32' ? real.replace(/\//g, '\\').toLowerCase() : real;
 }
 
 export function readFileNoFollow(abs: string, maxBytes: number): { size: number; text: string } | null {
-  let fd: number;
-  try {
-    fd = openSync(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ELOOP') return null;
-    throw err;
-  }
+  const fd = openNoFollow(abs);
+  if (fd === null) return null;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return null;
-    // Windows has no O_NOFOLLOW, so the open above follows links. Check that the name still
-    // is the file that was opened, and not a link (everywhere, it costs one lstat).
-    const named = lstatSync(abs, { bigint: true });
-    const opened = fstatSync(fd, { bigint: true });
-    if (named.isSymbolicLink() || named.ino !== opened.ino || named.dev !== opened.dev) return null;
     if (st.size > maxBytes) return { size: st.size, text: '' };
     const buf = Buffer.alloc(st.size);
     let off = 0;

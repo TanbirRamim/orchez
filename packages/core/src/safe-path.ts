@@ -1,4 +1,4 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, posix, relative, sep, win32 } from 'node:path';
 import { portableNameProblem } from './platform/index.ts';
 
@@ -103,6 +103,31 @@ export function resolveInside(root: string, p: string, opts: PathCheckOptions = 
 }
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+
+/**
+ * Open a file for reading without following a symbolic link at its last step. POSIX refuses
+ * the link in the open itself (O_NOFOLLOW). Windows has no such flag and follows it, so the
+ * name is checked to still be the file that was opened, and not a link: same check on every
+ * system, it costs one lstat. Returns null for a link; other errors (missing...) are thrown.
+ */
+export function openNoFollow(abs: string): number | null {
+  let fd: number;
+  try {
+    fd = openSync(abs, constants.O_RDONLY | NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') return null;
+    throw err;
+  }
+  try {
+    const named = lstatSync(abs, { bigint: true });
+    const opened = fstatSync(fd, { bigint: true });
+    if (!named.isSymbolicLink() && named.ino === opened.ino && named.dev === opened.dev) return fd;
+  } catch {
+    // the name went away after the open: not the file we were asked for
+  }
+  closeSync(fd);
+  return null;
+}
 
 /**
  * Write a file at a path already checked with `resolveInside`. Missing folders are created
