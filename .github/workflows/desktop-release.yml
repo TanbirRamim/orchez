@@ -6,6 +6,9 @@ name: Desktop release
 # `desktop-latest` release, which is where the app's updater looks. (Not "the latest
 # release": CLI releases (v*) become latest too, and they have no latest.json.)
 #
+# Third-party actions are pinned to a commit (the version is in the comment next to each);
+# the release job holds the updater's signing key.
+#
 # Secrets: TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (the updater's
 # own minisign key; free, not an Apple or Windows certificate). Builds are unsigned on
 # Windows and ad-hoc signed on macOS for now.
@@ -17,18 +20,39 @@ on:
   release:
     types: [published]
 
+# Each job asks for write access only if it changes releases.
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: desktop-release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: ${{ matrix.name }}
+  # The tag names the version the release is called; the app reports the one in package.json.
+  version:
+    name: Tag matches the app version
     # Never from a branch: tagName below would make a release called "main".
     if: github.event_name != 'release' && startsWith(github.ref, 'refs/tags/desktop-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare
+        run: |
+          want="$(jq -r .version apps/desktop/package.json)"
+          tag="${GITHUB_REF_NAME#desktop-v}"
+          if [ "$tag" != "$want" ]; then
+            echo "::error::The tag says $tag but apps/desktop/package.json says $want. Tag desktop-v$want, or bump the version first."
+            exit 1
+          fi
+
+  build:
+    name: ${{ matrix.name }}
+    needs: version
+    permissions:
+      contents: write # creates the draft release and uploads to it
     strategy:
       fail-fast: false
       matrix:
@@ -57,16 +81,19 @@ jobs:
       CI: 'true'
       NODE_VERSION: '22.14.0'
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
       - name: Enable pnpm
         run: corepack enable
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12
         with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: apps/desktop/src-tauri
       - name: Linux packages
@@ -96,7 +123,7 @@ jobs:
         if: ${{ !matrix.node-dist }}
         working-directory: apps/desktop
         run: node scripts/smoke-sidecar.mjs
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -117,19 +144,57 @@ jobs:
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
 
+  # The four builds each add their platform to the release's latest.json, and two finishing
+  # together can drop one. Check the result once they are all done, before anyone publishes.
+  updater-json:
+    name: latest.json lists every system
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # a draft release is only visible with write access
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Check latest.json
+        run: |
+          gh release download "$TAG" --pattern latest.json --dir "$RUNNER_TEMP"
+          missing="$(jq -r '["darwin-aarch64","darwin-x86_64","windows-x86_64","linux-x86_64"] - (.platforms // {} | keys) | join(" ")' "$RUNNER_TEMP/latest.json")"
+          if [ -n "$missing" ]; then
+            echo "::error::latest.json on $TAG has no entry for: $missing. Re-run the build job for that system (it merges its entry again), then this one."
+            exit 1
+          fi
+
   # When a desktop release is published, its latest.json becomes the one the app reads.
   updater-pointer:
     name: Point the updater at this release
-    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'desktop-v')
+    # Not for pre-releases: everyone's app would update to them.
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'desktop-v') && !github.event.release.prerelease
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # uploads to the desktop-latest release
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ github.event.release.tag_name }}
     steps:
-      - name: Copy latest.json to the desktop-latest release
+      - name: Check latest.json
         run: |
           gh release download "$TAG" --pattern latest.json --dir "$RUNNER_TEMP"
+          json="$RUNNER_TEMP/latest.json"
+          missing="$(jq -r '["darwin-aarch64","darwin-x86_64","windows-x86_64","linux-x86_64"] - (.platforms // {} | keys) | join(" ")' "$json")"
+          if [ -n "$missing" ]; then
+            echo "::error::latest.json on $TAG has no entry for: $missing. The updater was not moved: fix latest.json on $TAG, then re-run this job."
+            exit 1
+          fi
+          version="$(jq -r .version "$json")"
+          if [ "${version#v}" != "${TAG#desktop-v}" ]; then
+            echo "::error::latest.json says version $version, the release is $TAG. The updater was not moved."
+            exit 1
+          fi
+      - name: Copy latest.json to the desktop-latest release
+        run: |
           if ! gh release view desktop-latest >/dev/null 2>&1; then
             gh release create desktop-latest --prerelease --latest=false \
               --title "Desktop updater" \
