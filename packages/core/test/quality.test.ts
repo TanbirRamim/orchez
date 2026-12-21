@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
+import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { setup } from './helpers.ts';
 
 // The fixes that came out of the quality benchmark (benchmark/quality/RESULTS.md).
@@ -428,6 +429,92 @@ test('toolchains in a run: the planner is told, makers wait for them, get them o
     await engine.shutdown();
     store.close();
     rmSync(home, { recursive: true, force: true });
+    p.done();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// The maintainability second look
+
+async function repoWith(files: Record<string, string>) {
+  const dir = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'oz-hy-')));
+  const write = (fs: Record<string, string | null>) => {
+    for (const [f, text] of Object.entries(fs)) {
+      if (text === null) rmSync(join(dir, f));
+      else {
+        mkdirSync(join(dir, f, '..'), { recursive: true });
+        writeFileSync(join(dir, f), text);
+      }
+    }
+  };
+  write(files);
+  await git(dir, ['init', '-q', '-b', 'main']);
+  await git(dir, ['add', '-A']);
+  await git(dir, ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-q', '-m', 'base']);
+  const base = (await git(dir, ['rev-parse', 'HEAD'])).stdout.trim();
+  return {
+    dir,
+    base,
+    change: async (fs: Record<string, string | null>) => {
+      write(fs);
+      await git(dir, ['add', '-A']);
+      await git(dir, ['-c', 'user.name=a', '-c', 'user.email=a@a', 'commit', '-q', '-m', 'change']);
+    },
+  };
+}
+
+test('diffHygiene: imports the change left unused or split, and files still on the pattern it removed; nothing that was there before', async () => {
+  const old = 'import sys\nfrom typing import Optional\nif sys.version_info >= (3, 8):\n    from typing import Literal\nelse:\n    from typing_extensions import Literal\n\nx: Optional[Literal["a"]] = None\n';
+  const r = await repoWith({
+    'pkg/a.py': old,
+    'pkg/b.py': old,
+    'pkg/c.py': 'import os\n\nprint(1)\n', // already unused: not the change's doing
+    'examples/demo.py': 'try:\n    from typing import Literal\nexcept ImportError:\n    from typing_extensions import Literal\n',
+    'README.md': '```python\nfrom typing_extensions import Literal\n```\n',
+  });
+  try {
+    const fresh = 'import sys\nfrom typing import Optional\nfrom typing import Literal\n\nx: Optional[Literal["a"]] = None\n';
+    await r.change({ 'pkg/a.py': fresh, 'pkg/b.py': 'from typing import Literal, Optional\n\nx: Optional[Literal["a"]] = None\n', 'pkg/c.py': 'import os\n\nprint(2)\n' });
+    const found = await diffHygiene(r.dir, r.base, 'HEAD');
+    assert.deepEqual(
+      found.map((f) => f.text),
+      [
+        'pkg/a.py:1 imports `sys` but never uses it.',
+        'pkg/a.py:3 imports `from typing` again; line 2 already does, so they can be one import.',
+        'examples/demo.py:4 still has `from typing_extensions import Literal`, which this change removed from pkg/a.py, pkg/b.py.',
+      ],
+    );
+    const brief = secondLookBriefing(found, 'review');
+    assert.match(brief, /Ask for each of these to be fixed/);
+    assert.match(brief, /a sentence in the docs, README, docstrings or comments that the change makes false/);
+    assert.match(secondLookBriefing([], 'check'), /found no unused or doubled imports/);
+    // Without Python, the import checks are skipped; the pattern check still runs.
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.kind), ['leftover']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('the second look: reviews of code in a project get it, and what the final code still has is a note', async () => {
+  const agent = new Scripted({ review: [], check: [] });
+  const t = setup({ extra: [agent] });
+  const p = await project();
+  writeFileSync(join(p.dir, 'src', 'app.py'), 'import os\nprint("hi", os.sep)\n');
+  await git(p.dir, ['add', '-A']);
+  await git(p.dir, ['commit', '-q', '-m', 'uses os']);
+  try {
+    const run = await t.engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    // The maker rewrote app.py as print("hello"): `import os` went with it. A change that leaves an
+    // import unused is caught by the scripted maker writing one, so check the review's briefing instead.
+    const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
+    assert.match(review.prompt, /## A second look at maintainability/);
+    const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
+    assert.doesNotMatch(make.prompt, /## A second look/, 'makers are not given it');
+    assert.ok(t.store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'hygiene.checked'));
+  } finally {
+    await t.cleanup();
     p.done();
   }
 });

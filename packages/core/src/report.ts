@@ -29,7 +29,7 @@ export interface CheckedTask {
 
 /** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene';
   taskId?: string;
   by?: string;
   text: string;
@@ -143,6 +143,12 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     // The checks ran something, but not the whole suite on the code the run ends with. (A run
     // that ran nothing at all is "not tested" already.)
     notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
+  }
+  // Orchez's maintainability look at the final code, when it is the code the run ended with.
+  const hygiene = store.eventsOfType(runId, 'hygiene.checked').at(-1);
+  const finalTree = opts.finalTree ?? (store.eventsOfType(runId, 'run.status').filter((e) => e.data.status === 'done' && typeof e.data.tree === 'string').at(-1)?.data.tree as string | undefined);
+  if (hygiene && Array.isArray(hygiene.data.findings) && (!finalTree || hygiene.data.tree === finalTree)) {
+    for (const f of hygiene.data.findings as { text: string }[]) notes.push({ kind: 'hygiene', text: f.text });
   }
   const acceptance = acceptanceOf(store, runId, events);
   for (const a of acceptance) {

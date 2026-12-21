@@ -1,0 +1,237 @@
+import { git } from './git.ts';
+import { runProcess, which } from './providers/util.ts';
+
+/**
+ * A maintainability look at a change, done by Orchez itself, so a review can't wave it through:
+ * - imports the change made unused, or imported twice (Python, by parsing; nothing is run);
+ * - files that still have a line the change removed elsewhere, such as an import it replaced
+ *   (`from typing_extensions import Self` gone from nine modules, still in an example);
+ * Findings go into the briefing of reviews and checks, and what is still there when the run ends
+ * is a note. Stale sentences in docs need reading, so reviews and checks are asked to look for them.
+ */
+
+export interface HygieneFinding {
+  kind: 'unused-import' | 'duplicate-import' | 'leftover';
+  file: string;
+  line: number | null;
+  text: string;
+}
+
+const MAX_FINDINGS = 12;
+
+/** The module an import line imports from. */
+function moduleOf(line: string): string | null {
+  return /^from\s+([\w.]+)\s+import\b/.exec(line)?.[1] ?? /from\s+['"]([^'"]+)['"]/.exec(line)?.[1] ?? /require\(['"]([^'"]+)['"]\)/.exec(line)?.[1] ?? null;
+}
+
+/** Does this file still import anything from `mod`? */
+function importsModule(text: string, mod: string): boolean {
+  const m = mod.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
+  return new RegExp(`^\\s*(from\\s+${m}\\s+import\\b|import\\s+${m}\\b)|from\\s+['"]${m}['"]|require\\(['"]${m}['"]\\)`, 'm').test(text);
+}
+
+/** A line without its indentation and a trailing comment (`# pragma: no cover`, `// eslint-disable-line`). */
+const bare = (line: string) => line.replace(/\s+(#|\/\/).*$/, '').trim();
+
+const extOf = (p: string) => /\.([A-Za-z0-9]+)$/.exec(p)?.[1].toLowerCase() ?? '';
+
+/** Lines that are imports, in Python or JavaScript/TypeScript. */
+const IMPORT_LINE = /^(?:from\s+[\w.]+\s+import\s+.+|import\s+[\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*|import\s+.+\s+from\s+['"][^'"]+['"];?|(?:const|let|var)\s+.+=\s*require\(['"][^'"]+['"]\);?)$/;
+
+/** Finds imports bound but never used, and names imported twice, in each file given (Python's own parser; no code runs). */
+const PY_SCRIPT = String.raw`
+import ast, json, re, sys
+out = {}
+for path, src in json.load(sys.stdin).items():
+    res = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        out[path] = res
+        continue
+    lines = src.splitlines()
+    exported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+            for elt in getattr(node.value, "elts", []):
+                if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                    exported.add(elt.value)
+    used = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            base = node
+            while isinstance(base, ast.Attribute):
+                base = base.value
+            if isinstance(base, ast.Name):
+                used.add(base.id)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            used.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", node.value))
+    seen = {}
+    def scope_imports(body, top):
+        for node in body:
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+                    continue
+                line = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
+                if "noqa" in line:
+                    continue
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    bound = alias.asname or alias.name.split(".")[0]
+                    source = (node.module if isinstance(node, ast.ImportFrom) else None, alias.name, alias.asname)
+                    key = (top, bound)
+                    if key in seen and seen[key] == source:
+                        res.append({"kind": "duplicate-import", "line": node.lineno, "name": bound})
+                    seen[key] = source
+                    explicit_reexport = alias.asname is not None and alias.asname == alias.name
+                    if bound not in used and bound not in exported and not explicit_reexport and not path.endswith("__init__.py"):
+                        res.append({"kind": "unused-import", "line": node.lineno, "name": bound})
+            elif isinstance(node, (ast.If, ast.Try)):
+                for part in ("body", "orelse", "finalbody"):
+                    scope_imports(getattr(node, part, []), top)
+                for h in getattr(node, "handlers", []):
+                    scope_imports(h.body, top)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope_imports(node.body, node)
+    scope_imports(tree.body, None)
+    first = {}
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.module != "__future__" and node.level == 0:
+            if node.module in first:
+                res.append({"kind": "duplicate-import", "line": node.lineno, "name": "from " + node.module, "first": first[node.module]})
+            else:
+                first[node.module] = node.lineno
+    out[path] = res
+json.dump(out, sys.stdout)
+`;
+
+async function pythonFindings(files: Record<string, string>, python: string | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number }[]>> {
+  if (!python || !Object.keys(files).length) return {};
+  const r = await runProcess({ cmd: python, args: ['-I', '-S', '-c', PY_SCRIPT], stdin: JSON.stringify(files), timeoutMs: 60_000, env: { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' } });
+  try {
+    return r.code === 0 ? JSON.parse(r.stdout) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function show(repo: string, ref: string, path: string): Promise<string | null> {
+  const r = await git(repo, ['show', `${ref}:${path}`], { allowFail: true });
+  return r.code === 0 && r.stdout.length < 1_000_000 ? r.stdout : null;
+}
+
+/**
+ * What the change from `base` to `head` (commits in `repo`) leaves behind. Only findings the change
+ * brought in: an import that was already unused before it is not one. `skip` leaves out paths
+ * Orchez itself writes (`.team/`).
+ */
+export async function diffHygiene(repo: string, base: string, head: string, opts: { python?: string | null; skip?: string[] } = {}): Promise<HygieneFinding[]> {
+  const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
+  const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
+  if (names.code !== 0) return [];
+  const parts = names.stdout.split('\0').filter(Boolean);
+  const changed: { status: string; path: string }[] = [];
+  for (let i = 0; i + 1 < parts.length; i += 2) if (!skip(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] });
+  const findings: HygieneFinding[] = [];
+
+  // Python imports: compare each changed file with how it was.
+  const py = changed.filter((c) => c.status !== 'D' && c.path.endsWith('.py'));
+  const after: Record<string, string> = {};
+  const before: Record<string, string> = {};
+  for (const c of py.slice(0, 200)) {
+    const now = await show(repo, head, c.path);
+    if (now === null) continue;
+    after[c.path] = now;
+    const was = c.status === 'A' ? null : await show(repo, base, c.path);
+    if (was !== null) before[c.path] = was;
+  }
+  const python = opts.python === undefined ? which('python3') : opts.python;
+  const [nowF, wasF] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
+  for (const [path, list] of Object.entries(nowF)) {
+    const old = new Set((wasF[path] ?? []).map((f) => `${f.kind}:${f.name}`));
+    for (const f of list) {
+      if (old.has(`${f.kind}:${f.name}`)) continue;
+      findings.push({
+        kind: f.kind,
+        file: path,
+        line: f.line,
+        text:
+          f.kind === 'unused-import'
+            ? `${path}:${f.line} imports \`${f.name}\` but never uses it.`
+            : f.name.startsWith('from ')
+              ? `${path}:${f.line} imports \`${f.name}\` again; line ${f.first} already does, so they can be one import.`
+              : `${path}:${f.line} imports \`${f.name}\` a second time.`,
+      });
+    }
+  }
+
+  // Lines the change removed as an old pattern (imports) that other files still have.
+  const diff = await git(repo, ['diff', '--no-renames', '-U0', base, head, '--', ...changed.filter((c) => c.status !== 'A').map((c) => c.path).slice(0, 500)], { allowFail: true });
+  const removed = new Map<string, Set<string>>();
+  const added = new Set<string>();
+  let file = '';
+  for (const line of diff.stdout.split('\n')) {
+    if (line.startsWith('--- ')) continue;
+    if (line.startsWith('+++ ')) {
+      file = line.slice(4).replace(/^b\//, '');
+      continue;
+    }
+    if (line.startsWith('+')) added.add(bare(line.slice(1)));
+    else if (line.startsWith('-')) {
+      const text = bare(line.slice(1));
+      // A plain `import sys` that went is tidying up; `from x import y` replaced by something else is a pattern.
+      if (text.length >= 10 && IMPORT_LINE.test(text) && !/^import\s+[\w.]+(\s+as\s+\w+)?$/.test(text)) {
+        if (!removed.has(text)) removed.set(text, new Set());
+        removed.get(text)!.add(file);
+      }
+    }
+  }
+  const heads = new Map<string, string>();
+  const headOf = async (f: string) => {
+    if (!heads.has(f)) heads.set(f, (await show(repo, head, f)) ?? '');
+    return heads.get(f)!;
+  };
+  for (const [text, from] of removed) {
+    // Moved, not removed: the change wrote it again somewhere.
+    if (added.has(text)) continue;
+    // Only where the module is gone from a file is it an old pattern: `from typing import Optional`
+    // folded into `from typing import Literal, Optional` is the same pattern, tidied.
+    const mod = moduleOf(text);
+    const gone: string[] = [];
+    for (const f of from) if (!mod || !importsModule(await headOf(f), mod)) gone.push(f);
+    if (!gone.length) continue;
+    const grep = await git(repo, ['grep', '-n', '-F', '-I', '-e', text, head], { allowFail: true });
+    const hits = grep.stdout
+      .split('\n')
+      .map((l) => /^[^:]+:([^:]+):(\d+):(.*)$/.exec(l))
+      .filter((m): m is RegExpExecArray => !!m && bare(m[3]) === text && !skip(m[1]))
+      // Code in the same language; a README showing an example is not code on the old pattern.
+      .filter((m) => gone.some((f) => extOf(f) === extOf(m[1])));
+    for (const m of hits.slice(0, 3)) {
+      const where = gone.slice(0, 2).join(', ');
+      findings.push({ kind: 'leftover', file: m[1], line: Number(m[2]), text: `${m[1]}:${m[2]} still has \`${text}\`, which this change removed from ${where}${gone.length > 2 ? ` and ${gone.length - 2} more` : ''}.` });
+    }
+  }
+  return findings.slice(0, MAX_FINDINGS);
+}
+
+/** The second look, for a review or a check of code: Orchez's findings, and what only reading can find. */
+export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check'): string {
+  const lines = ['## A second look at maintainability'];
+  if (findings.length) {
+    lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
+    lines.push(role === 'review' ? 'Ask for each of these to be fixed, unless it is intended (then say why in "concerns").' : 'Fix each of these, unless it is intended (then say why in "concerns").');
+  } else {
+    lines.push('Orchez found no unused or doubled imports and no file still on a pattern the change removed.');
+  }
+  lines.push(
+    'Also read for what a tool can’t find, and treat it like a failing test:',
+    '- a sentence in the docs, README, docstrings or comments that the change makes false (search them for the names it touches);',
+    '- other places that still do things the old way, when the change replaces a pattern;',
+    '- code the change duplicates instead of reusing, and tests that can’t fail when the change is undone.',
+  );
+  return lines.join('\n');
+}

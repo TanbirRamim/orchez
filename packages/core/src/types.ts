@@ -213,7 +213,8 @@ export type EventType =
   | 'git.conflict'
   | 'suite.baseline'
   | 'suite.run'
-  | 'toolchain.ready';
+  | 'toolchain.ready'
+  | 'hygiene.checked';
 
 export interface RunEvent {
   seq: number;

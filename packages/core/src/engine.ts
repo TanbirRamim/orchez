@@ -19,6 +19,7 @@ import { configuredDaemonPort, servedPorts } from './ports.ts';
 import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
+import { diffHygiene } from './hygiene.ts';
 import { provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
@@ -1100,6 +1101,11 @@ export class Engine {
               await this.waitForBaseline(runId);
             }
             const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
+            // What a maintainability look still finds in the final code is a note.
+            if (run.project) {
+              const findings = await diffHygiene(this.ws(run).repo, run.project.base, 'main').catch(() => null);
+              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings });
+            }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
             this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: report.notes.length });

@@ -163,6 +163,8 @@ export function buildBriefing(input: {
   tests?: string | null;
   /** The job's acceptance criteria. */
   acceptance?: Criterion[];
+  /** For a review or check of code: Orchez's maintainability look at the change (hygiene.ts). */
+  secondLook?: string | null;
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -231,6 +233,7 @@ export function buildBriefing(input: {
     if (inbox.some((m) => m.from === 'user')) out.push('Messages from the user take priority over everything else.');
   }
   if (input.tests) out.push('', input.tests);
+  if (input.secondLook) out.push('', input.secondLook);
   out.push('', '## Project files', input.workspace || '(empty so far)');
   if (input.pageCheck) out.push('', input.pageCheck);
   out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);

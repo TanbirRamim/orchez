@@ -20,6 +20,7 @@ import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.
 import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
 import { toolchainRules } from './toolchains.ts';
+import { diffHygiene, secondLookBriefing } from './hygiene.ts';
 
 export interface TurnContext {
   store: Store;
@@ -260,6 +261,13 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       }
       tests = parts.filter(Boolean).join('\n\n') || null;
     }
+    // A review or check of code in a project gets Orchez's own maintainability look at the whole change.
+    let secondLook: string | null = null;
+    if (verifying && run.project && !conflicts.length) {
+      const project = run.project;
+      const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id)).catch(() => []);
+      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check');
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -275,6 +283,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       pageCheck,
       tests,
       acceptance: run.acceptance,
+      secondLook,
     });
     let result;
     try {
