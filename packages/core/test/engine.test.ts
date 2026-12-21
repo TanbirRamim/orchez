@@ -85,12 +85,17 @@ test('pause stops new turns; resume continues to the end', async () => {
 });
 
 test('stop interrupts a running turn and puts its task back', async () => {
-  const t = setup({ extra: [new MockProvider({ id: 'slow', latencyMs: 5000 })] });
+  const slow = new MockProvider({ id: 'slow', latencyMs: 5000 });
+  const t = setup({ extra: [slow] });
   try {
     const run = await t.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
     t.store.updateRun(run.id, { providerId: 'slow' });
     const loop = t.engine.start(run!.id);
-    await new Promise((r) => setTimeout(r, 100));
+    // Stop once the turn is really waiting on the AI. A fixed 100 ms was sometimes before the
+    // turn started on a busy machine, and then there was no turn to interrupt.
+    const until = Date.now() + 10_000;
+    while (!slow.calls && Date.now() < until) await new Promise((r) => setTimeout(r, 10));
+    assert.ok(slow.calls, 'a turn started');
     t.engine.stop(run!.id);
     await loop;
     const r = t.store.getRun(run!.id)!;
