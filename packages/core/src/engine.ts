@@ -315,7 +315,19 @@ export class Engine {
   private startBaseline(runId: string) {
     const run = this.store.getRun(runId);
     const command = run?.project?.testCommand;
-    if (!run?.project || !command || this.baselines.has(runId)) return;
+    if (!run?.project || !command) return;
+    const current = this.baselines.get(runId);
+    if (current) {
+      // Stopped, and still cleaning up (a Stop and a quick Resume): once it has ended, start again
+      // if the run is still going on, or it would stay "stopped" for the rest of the session.
+      if (current.ac.signal.aborted) {
+        void current.done.then(() => {
+          const now = this.store.getRun(runId);
+          if (now && (now.status === 'running' || now.status === 'planning') && !this.shuttingDown) this.startBaseline(runId);
+        });
+      }
+      return;
+    }
     // One record per run, unless the last one was cut short by a stop or a shutdown.
     const last = suiteBaseline(this.store, runId);
     if (last && !last.stopped) return;

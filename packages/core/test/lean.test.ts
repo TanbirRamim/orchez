@@ -710,6 +710,24 @@ test('a baseline cut short by a stop says so, and runs again when the run goes o
   }
 });
 
+test('Stop then a quick Resume: the baseline that was still stopping runs again', async () => {
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
+  const runner = new StuckRunner();
+  const t = await setupLean(p, runner);
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    t.engine.stop(run.id);
+    // Resumed before the stopped baseline has cleaned up after itself.
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    await t.engine.waitForBaseline(run.id);
+    // (Whether it finished before the run did depends on timing; that it started again doesn't.)
+    assert.equal(runner.calls.length, 2, 'the baseline ran again');
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a run that finishes before its baseline doesn’t wait for it, and says it never finished', async () => {
   const p = new Scripted({ fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] })], review: [review('approve', { steps: [pytest('10 passed in 0.5s', false)] })] });
   const t = await setupLean(p, new StuckRunner());
