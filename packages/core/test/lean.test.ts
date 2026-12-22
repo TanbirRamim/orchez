@@ -18,7 +18,7 @@ const CMD = 'python3 -m pytest';
 const OLD_FAIL = 'FAILED tests/test_app.py::test_old - AssertionError\n1 failed, 9 passed in 0.5s';
 const PASS_WITH_OLD = 'FAILED tests/test_app.py::test_old - AssertionError\n1 failed, 10 passed in 0.5s';
 
-type Turn = (req: ProviderRequest) => ProviderResult;
+type Turn = (req: ProviderRequest) => ProviderResult | Promise<ProviderResult>;
 
 /** An agentic provider with a sandbox, scripted turn by turn. */
 class Scripted implements Provider {
@@ -820,8 +820,12 @@ test('a baseline cut short by a stop says so, and runs again when the run goes o
 /** A baseline that runs until it is stopped, and then takes a while to clean up. Later runs are stuck too. */
 class SlowStopRunner implements SuiteRunner {
   readonly calls: SuiteRunRequest[] = [];
+  private secondStarted!: () => void;
+  /** Resolves when a second baseline starts. */
+  readonly second = new Promise<void>((res) => (this.secondStarted = res));
   async run(req: SuiteRunRequest): Promise<SuiteRunResult> {
     this.calls.push(req);
+    if (this.calls.length === 2) this.secondStarted();
     await new Promise<void>((res) => (req.signal?.aborted ? res() : req.signal?.addEventListener('abort', () => res())));
     await new Promise((r) => setTimeout(r, 300));
     return { ok: false, output: '', timedOut: false, ms: 5 };
@@ -832,8 +836,14 @@ const until = async (cond: () => boolean, ms = 5000) => {
 };
 
 test('Stop then a quick Resume: the baseline that was still stopping runs again', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
   const runner = new SlowStopRunner();
+  // The resumed run stays in its first turn until the baseline has started again (or long enough
+  // to say it never did). A run that ends first stops the rerun on purpose: that is another test.
+  const held: Turn = async (req) => {
+    await Promise.race([runner.second, new Promise((r) => setTimeout(r, 20_000))]);
+    return fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })(req);
+  };
+  const p = new Scripted({ fix: [held], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
   const t = await setupLean(p, runner);
   try {
     const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
@@ -841,7 +851,7 @@ test('Stop then a quick Resume: the baseline that was still stopping runs again'
     t.engine.stop(run.id);
     // Resumed while the stopped baseline is still cleaning up.
     await t.engine.start(run.id);
-    await until(() => runner.calls.length === 2);
+    await until(() => runner.calls.length === 2, 25_000);
     assert.equal(runner.calls.length, 2, 'the baseline ran again');
     await t.engine.waitForLoop(run.id);
   } finally {
