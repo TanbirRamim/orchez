@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
+import { spawnSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { checkPage, findChrome, formatPageCheck } from '../src/index.ts';
 import { devToolsPorts, launchChrome } from '../src/chrome.ts';
@@ -144,7 +145,23 @@ test('alert() is answered, a slow page says it was too slow, and a stopped check
   }
 });
 
-test('while Orchez drives a Chrome its DevTools port is known, so its test sandbox can close it', { skip: !chrome && 'no Chrome on this machine' }, async () => {
+test('Orchez talks to its Chrome over a pipe: no DevTools port a test could find and drive, even one started later', { skip: (!chrome || process.platform === 'win32') && 'no Chrome on this machine, or Windows (a port there, and no Orchez test sandbox)' }, async () => {
+  let pid = 0;
+  const c = await launchChrome({ bin: chrome!, onSpawn: (n) => (pid = n) });
+  try {
+    assert.deepEqual(devToolsPorts(), []);
+    // The browser process listens on no TCP port at all.
+    const lsof = spawnSync('lsof', ['-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], { encoding: 'utf8' });
+    assert.ok(lsof.status !== null && !lsof.error, `lsof could not run: ${lsof.error?.message}`);
+    assert.equal(lsof.stdout.trim(), '', `Chrome listens on: ${lsof.stdout}`);
+    // ...and the page still works over the pipe.
+    assert.equal(await c.page.eval('1 + 1'), 2);
+  } finally {
+    await c.close();
+  }
+});
+
+test('on Windows, while Orchez drives a Chrome its DevTools port is known', { skip: (!chrome || process.platform !== 'win32') && 'Windows only' }, async () => {
   const before = devToolsPorts();
   const c = await launchChrome({ bin: chrome! });
   try {
