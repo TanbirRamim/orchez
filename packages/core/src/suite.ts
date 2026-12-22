@@ -24,7 +24,24 @@ export interface SuiteCounts {
   skipped: number;
 }
 
+/** Which test runner printed the results ('mixed': more than one did). */
+export type TestRunner = 'pytest' | 'vitest' | 'jest' | 'node-test' | 'cargo' | 'go' | 'mixed';
+
+/**
+ * The runners whose output Orchez reads in full: every failing test by its whole id (file and
+ * name), and counts of what passed, failed and was skipped. Only their results are ever compared
+ * test by test with the starting commit ("only old failures") or stand for the whole suite (a
+ * skipped final check). Every other runner's output is read for display only: go prints no pass
+ * count, node's TAP and cargo name a failure without its folder or test target, and one runner's
+ * names can't stand for another's. Their green runs are shown as passing, nothing more.
+ */
+export const READ_IN_FULL: ReadonlySet<TestRunner> = new Set(['pytest', 'vitest', 'jest']);
+
+/** A record from a runner Orchez reads in full (older records, without a runner, are not). */
+export const readInFull = (r: Pick<SuiteRecord, 'runner'>) => !!r.runner && READ_IN_FULL.has(r.runner);
+
 export interface ParsedSuite {
+  runner: TestRunner;
   counts: SuiteCounts;
   /** Ids of the failing tests, as the runner names them. */
   failing: string[];
@@ -56,6 +73,8 @@ export interface SuiteRecord {
    * the run is never evidence that the work passes.
    */
   settingsChanged?: string[];
+  /** The runner whose summary the output showed; none when it showed none. */
+  runner?: TestRunner;
   ms?: number;
   at: number;
 }
@@ -97,7 +116,7 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
   }
   const sum = (k: 'failed' | 'errors' | 'skipped') => found.reduce((a, f) => a + f.counts[k], 0);
   const passed = found.some((f) => f.counts.passed !== null) ? found.reduce((a, f) => a + (f.counts.passed ?? 0), 0) : null;
-  return { counts: { passed, failed: sum('failed'), errors: sum('errors'), skipped: sum('skipped') }, failing: [...new Set(found.flatMap((f) => f.failing))], complete: false };
+  return { runner: 'mixed', counts: { passed, failed: sum('failed'), errors: sum('errors'), skipped: sum('skipped') }, failing: [...new Set(found.flatMap((f) => f.failing))], complete: false };
 }
 
 type Parsed = (ParsedSuite & { sections: number }) | null;
@@ -145,7 +164,7 @@ function pytest(lines: string[]): Parsed {
     else unnamed++;
   }
   const named = uniq(failing);
-  return { counts, failing: named, complete: !unnamed && named.length >= counts.failed + counts.errors, sections: rows.length };
+  return { runner: 'pytest', counts, failing: named, complete: !unnamed && named.length >= counts.failed + counts.errors, sections: rows.length };
 }
 
 // vitest: "Tests  2 failed | 10 passed (12)". Each failing test is listed twice, as "× name" under
@@ -163,7 +182,7 @@ function vitest(lines: string[]): Parsed {
     const [counted, all] = l.split('(');
     return n(/^(\d+)/.exec(all ?? '')?.[1]) > [...counted.matchAll(/(\d+) \w+/g)].reduce((a, m) => a + Number(m[1]), 0);
   });
-  return { counts, failing, complete: !brokenFile && !bailed && !counts.errors && failing.length === counts.failed, sections: rows.length };
+  return { runner: 'vitest', counts, failing, complete: !brokenFile && !bailed && !counts.errors && failing.length === counts.failed, sections: rows.length };
 }
 
 // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total". "● name" heads each failure, under
@@ -176,6 +195,7 @@ function jest(lines: string[]): Parsed {
   const found = new Set<string>();
   let file = '';
   let brokenFile = false;
+  let fileless = false;
   for (const l of lines) {
     const head = /^ ?(?:FAIL|PASS)\s+(\S+)/.exec(l);
     if (head) file = head[1].replace(/^\.\//, '');
@@ -185,10 +205,14 @@ function jest(lines: string[]): Parsed {
     if (name === 'Console') continue;
     // A test file that didn't even load has no test names: its failures can't be told apart.
     if (name === 'Test suite failed to run') brokenFile = true;
-    else found.add(file ? `${file} › ${name}` : name);
+    else {
+      // Without its file, a name can stand for a test of the same name in another file.
+      fileless ||= !file;
+      found.add(file ? `${file} › ${name}` : name);
+    }
   }
   const failing = [...found];
-  return { counts, failing, complete: !brokenFile && failing.length === counts.failed, sections: rows.length };
+  return { runner: 'jest', counts, failing, complete: !brokenFile && !fileless && failing.length === counts.failed, sections: rows.length };
 }
 
 // node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter). In TAP each failing
@@ -228,7 +252,7 @@ function nodeTest(lines: string[]): Parsed {
     }
   }
   const named = uniq(failing);
-  return { counts, failing: named, complete: !unplaced && named.length >= counts.failed, sections: Math.max(pass.length, fail.length) };
+  return { runner: 'node-test', counts, failing: named, complete: !unplaced && named.length >= counts.failed, sections: Math.max(pass.length, fail.length) };
 }
 
 // cargo: one "test result:" line per test binary
@@ -238,7 +262,7 @@ function cargo(lines: string[]): Parsed {
   const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: 0, skipped: sumOf(rows, 'ignored') };
   // Doc tests have spaces in their names: "src/lib.rs - f (line 1)".
   const failing = ids(lines, /^test (.+?) \.\.\. FAILED$/);
-  return { counts, failing, complete: failing.length >= counts.failed, sections: 1 };
+  return { runner: 'cargo', counts, failing, complete: failing.length >= counts.failed, sections: 1 };
 }
 
 // go: "--- FAIL: TestX (0.00s)" under its package, whose "FAIL\t<package>" line follows them; without
@@ -271,13 +295,17 @@ function goTest(lines: string[]): Parsed {
   // A package that didn't build, or panicked, fails without naming a test; so does a bare FAIL
   // with no package line at all.
   const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l)) || (lines.some((l) => l.trim() === 'FAIL') && !lines.some((l) => /^FAIL\t/.test(l)));
-  return { counts: { passed: null, failed, errors: 0, skipped: 0 }, failing: uniq(failing), complete: !broken && !pending.length, sections: 1 };
+  return { runner: 'go', counts: { passed: null, failed, errors: 0, skipped: 0 }, failing: uniq(failing), complete: !broken && !pending.length, sections: 1 };
 }
 
 /** What one run of the command showed. `ok` is the exit status: 0, or not. */
-export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: boolean } = {}): Pick<SuiteRecord, 'outcome' | 'counts' | 'failing' | 'complete' | 'why'> {
+export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: boolean } = {}): Pick<SuiteRecord, 'outcome' | 'counts' | 'failing' | 'complete' | 'why' | 'runner'> {
   if (extra.timedOut) return { outcome: 'error', counts: null, failing: [], complete: false, why: 'it did not finish in time' };
   const parsed = parseTestOutput(output);
+  return parsed ? { ...outcomeOf(output, ok, parsed), runner: parsed.runner } : outcomeOf(output, ok, null);
+}
+
+function outcomeOf(output: string, ok: boolean, parsed: ParsedSuite | null): Pick<SuiteRecord, 'outcome' | 'counts' | 'failing' | 'complete' | 'why'> {
   if (!parsed) {
     return ok
       ? { outcome: 'passed', counts: null, failing: [], complete: true }
@@ -343,6 +371,11 @@ export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): Suit
   const before = new Set(baseline.failing);
   const newFailures = run.failing.filter((f) => !before.has(f));
   const known = run.failing.filter((f) => before.has(f));
+  // A failure the starting commit didn't have is new, whatever the runner. "Only old failures"
+  // needs both runs read in full by the same runner: a name that can stand for two tests (a file's
+  // basename, a cargo test without its target), or a test that ended its package unnamed, would
+  // hide a new failure behind an old one.
+  if (!newFailures.length && !(readInFull(run) && run.runner === baseline.runner)) return { state: 'unknown', newFailures: [], known: [] };
   // More failures counted than were named as old ones: one of the others could be new, whatever
   // the parsed list says (a runner printing a test twice, or a name lost in cut-off output).
   if (!newFailures.length && run.counts && run.counts.failed + run.counts.errors > known.length) return { state: 'unknown', newFailures: [], known: [] };
@@ -745,6 +778,19 @@ export function evidenceBriefing(
     `${head}\n${byName(record.by)} ran \`${command}\` on commit ${short(record.commit)}, the exact code you are ${verb}, ${when}: ${countsText(record.counts)}${known}.`,
     'Orchez recorded that run itself, so you don’t need to run the whole suite again: spend your turn on the change. Run the new or changed tests, or a quick reproduction, if you have a doubt.',
     ...(verdict.state === 'known-failures' ? ['Some test runners stop at the first failure (cargo, `pnpm -r`, a bail setting): if this one does, tests after the old failures never ran. Then run the tests your change touches.'] : []),
+    ...(readInFull(record) ? [] : ['Orchez can’t tell from this runner’s output whether a test was skipped or removed (it doesn’t print every test, or names them without their folder). Check that the change keeps every test running.']),
     'If you rely on this run, report "verified" as "executed" and say so in "how".',
   ].join('\n');
+}
+
+/**
+ * Whether `ran`, a passing run, stands for the whole suite: what a separate final check would run
+ * anyway. Only for a runner Orchez reads in full, against a fully known run of the same command,
+ * by the same runner, on the starting commit, with at least as many tests run and no more skipped.
+ */
+export function provesWholeSuite(ran: SuiteRecord, baseline: SuiteRecord | null): boolean {
+  if (!baseline || !readInFull(ran) || ran.runner !== baseline.runner) return false;
+  if (baseline.command !== ran.command || baseline.outcome === 'error' || !baseline.complete) return false;
+  if (ran.counts?.passed == null || baseline.counts?.passed == null) return false;
+  return judgeSuite(ran, baseline).state === 'passed';
 }

@@ -1,0 +1,2 @@
+ok  	example.com/m/a	0.367s
+ok  	example.com/m/b	0.225s

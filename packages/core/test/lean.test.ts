@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
@@ -402,13 +402,19 @@ test('only old failures on the reviewed code never skip the final check: a runne
   }
 });
 
-test('a green run with fewer tests than the starting commit, or a starting commit whose failures weren’t named, never skips the final check', async () => {
+const goOutput = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'runners', `${name}.txt`), 'utf8');
+
+test('a green run with fewer tests than the starting commit, a starting commit whose failures weren’t named, or a runner Orchez doesn’t read in full, never skips the final check', async () => {
   const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 });
   for (const [first, after] of [
     // A test module now skipped: green, but only 2 of the 10 tests ran.
     [{}, { ok: true, output: '1 passed, 1 skipped in 0.1s' }],
     // The starting commit's failures weren't named (counts only), so nothing is known about them.
     [{ output: '1 failed, 9 passed in 0.5s' }, { ok: true, output: '11 passed in 0.5s' }],
+    // go prints no pass count: a test now skipped (real go output) looks as green as before. Only
+    // pytest, jest and vitest results ever stand for the whole suite.
+    [{ ok: true, output: goOutput('go-green') }, { ok: true, output: goOutput('go-skipped') }],
+    [{ ok: true, output: goOutput('go-green') }, { ok: true, output: goOutput('go-green') }],
   ] as const) {
     const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })], check: [check] });
     const t = await setupLean(p, new FakeRunner(first, after));

@@ -17,7 +17,7 @@ import { chromeRenderer, type PageRenderer } from './render.ts';
 import { devToolsPorts } from './chrome.ts';
 import { configuredDaemonPort, servedPorts } from './ports.ts';
 import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
-import { defaultSuiteRunner, judgeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
+import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import {
   ProjectError,
@@ -1139,12 +1139,10 @@ export class Engine {
     const baseline = suiteBaseline(this.store, runId);
     if (!reusableEvidence(records, tree, command, baseline)) return;
     const ran = records.filter((r) => r.tree === tree && r.command === command && r.counts && (r.by === 'orchez' || r.by === last.agentId)).at(-1);
-    // Only a fully passing run: with old failures in it, a runner that stops at the first failure
-    // (cargo, pnpm -r, a bail setting) never ran the tests after it, and nobody can tell from here.
-    if (!ran || judgeSuite(ran, baseline).state !== 'passed') return;
-    // And only against a starting commit whose run is fully known: what ran then is what a green
-    // run now must at least cover.
-    if (!baseline || baseline.outcome === 'error' || !baseline.complete || !baseline.counts) return;
+    // Only a fully passing run (with old failures in it, a runner that stops at the first failure
+    // never ran the tests after them), by a runner Orchez reads in full, at least as big as a fully
+    // known run on the starting commit.
+    if (!ran || !provesWholeSuite(ran, baseline)) return;
     const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
     if (now !== tree) return;
     const reviewer = this.store.getAgent(runId, w.reviewer)?.name ?? w.reviewer;

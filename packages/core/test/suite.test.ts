@@ -9,10 +9,12 @@ import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import {
   defaultSuiteRunner,
+  evidenceBriefing,
   finalSuiteStep,
   flakyTests,
   judgeSuite,
   parseTestOutput,
+  provesWholeSuite,
   readOnlyCommand,
   reusableEvidence,
   sameCommand,
@@ -81,6 +83,7 @@ const rec = (over: Partial<SuiteRecord>): SuiteRecord => ({
   counts: { passed: 10, failed: 0, errors: 0, skipped: 0 },
   failing: [],
   complete: true,
+  runner: 'pytest',
   at: 1,
   ...over,
 });
@@ -573,4 +576,97 @@ test('the baseline sandbox runs nothing when it is stopped before it starts', { 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// Real output of go 1.25 (`go test ./...`), cargo 1.9x (`cargo test --no-fail-fast`) and node 22
+// (`node --test --test-reporter=tap`), for the three cases of the review of round 2: a go test skipped
+// or deleted, a go test that exits the test binary next to an old failure, and the same test name in
+// two files (or two cargo targets) of the same name.
+const recOf = (output: string, ok: boolean, over: Partial<SuiteRecord> = {}): SuiteRecord => ({ ...rec({ by: 'orchez', ...over }), ...suiteOutcome(output, ok) });
+
+test('only pytest, jest and vitest results are compared test by test or skip the final check; every other runner never is', () => {
+  const failing: Array<[string, string, string]> = [
+    // [runner, starting commit, the same suite later (same old failure, or one moved somewhere it can't be told apart)]
+    ['go', runnerOutput('go-old'), runnerOutput('go-old')],
+    ['go', runnerOutput('go-old'), runnerOutput('go-fatal')],
+    ['cargo', runnerOutput('cargo-old'), runnerOutput('cargo-old')],
+    ['cargo', runnerOutput('cargo-old'), runnerOutput('cargo-moved')],
+    ['node --test', runnerOutput('node-tap-old'), runnerOutput('node-tap-old')],
+    ['node --test', runnerOutput('node-tap-old'), runnerOutput('node-tap-moved')],
+    ['node --test', runnerOutput('node-tap-base'), runnerOutput('node-tap-base')],
+    ['two runners', 'FAILED tests/t.py::test_old - assert 0\n==== 1 failed, 5 passed in 0.1s ====\n      Tests  10 passed (10)\n', 'FAILED tests/t.py::test_old - assert 0\n==== 1 failed, 5 passed in 0.1s ====\n      Tests  10 passed (10)\n'],
+  ];
+  for (const [name, before, after] of failing) {
+    const baseline = recOf(before, false, { tree: 'tree-base' });
+    const run = recOf(after, false, { by: 'fixer' });
+    const v = judgeSuite(run, baseline);
+    assert.notEqual(v.state, 'known-failures', `${name}: ${run.failing.join(', ')}`);
+    assert.notEqual(v.state, 'passed', name);
+    const ev = reusableEvidence([run], 'tree-a', run.command, baseline);
+    assert.ok(!ev || ev.verdict.state !== 'known-failures', name);
+  }
+  const green: Array<[string, string, string]> = [
+    ['go', runnerOutput('go-green'), runnerOutput('go-green')],
+    ['go, a test skipped', runnerOutput('go-green'), runnerOutput('go-skipped')],
+    ['go, a package’s tests deleted', runnerOutput('go-green'), runnerOutput('go-deleted')],
+    ['cargo', runnerOutput('cargo-green'), runnerOutput('cargo-green')],
+    ['node --test', runnerOutput('node-tap-green'), runnerOutput('node-tap-green')],
+    ['two runners', '==== 5 passed in 0.1s ====\n      Tests  10 passed (10)\n', '==== 5 passed in 0.1s ====\n      Tests  10 passed (10)\n'],
+    ['no summary', 'all good', 'all good'],
+  ];
+  for (const [name, before, after] of green) {
+    const baseline = recOf(before, true, { tree: 'tree-base' });
+    const run = recOf(after, true, { by: 'fixer' });
+    assert.equal(run.outcome, 'passed', name);
+    // Shown as a run that passed…
+    assert.equal(judgeSuite(run, baseline).state, 'passed', name);
+    // …but never enough to skip the final check.
+    assert.equal(provesWholeSuite(run, baseline), false, name);
+  }
+  // The allowlist: the same old failure is known, and a green run as big as the starting commit's
+  // stands for the whole suite.
+  const allowed: Array<[string, string, string]> = [
+    ['pytest', PYTEST, '==== 960 passed in 4.1s ===='],
+    ['jest', runnerOutput('jest'), 'Tests:       5 passed, 5 total'],
+    ['vitest', runnerOutput('vitest'), '      Tests  5 passed (5)'],
+  ];
+  for (const [name, old, pass] of allowed) {
+    const baseline = recOf(old, false, { tree: 'tree-base' });
+    assert.equal(baseline.runner, name);
+    assert.equal(judgeSuite(recOf(old, false, { by: 'fixer' }), baseline).state, 'known-failures', name);
+    assert.equal(provesWholeSuite(recOf(pass, true, { by: 'fixer' }), recOf(pass, true, { tree: 'tree-base' })), true, name);
+    // A different runner on either side: nothing to compare.
+    assert.equal(provesWholeSuite(recOf(pass, true, { by: 'fixer' }), recOf(runnerOutput('go-green'), true, { tree: 'tree-base' })), false, name);
+  }
+});
+
+test('review of round 2: a skipped or deleted go test, a go test that exits next to an old failure, and a test name in two same-named files', () => {
+  // 1. go prints no pass count: a skipped or deleted test leaves the output as green as before.
+  for (const after of ['go-skipped', 'go-deleted']) {
+    assert.equal(provesWholeSuite(recOf(runnerOutput(after), true, { by: 'fixer' }), recOf(runnerOutput('go-green'), true, { tree: 'tree-base' })), false, after);
+  }
+  // 2. TestB's log.Fatal ends package b's binary; only TestA, which failed before, is named.
+  const fatal = judgeSuite(recOf(runnerOutput('go-fatal'), false, { by: 'fixer' }), recOf(runnerOutput('go-old'), false, { tree: 'tree-base' }));
+  assert.equal(fatal.state, 'unknown');
+  assert.equal(reusableEvidence([recOf(runnerOutput('go-fatal'), false, { by: 'fixer' })], 'tree-a', 'python -m pytest', recOf(runnerOutput('go-old'), false, { tree: 'tree-base' })), null);
+  // 3. test/unit/index.test.mjs › works fixed, test/e2e/index.test.mjs › works broken.
+  const moved = judgeSuite(recOf(runnerOutput('node-tap-moved'), false, { by: 'fixer' }), recOf(runnerOutput('node-tap-old'), false, { tree: 'tree-base' }));
+  assert.equal(moved.state, 'unknown');
+  // (And cargo: tests/a.rs's `basic` fixed, tests/b.rs's broken.)
+  assert.equal(judgeSuite(recOf(runnerOutput('cargo-moved'), false, { by: 'fixer' }), recOf(runnerOutput('cargo-old'), false, { tree: 'tree-base' })).state, 'unknown');
+});
+
+test('jest: a failure printed before any file header has no file, so the list is not complete', () => {
+  const p = parseTestOutput('  ● sum › adds\nTests:       1 failed, 2 skipped, 10 passed, 13 total')!;
+  assert.deepEqual(p.failing, ['sum › adds']);
+  assert.equal(p.complete, false, 'the same name in another file would look the same');
+  assert.equal(parseTestOutput('FAIL ./a.test.js\n  ● sum › adds\nTests:       1 failed, 10 passed, 11 total')!.complete, true);
+});
+
+test('a review relying on a green run Orchez can’t read in full is told what it can’t see', () => {
+  const go = recOf(runnerOutput('go-green'), true, { by: 'fixer', command: 'go test ./...' });
+  const text = evidenceBriefing('go test ./...', { record: go, verdict: judgeSuite(go, null) }, (id) => id, 'reviewing');
+  assert.match(text, /can’t tell from this runner’s output whether a test was skipped or removed/);
+  const py = recOf('==== 3 passed in 0.1s ====', true, { by: 'fixer' });
+  assert.doesNotMatch(evidenceBriefing('python -m pytest', { record: py, verdict: judgeSuite(py, null) }, (id) => id, 'reviewing'), /skipped or removed/);
 });
