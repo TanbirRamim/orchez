@@ -25,7 +25,7 @@ Needs Node 22.13 or newer and git. Then open http://localhost:4317. Orchez uses 
 5. Checks run the work. With Claude Code, reviewers run commands in a sandbox, and Orchez opens web pages in a headless Chrome for them (Chrome or Chromium has to be installed). Each check says whether it ran the work, looked at the page or only read it.
 6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how.
 
-Today a run starts from an empty folder, so Orchez builds new things. It can't open an existing project or repo yet; that's next on the [roadmap](ROADMAP.md).
+A run can start from an empty folder to build something new, or from a git repository of yours: the team works on a copy and hands the change back as a branch, and your checkout isn't touched. See [Work in an existing project](#work-in-an-existing-project).
 
 A team is slower and costs more than one agent. On six small bug fixes taken from a real project (copied into an empty run folder), an Orchez run with Claude Code took about 5 times as long and cost about 4 times as much as a single Claude Code prompt, and the fixes passed the same tests. What the extra time bought: every run added a regression test, and a separate checker ran the work before calling it tested. For a quick fix you'll check yourself, one agent is the better tool.
 

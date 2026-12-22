@@ -76,5 +76,7 @@ test('the README and KNOWN-ISSUES agree on projects and cost: both work, and the
   assert.match(readme, /ORCHEZ_PROJECT_ROOTS/);
   assert.match(readme, /planning plus every agent turn/);
   assert.doesNotMatch(known, /only starts from an empty folder|cost are not shown/i);
+  assert.doesNotMatch(readme, /can't open an existing project|starts from an empty folder, so/i, 'the first screen no longer says projects are missing');
+  assert.doesNotMatch(readme, /web UI doesn't show cost/i);
   assert.match(known, /## Existing projects/);
 });
