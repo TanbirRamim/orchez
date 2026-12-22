@@ -503,6 +503,8 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
     const orphan = Number(
       spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
     );
+    // A pid of 0 or NaN would make the kills below signal this test's own process group.
+    assert.ok(Number.isInteger(orphan) && orphan > 0, `no pid from the orphan's starter: ${orphan}`);
     const alive = () => {
       try {
         process.kill(orphan, 0);
