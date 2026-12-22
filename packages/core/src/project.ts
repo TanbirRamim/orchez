@@ -510,6 +510,30 @@ export const CACHE_EXCLUDES = [
   '.DS_Store',
 ];
 
+/**
+ * What test runs and tools leave that can't decide what the next run shows: bytecode and tools'
+ * own caches (each checks its sources again), never build output (.next/, .turbo/, *.tsbuildinfo)
+ * a test could be reading. A maker's run in a folder that holds anything else ignored isn't
+ * evidence for its commit.
+ */
+export function passiveLeftovers(project: ProjectRef): string[] {
+  return [
+    ...project.envs.map((e) => `/${e.name}`),
+    '__pycache__/',
+    '*.py[cod]',
+    '.pytest_cache/',
+    '.mypy_cache/',
+    '.ruff_cache/',
+    '.hypothesis/',
+    '.coverage',
+    '.coverage.*',
+    '.eslintcache',
+    '.DS_Store',
+    // cargo rebuilds whatever changed before it tests, by its own fingerprints.
+    ...(project.testCommand === 'cargo test' ? ['/target/'] : []),
+  ];
+}
+
 /** Names the team's copy must never commit: the linked environments and test caches. Added to the clone's info/exclude. */
 export function envExcludes(project: ProjectRef): string[] {
   return [...project.envs.map((e) => `/${e.name}`), ...CACHE_EXCLUDES, ...(project.testCommand === 'cargo test' ? ['/target/'] : [])];

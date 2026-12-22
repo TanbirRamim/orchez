@@ -18,6 +18,7 @@ import {
   sameCommand,
   seatbeltProfile,
   suiteOutcome,
+  testSettingsFiles,
   type SuiteRecord,
 } from '../src/suite.ts';
 
@@ -109,6 +110,21 @@ test('evidence is reused only for the same tree and command, never across a chan
   // Only failures from before the run: reusable, and it says so.
   const known = reusableEvidence([rec({ outcome: 'failed', failing: ['t::old'] })], 'tree-a', 'python -m pytest', base);
   assert.equal(known?.verdict.state, 'known-failures');
+});
+
+test('a run on code that changed what the test command runs is never evidence', () => {
+  assert.deepEqual(testSettingsFiles(['src/app.py', 'package.json', 'packages/a/vitest.config.ts', 'jest.config.cjs', 'pyproject.toml', 'tests/pytest.ini', 'setup.cfg', 'tox.ini', 'Cargo.toml', 'Makefile', 'README.md', 'tests/test_a.py']), [
+    'package.json',
+    'packages/a/vitest.config.ts',
+    'jest.config.cjs',
+    'pyproject.toml',
+    'tests/pytest.ini',
+    'setup.cfg',
+    'tox.ini',
+    'Cargo.toml',
+    'Makefile',
+  ]);
+  assert.equal(reusableEvidence([rec({ settingsChanged: ['pyproject.toml'] })], 'tree-a', 'python -m pytest', base), null);
 });
 
 test('a flaky suite: two runs of the same code disagree, so neither is trusted', () => {

@@ -50,6 +50,12 @@ export interface SuiteRecord {
   why?: string;
   /** A baseline cut short by a stop or a shutdown: it runs again when the run goes on. */
   stopped?: boolean;
+  /**
+   * Files that decide what the test command runs (package.json, pytest's settings, a jest config…)
+   * that the code changed since the starting commit: "the whole suite" may not be what it was, so
+   * the run is never evidence that the work passes.
+   */
+  settingsChanged?: string[];
   ms?: number;
   at: number;
 }
@@ -331,8 +337,21 @@ export function reusableEvidence(records: SuiteRecord[], tree: string, command: 
   const record = same[same.length - 1];
   // Exit 0 with nothing Orchez can read isn't evidence that tests ran.
   if (!record.counts) return null;
+  if (record.settingsChanged?.length) return null;
   const verdict = judgeSuite(record, baseline);
   return verdict.state === 'passed' || verdict.state === 'known-failures' ? { record, verdict } : null;
+}
+
+/**
+ * Files among `paths` that decide what a test command runs: the package manifest and workspace
+ * files, test runners' configs, pytest's settings files, Cargo.toml, a Makefile.
+ */
+export function testSettingsFiles(paths: string[]): string[] {
+  const settings = /^(?:package\.json|pnpm-workspace\.yaml|lerna\.json|nx\.json|turbo\.json|deno\.jsonc?|bunfig\.toml|(?:jest|vitest|vite|vitest\.workspace|ava|playwright|karma)\.config\.[\w.]+|vitest\.workspace\.\w+|\.mocharc(?:\.\w+)?|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|noxfile\.py|Cargo\.toml|config\.toml|Makefile|GNUmakefile|makefile|justfile|go\.mod)$/;
+  return paths.filter((p) => {
+    const name = p.split('/').at(-1) ?? '';
+    return settings.test(name) && (name !== 'config.toml' || /(?:^|\/)\.cargo\/config\.toml$/.test(p));
+  });
 }
 
 /** "933 passed, 7 failed" */
@@ -651,6 +670,8 @@ export function evidenceBriefing(
   const head = '## Test results Orchez recorded';
   if (!evidence) {
     const lines = [head];
+    const settings = latest?.record.settingsChanged;
+    if (settings?.length) lines.push(`This change changes what \`${command}\` runs (${settings.slice(0, 5).join(', ')}${settings.length > 5 ? ' and more' : ''}), so no recorded run counts for the whole suite. Check that the change keeps every test running.`);
     if (latest?.verdict.state === 'new-failures') {
       const f = latest.verdict.newFailures;
       lines.push(`${byName(latest.record.by)} ran \`${command}\` on this exact code: ${f.length} test${f.length === 1 ? '' : 's'} failed that passed before this run: ${f.slice(0, 10).join(', ')}${f.length > 10 ? ` and ${f.length - 10} more` : ''}. Find out whether the change caused ${f.length === 1 ? 'it' : 'them'}.`);

@@ -16,8 +16,8 @@ import { turnAbilities } from './abilities.ts';
 import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
-import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
-import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
+import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.ts';
+import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { suiteBaseline, suiteRecords } from './report.ts';
 
 export interface TurnContext {
@@ -313,16 +313,19 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
       // The run saw the folder, not the commit: files git ignores there (a build, generated code,
       // a .env.test) could have decided it. Then it says nothing for sure about the commit.
-      if (suiteStep && testCommand) ignoredBySuite = await ws.ignoredExtras(agent.id, TEST_LEFTOVERS);
+      if (suiteStep && testCommand && run.project) ignoredBySuite = await ws.ignoredExtras(agent.id, [...passiveLeftovers(run.project), ...TEST_LEFTOVERS]);
       if (suiteStep && testCommand && !ignoredBySuite.length) {
         const branch = ws.branch(agent.id);
+        const commit = await ws.head(branch);
+        const settingsChanged = run.project ? testSettingsFiles(await ws.changedBetween(run.project.base, commit)) : [];
         suiteRun = {
           command: testCommand,
           tree: await ws.head(`${branch}^{tree}`),
-          commit: await ws.head(branch),
+          commit,
           by: agent.id,
           taskId: task.id,
           ...suiteOutcome(suiteStep.output ?? '', !suiteStep.failed, { timedOut: suiteStep.interrupted }),
+          ...(settingsChanged.length ? { settingsChanged } : {}),
           at: Date.now(),
         };
       }
@@ -345,12 +348,15 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       const baseline = suiteBaseline(store, runId);
       if (orchezRunsSuite(ctx, run, baseline)) {
         const branch = ws.branch(agent.id);
-        const [tree, commit] = await ctx.gitLock.run(async () => [await ws.head(`${branch}^{tree}`), await ws.head(branch)]);
+        const [tree, commit, settingsChanged] = await ctx.gitLock.run(async () => {
+          const c = await ws.head(branch);
+          return [await ws.head(`${branch}^{tree}`), c, testSettingsFiles(await ws.changedBetween(run.project!.base, c))] as const;
+        });
         if (!suiteRecords(store, runId).some((r) => r.tree === tree && r.command === testCommand)) {
           emit(runId, 'turn.activity', { kind: 'status', summary: `Orchez is running \`${testCommand}\` on the handed-over code` }, ref);
           const rec = await orchezSuiteRun(ctx, run, ws, agent.id, commit, testCommand, baseline!, signal);
           if (!owns()) throw new LeaseLost();
-          if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id } as unknown as Record<string, unknown>, ref);
+          if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id, ...(settingsChanged.length ? { settingsChanged } : {}) } as unknown as Record<string, unknown>, ref);
         }
       }
     }
@@ -451,10 +457,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
   }
 }
 
-/**
- * What test runs leave in a folder that can't change what the next run shows: coverage reports.
- * (Caches and the linked environments are in the run's info/exclude already.)
- */
+/** What test runs leave in a folder that can't change what the next run shows: coverage reports. */
 const TEST_LEFTOVERS = ['coverage/', 'htmlcov/', '.nyc_output/'];
 
 /**

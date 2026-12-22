@@ -490,6 +490,50 @@ test('files git ignores in the maker’s folder: its own run isn’t evidence fo
   }
 });
 
+test('a maker that changes what the test command runs: no run on that code is evidence, and the final check runs', async () => {
+  // It narrows the suite in pyproject.toml, then runs it: "the whole suite" isn't what it was.
+  const narrowing: Turn = (req) => {
+    writeFileSync(join(req.cwd!, 'pyproject.toml'), '[tool.pytest.ini_options]\naddopts = "-k smoke"\n');
+    return fixTurn({ before: [pytest('3 passed in 0.1s', false)] })(req);
+  };
+  const p = new Scripted({ fix: [narrowing], review: [review('approve', { steps: [] })], check: [readCheck] });
+  const t = await setupLean(p, new FakeRunner({}, { ok: true, output: '3 passed in 0.1s' }));
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    const recs = t.store.eventsOfType(run.id, 'suite.run').map((e) => e.data);
+    assert.ok(recs.length > 0 && recs.every((r) => JSON.stringify(r.settingsChanged) === '["pyproject.toml"]'), JSON.stringify(recs));
+    const rev = prompts(p, /## Your turn: REVIEW T1/)[0];
+    assert.doesNotMatch(rev.prompt, /don’t need to run the whole suite again/);
+    assert.match(rev.prompt, /changes what `python3 -m pytest` runs \(pyproject\.toml\)/);
+    const report = runReport(t.store, run.id);
+    assert.equal(report.verified.find((v) => v.taskId === 'T1')?.reused, undefined);
+    assert.equal(prompts(p, /## Your turn: T2/).length, 1, 'the final check ran');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('build output git ignores (.next/) in the maker’s folder: its run isn’t evidence for the commit', async () => {
+  const building: Turn = (req) => {
+    const r = fixTurn({ before: [pytest('11 passed in 0.5s', false)] })(req);
+    mkdirSync(join(req.cwd!, '.next'), { recursive: true });
+    writeFileSync(join(req.cwd!, '.next', 'build-manifest.json'), '{}');
+    return r;
+  };
+  const p = new Scripted({ fix: [building], review: [review('approve', { steps: [] })], check: [readCheck] });
+  const t = await setupLean(p);
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    assert.ok(!t.store.eventsOfType(run.id, 'suite.run').some((e) => e.data.by === 'fixer'), 'the maker’s run isn’t counted');
+    const said = t.store.eventsOfType(run.id, 'turn.activity').map((e) => String(e.data.summary));
+    assert.ok(said.some((x) => /isn’t counted for the commit: its folder has files git ignores \(\.next\/\)/.test(x)), said.join('\n'));
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('Orchez’s test processes are recorded while they run, so a restarted Orchez or a deleted run stops them', async () => {
   const seen: { agentId: string; pid: number }[][] = [];
   let store: Store | null = null;
