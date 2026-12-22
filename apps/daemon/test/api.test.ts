@@ -620,7 +620,7 @@ test('a run in the person’s project over the API: inspect, create, changes, a 
     assert.ok(changes.files.some((f: { path: string }) => f.path === 'work/T1.md'));
     assert.ok(!changes.files.some((f: { path: string }) => f.path.startsWith('.team')));
     assert.match(changes.handback.branch, /^orchez\//);
-    assert.match(changes.steps.join('\n'), /git merge orchez\//);
+    assert.match(changes.steps.join('\n'), /git (-C .+ )?merge orchez\//);
     const diff = await (await t.req(`/api/runs/${created.id}/diff?path=work/T1.md`)).json();
     assert.match(diff.diff, /^\+.*Written by builder/m);
     assert.equal((await t.req(`/api/runs/${created.id}/diff?path=README.md`)).status, 400);

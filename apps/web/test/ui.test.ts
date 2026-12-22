@@ -1305,7 +1305,7 @@ test('work in an existing project: the folder is checked as it is typed, and the
     assert.ok(!listed.includes('README.md'), 'unchanged files are not listed');
     assert.ok(!listed.some((f) => f.startsWith('.team')), "Orchez's own folder is not listed");
     await page.until(`!!document.querySelector('pre.diff .dl.add')`, 'the diff');
-    assert.match(await page.eval<string>(`document.querySelector('.handback-steps').textContent`), /git merge orchez\//);
+    assert.match(await page.eval<string>(`document.querySelector('.handback-steps').textContent`), /git (-C .+ )?merge orchez\//);
     await page.until(`document.querySelector('.usage')?.textContent.includes('Cost')`, 'the cost line');
     assert.match(await page.eval<string>(`document.querySelector('.usage').textContent`), /demo, no AI used/);
     await page.shot('project-result');

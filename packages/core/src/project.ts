@@ -89,6 +89,15 @@ function real(p: string): string {
   return parent === abs ? abs : join(real(parent), basename(abs));
 }
 
+/** Where a path really is, or a throw when neither realpath can tell. */
+function realpathStrict(p: string): string {
+  try {
+    return realpathSync.native(p);
+  } catch {
+    return realpathSync(p);
+  }
+}
+
 /**
  * One spelling per folder, for comparing (see canonicalPath). A path that doesn't exist is
  * spelled from its nearest folder that does, so it still compares with the folders around it.
@@ -188,7 +197,7 @@ export async function inspectProject(input: string, opts: InspectOptions & { cwd
       throw new ProjectError(`${tilde(picked)} is a bare repository, with no files checked out. Pick a folder with a normal checkout.`);
     }
     throw new ProjectError(
-      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: ${andThen([`cd ${shellPath(tilde(picked))}`, 'git init', 'git add -A', 'git commit -m "Start"'])}`,
+      `${tilde(picked)} isn't a git repository. Orchez hands its work back as a branch you can review and undo, so it needs git. To start one: ${andThen(inFolder(dir, ['init', 'add -A', 'commit -m "Start"']))}`,
     );
   }
   const root = real(top.stdout.trim());
@@ -340,7 +349,9 @@ export function findEnvs(root: string, tracked: Set<string> = new Set(), opts: {
     const p = join(root, name);
     try {
       lstatSync(p);
-      const r = real(p);
+      // Strict: a link no realpath can follow is skipped. real() would fall back to the link's own
+      // place, which passes every check below while the sandbox would read where it leads.
+      const r = realpathStrict(p);
       if (!statSync(r).isDirectory()) return null;
       if (tooWide(r)) {
         opts.skipped?.push(name);
@@ -420,7 +431,8 @@ export function shellQuote(s: string, platform: NodeJS.Platform = process.platfo
   if (platform === 'win32') {
     // PowerShell: a comma, @ or $ means something in a bare word; in single quotes only the
     // quote itself does (any of its four forms), written twice.
-    if (/^[\w./\\:~-]+$/.test(s)) return s;
+    // A backslash is always quoted: Git Bash, which takes these lines too, would eat it.
+    if (/^[\w./:~-]+$/.test(s)) return s;
     return `'${s.replace(/['\u2018\u2019\u201a\u201b]/g, (q) => q + q)}'`;
   }
   if (/^[\w@%+=:,./~-]+$/.test(s)) return s;
@@ -440,6 +452,18 @@ export function shellPath(p: string, platform: NodeJS.Platform = process.platfor
 
 /** Commands to run one after another. Windows PowerShell 5 has no `&&`. */
 const andThen = (commands: string[], platform: NodeJS.Platform = process.platform) => commands.join(platform === 'win32' ? '; ' : ' && ');
+
+/**
+ * git commands for one folder. Elsewhere that's `cd <folder>` first, chained with `&&`. On Windows
+ * each command names the folder with `git -C`, by its full path: PowerShell 5 chains with `;`,
+ * which carries on after a failed `cd` (its `cd` reads `[` and `]` as wildcards even in quotes),
+ * and then git would run in whatever folder the person is in. PowerShell 5 doesn't expand a `~`
+ * it passes to git either. A `git -C` that can't find the folder fails on its own.
+ */
+export function inFolder(abs: string, gitArgs: string[], platform: NodeJS.Platform = process.platform): string[] {
+  if (platform === 'win32') return gitArgs.map((a) => `git -C ${shellQuote(abs, platform)} ${a}`);
+  return [`cd ${shellPath(tilde(abs), platform)}`, ...gitArgs.map((a) => `git ${a}`)];
+}
 
 /** Store form of what was inspected. */
 export function projectRef(info: ProjectInfo): ProjectRef {
@@ -730,15 +754,14 @@ export async function projectFileDiff(repo: string, base: string, path: string, 
 }
 
 /** The steps the person follows to look at, take or throw away the work, as shell commands. */
-export function handBackSteps(project: ProjectRef): string[] {
+export function handBackSteps(project: ProjectRef, platform: NodeJS.Platform = process.platform): string[] {
   const hb = project.handback;
   if (!hb) return [];
-  return [
-    `cd ${shellPath(tilde(project.root))}`,
-    `git diff ${project.base.slice(0, 7)} ${hb.branch}   # see every change`,
-    `git merge ${hb.branch}   # take it into the branch you're on`,
-    `git branch -D ${hb.branch}   # or throw it away`,
-  ];
+  const [diff, merge, drop] = [`diff ${project.base.slice(0, 7)} ${hb.branch}`, `merge ${hb.branch}`, `branch -D ${hb.branch}`];
+  const lines = inFolder(project.root, [diff, merge, drop], platform);
+  const notes = ['   # see every change', "   # take it into the branch you're on", '   # or throw it away'];
+  const first = lines.length - 3;
+  return lines.map((l, i) => (i >= first ? l + notes[i - first] : l));
 }
 
 /** The branch name for a run's hand-back: orchez/<title>, cut at a whole word. */

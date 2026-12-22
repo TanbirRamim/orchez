@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import {
   ProjectError,
   Workspace,
@@ -25,6 +25,7 @@ import {
   projectRef,
   projectRules,
   shellPath,
+  inFolder,
   type ProjectInfo,
   type Run,
 } from '../src/index.ts';
@@ -127,8 +128,8 @@ test('a folder that is not a git repository is refused, with the commands to mak
   const dir = realpathSync.native(mkdtempSync(join(TMP, 'oz-plain-')));
   try {
     writeFileSync(join(dir, 'a.txt'), 'a\n');
-    const then = process.platform === 'win32' ? '; ' : ' && ';
-    await rejects(inspectProject(dir, { roots }), new RegExp(`isn't a git repository[\\s\\S]*git init${then}git add -A${then}git commit`));
+    const steps = process.platform === 'win32' ? /isn't a git repository[\s\S]*git -C '.+' init; git -C '.+' add -A; git -C '.+' commit -m "Start"/ : /isn't a git repository[\s\S]*cd .+ && git init && git add -A && git commit -m "Start"/;
+    await rejects(inspectProject(dir, { roots }), steps);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -220,6 +221,29 @@ test('the allowed place and the project match in any spelling: a link, other cas
     dots.done();
     rmSync(dotted, { recursive: true, force: true });
     rmSync(links, { recursive: true, force: true });
+  }
+});
+
+test('an allowed place does not stretch to a folder whose name only starts the same, or (off Windows) differs in case', async () => {
+  const r = await repo();
+  const root = r.dir + '-root';
+  const sibling = await repo();
+  const prefixed = root + '2';
+  try {
+    mkdirSync(root);
+    renameSync(sibling.dir, prefixed); // <root>2 is a repository next to <root>, not in it
+    await rejects(inspectProject(prefixed, { roots: [root] }), /only opens projects inside/);
+    if (process.platform === 'linux') {
+      // Linux folders are case-sensitive: <ROOT> is another folder, and nothing in it is allowed.
+      const upper = join(dirname(root), basename(root).toUpperCase());
+      mkdirSync(upper);
+      renameSync(r.dir, join(upper, 'p'));
+      await rejects(inspectProject(join(upper, 'p'), { roots: [root] }), /only opens projects inside/);
+    }
+  } finally {
+    r.done();
+    sibling.done();
+    for (const d of [root, prefixed, join(dirname(root), basename(root).toUpperCase())]) rmSync(d, { recursive: true, force: true });
   }
 });
 
@@ -796,7 +820,27 @@ test('commands to paste work for folders with spaces under the home folder', () 
   assert.equal(shellPath("~\\it's", 'win32'), "~/'it''s'");
   assert.equal(shellPath('~\\it\u2019s', 'win32'), "~/'it\u2019\u2019s'");
   assert.equal(shellPath('D:\\code\\a,b', 'win32'), "'D:\\code\\a,b'");
-  assert.equal(shellPath('D:\\code\\plain', 'win32'), 'D:\\code\\plain');
+  // A backslash is always quoted: Git Bash would eat it (cd D:codeplain).
+  assert.equal(shellPath('D:\\code\\plain', 'win32'), "'D:\\code\\plain'");
+});
+
+test('Windows: paste commands name the folder in every git command, so nothing runs in the wrong folder', () => {
+  // PowerShell 5 chains with `;`, which goes on after a failed cd, and its cd reads [ ] as
+  // wildcards even in quotes: `cd ~/'proj[1]'; git init; git add -A` would commit the home folder.
+  const root = 'C:\\Users\\ann\\proj[1]';
+  assert.deepEqual(inFolder(root, ['init', 'add -A', 'commit -m "Start"'], 'win32'), [
+    "git -C 'C:\\Users\\ann\\proj[1]' init",
+    "git -C 'C:\\Users\\ann\\proj[1]' add -A",
+    "git -C 'C:\\Users\\ann\\proj[1]' commit -m \"Start\"",
+  ]);
+  assert.deepEqual(inFolder("D:\\it's here", ['init'], 'win32'), ["git -C 'D:\\it''s here' init"]);
+  const steps = handBackSteps({ root, name: 'proj', subdir: null, base: 'a'.repeat(40), branch: 'main', testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } }, 'win32');
+  assert.equal(steps.length, 3);
+  for (const line of steps) assert.ok(line.startsWith("git -C 'C:\\Users\\ann\\proj[1]' "), line);
+  assert.match(steps[0], /diff aaaaaaa orchez\/x {3}# see every change$/);
+  assert.match(steps[2], /branch -D orchez\/x {3}# or throw it away$/);
+  // macOS and Linux keep cd and &&: a failed cd stops the rest there.
+  assert.deepEqual(inFolder(join(homedir(), 'a b'), ['init'], 'linux'), ["cd ~/'a b'", 'git init']);
 });
 
 test('a huge repository is refused before git looks at its working files', async () => {
