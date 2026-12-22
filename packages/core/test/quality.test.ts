@@ -11,6 +11,7 @@ import { runProcess } from '../src/providers/util.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
 import { installedVersions, lockDir, pathVenv } from '../src/toolchains.ts';
 import type { SuiteRunner } from '../src/suite.ts';
+import type { PageCheck, PageRenderer } from '../src/render.ts';
 import { setup } from './helpers.ts';
 
 // The fixes that came out of the quality benchmark (benchmark/quality/RESULTS.md).
@@ -221,26 +222,43 @@ test('acceptance: every turn sees the criteria; the final check is not skipped w
   }
 });
 
-test('acceptance on turns that can’t run code: the system prompt and the briefing both leave what only running could confirm open', async () => {
+test('acceptance on turns that can’t run code: the system prompt and the briefing both leave what only running could confirm open, and count what the page Orchez opened shows', async () => {
   class Blind extends Scripted {
     override codeAccess(): CodeAccess {
       return 'none';
     }
   }
-  const agent = new Blind({ review: [], check: [] });
-  const t = setup({ extra: [agent] });
-  const p = await project();
-  try {
-    const run = await t.engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
-    await t.engine.start(run.id);
-    await t.engine.waitForLoop(run.id);
-    const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
-    assert.match(review.system, /reading alone never makes a criterion met/);
-    assert.match(review.prompt, /Leave out of "acceptance" each one only running could confirm/);
-    assert.doesNotMatch(`${review.system}\n${review.prompt}`, /otherwise false|Approve only when every criterion this task covers is met/);
-  } finally {
-    await t.cleanup();
-    p.done();
+  const renderer: PageRenderer = {
+    async check(_dir, entry): Promise<PageCheck> {
+      return { entry, title: 'Bar', text: 'Progress 50%', headings: [], controls: [], imageProblems: [], errors: [], blocked: [], views: [] };
+    },
+  };
+  for (const page of [false, true]) {
+    const agent = new Blind({ review: [], check: [] });
+    const t = setup({ extra: [agent], ...(page ? { renderer } : {}) });
+    const p = await project();
+    if (page) {
+      writeFileSync(join(p.dir, 'index.html'), '<!doctype html><title>Bar</title><p>Progress 50%</p>\n');
+      await git(p.dir, ['add', '-A']);
+      await git(p.dir, ['commit', '-q', '-m', 'page']);
+    }
+    try {
+      const run = await t.engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
+      await t.engine.start(run.id);
+      await t.engine.waitForLoop(run.id);
+      const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
+      assert.match(review.system, /reading alone never makes a criterion met/);
+      assert.match(review.prompt, /Leave out of "acceptance" each one only running could confirm/);
+      assert.doesNotMatch(`${review.system}\n${review.prompt}`, /otherwise false|Approve only when every criterion this task covers is met/);
+      if (page) {
+        assert.match(review.prompt, /## Orchez opened index\.html for you/);
+        assert.match(review.system, /the page Orchez opened for you on this turn, or a run Orchez recorded/);
+        assert.match(review.prompt, /Tick met a criterion that page shows working/);
+      } else assert.doesNotMatch(`${review.system}\n${review.prompt}`, /the page Orchez opened for you on this turn, or a run|page shows working/);
+    } finally {
+      await t.cleanup();
+      p.done();
+    }
   }
 });
 

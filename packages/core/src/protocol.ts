@@ -94,6 +94,8 @@ export function protocolInstructions(
     acceptance?: boolean;
     /** Whether this turn can run code: when it can't, reading alone never ticks a criterion met. */
     canRunCode?: boolean;
+    /** Orchez opened the page for this turn: what it shows is seen work, even when no code can run. */
+    pageShown?: boolean;
   } = {},
 ): string {
   const files =
@@ -142,7 +144,7 @@ export function protocolInstructions(
             ? [
                 opts.canRunCode === false
                   ? // "met" means a check saw it work (report.ts). Not being able to run it isn't "not met" either.
-                    '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": false, "evidence": "what you read or what a recorded run showed, and what you saw"}]. This turn can\'t run code, so reading alone never makes a criterion met: "met" is true only when a run Orchez recorded on exactly this code shows it work. Mark it false when the code, its tests or that run clearly show it isn\'t done, with what you saw. Leave out every criterion only running could confirm: it stays open for the person.'
+                    `- acceptance: tick the job's acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what ${opts.pageShown ? 'the page Orchez opened or ' : ''}a run Orchez recorded showed"}, {"id": "A2", "met": false, "evidence": "what in the code shows it isn't done"}]. This turn can't run code, so reading alone never makes a criterion met: "met" is true only when ${opts.pageShown ? 'the page Orchez opened for you on this turn, or a run Orchez recorded on exactly this code, shows' : 'a run Orchez recorded on exactly this code shows'} it work. Mark it false when the code, its tests or what you were shown clearly show it isn't done, with what you saw. Leave out every criterion only running could confirm: it stays open for the person.`
                   : '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
               ]
             : []),
@@ -187,6 +189,8 @@ export function buildBriefing(input: {
   acceptance?: Criterion[];
   /** Whether this turn can run code (for how checks tick the criteria). */
   canRunCode?: boolean;
+  /** Orchez opened the page for this turn (pageCheck is its report). */
+  pageShown?: boolean;
   /** For a review or check of code: Orchez's maintainability look at the change (hygiene.ts). */
   secondLook?: string | null;
   /** When the job suggests how to do it: weigh that approach (approach.ts). */
@@ -240,7 +244,7 @@ export function buildBriefing(input: {
     );
   }
   if (input.approach) out.push('', input.approach);
-  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make', { canRunCode: input.canRunCode }));
+  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make', { canRunCode: input.canRunCode, pageShown: input.pageShown }));
   out.push('', '## Board', boardTable(tasks, agents));
   // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
   const answered = tasks
@@ -268,7 +272,7 @@ export function buildBriefing(input: {
 }
 
 /** The job's acceptance criteria, and what this turn does with them. */
-export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check', opts: { canRunCode?: boolean } = {}): string {
+export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check', opts: { canRunCode?: boolean; pageShown?: boolean } = {}): string {
   const lines = ['## Acceptance criteria for the whole job'];
   for (const c of criteria) {
     lines.push(`- ${c.id}: ${c.text}`);
@@ -287,11 +291,13 @@ export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review
     // Windows (no Claude Code sandbox), Linux without bubblewrap, or checks turned off: nobody can
     // see a criterion work on this turn. Read-only isn't "met" (a check saw it work), and couldn't
     // run isn't "not met" (the run would turn amber-blocking for the computer's sake): it stays open.
+    const how = opts.pageShown ? 'reading the code and its tests, and the page Orchez opened for you' : 'reading the code and its tests';
     lines.push(
       role === 'review'
-        ? 'Go through each criterion this task covers by reading the code and its tests. Approve when reading shows the code does what each criterion this task covers asks; for one it clearly doesn’t, ask for changes and say which criterion fails and how.'
-        : 'This is the final check: go through every criterion by reading the code and its tests. If one is clearly not met and the fix is small, fix it and say so; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
-      'This turn can’t run code, so you can’t see a criterion work. Leave out of "acceptance" each one only running could confirm: it stays open for the person, which is not a failure. Mark one not met only when the code or its tests clearly don’t do it, never only because you couldn’t run it.',
+        ? `Go through each criterion this task covers by ${how}. Approve when that shows the code does what each criterion this task covers asks; for one it clearly doesn’t, ask for changes and say which criterion fails and how.`
+        : `This is the final check: go through every criterion by ${how}. If one is clearly not met and the fix is small, fix it and say so; otherwise mark it not met and add a new task for the person who owns that part (newTasks).`,
+      // The page Orchez opened is seen work (a UI criterion like "the bar shows 50%"), so it can tick met.
+      `${opts.pageShown ? 'This turn can’t run code; it sees the work only through the page Orchez opened for you. Tick met a criterion that page shows working, and say what it shows.' : 'This turn can’t run code, so you can’t see a criterion work.'} Leave out of "acceptance" each one only running could confirm: it stays open for the person, which is not a failure. Mark one not met only when the code or its tests clearly don’t do it, never only because you couldn’t run it.`,
     );
   } else if (role === 'review') {
     lines.push(

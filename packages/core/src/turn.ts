@@ -326,6 +326,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       tests,
       acceptance: run.acceptance,
       canRunCode: code !== 'none',
+      pageShown: pageState === 'given',
       secondLook,
       approach,
     });
@@ -337,6 +338,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           verifying,
           acceptance: verifying && run.acceptance.length > 0,
           canRunCode: code !== 'none',
+          pageShown: pageState === 'given',
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
         })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}${toolRules ? `\n\n${toolRules}` : ''}`,
         prompt: briefing,

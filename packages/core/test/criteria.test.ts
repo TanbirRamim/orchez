@@ -252,7 +252,7 @@ test('a check that can’t run code leaves open what only running could confirm,
     assert.doesNotMatch(blind, /tick each criterion from reading|with what you ran and saw|Approve only when every criterion this task covers is met/);
     assert.doesNotMatch(acceptanceBriefing(criteria, role, { canRunCode: true }), /can’t run code/);
   }
-  assert.match(acceptanceBriefing(criteria, 'review', { canRunCode: false }), /Approve when reading shows the code does what each criterion this task covers asks/);
+  assert.match(acceptanceBriefing(criteria, 'review', { canRunCode: false }), /Go through each criterion this task covers by reading the code and its tests\. Approve when that shows the code does what each criterion this task covers asks/);
   assert.doesNotMatch(acceptanceBriefing(criteria, 'make', { canRunCode: false }), /can’t run code/);
   // A criterion with a reference is compared by reading, not by running both.
   const parity = [{ id: 'A1', text: 'Options show (deprecated) like arguments', reference: 'click/core.py Option.get_help_record' }];
@@ -260,6 +260,18 @@ test('a check that can’t run code leaves open what only running could confirm,
   assert.match(read, /read the new code and the reference’s code side by side/);
   assert.doesNotMatch(read, /run the new thing and the reference/);
   assert.match(acceptanceBriefing(parity, 'check', { canRunCode: true }), /run the new thing and the reference/);
+  // The example shows a criterion met from a recorded run, not only a "not met" to copy.
+  assert.match(system, /"acceptance": \[\{"id": "A1", "met": true/);
+  // The page Orchez opened is seen work: a criterion it shows is met, in both texts.
+  const paged = protocolInstructions('agentic', { verifying: true, acceptance: true, canRunCode: false, pageShown: true });
+  assert.match(paged, /"met" is true only when the page Orchez opened for you on this turn, or a run Orchez recorded on exactly this code, shows it work/);
+  assert.doesNotMatch(system, /the page Orchez opened for you on this turn, or a run/);
+  for (const role of ['review', 'check'] as const) {
+    const page = acceptanceBriefing(criteria, role, { canRunCode: false, pageShown: true });
+    assert.match(page, /Tick met a criterion that page shows working/);
+    assert.match(page, /Leave out of "acceptance" each one only running could confirm/);
+    assert.doesNotMatch(acceptanceBriefing(criteria, role, { canRunCode: false }), /page shows/);
+  }
   // A turn that can run code keeps the rule as it was.
   for (const canRunCode of [true, undefined]) {
     const runs = protocolInstructions('agentic', { verifying: true, acceptance: true, canRunCode });
