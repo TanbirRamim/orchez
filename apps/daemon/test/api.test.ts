@@ -170,8 +170,13 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
     assert.equal((await fetch(`http://127.0.0.1:${d.port}/api/health`)).status, 200);
     // A project's tests, run in Orchez's sandbox, may never reach this API.
     assert.ok(d.engine.closedPorts().includes(d.port));
+    // So may the tests of a run another Orchez process drives on the same home (`orchez run`):
+    // the daemon says where it listens, and every engine there closes that port.
+    const cli = new Engine({ store: d.engine.store, providers, home, renderer: null });
+    assert.ok(cli.closedPorts().includes(d.port), `${cli.closedPorts()} lacks ${d.port}`);
     await until(() => d!.engine.store.getRun(run.id)!.status === 'done');
     await d!.close();
+    assert.ok(!cli.closedPorts().includes(d.port) || d.port === Number(process.env.ORCHEZ_PORT ?? 4317), 'not once it has stopped');
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

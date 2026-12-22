@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { hostname, tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { Engine, MockProvider, PLANNER_MARKER, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
+import { Engine, MockProvider, PLANNER_MARKER, writeServedPorts, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
 import type { SuiteRunRequest, SuiteRunResult, SuiteRunner, ToolStep } from '../src/suite.ts';
 
 /**
@@ -546,6 +546,33 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
     assert.ok(warned.some((m) => /Stopped Orchez’s test run left over from before/.test(m)), warned.join('\n'));
   } finally {
     await t.cleanup();
+  }
+});
+
+test('an engine started without a daemon (the CLI) still closes the daemon’s port and the ports a running daemon announced', async () => {
+  const home = mkdtempSync(join(TMP, 'oz-ports-'));
+  const store = new Store(join(home, 'state.db'));
+  const saved = process.env.ORCHEZ_PORT;
+  try {
+    const engine = () => new Engine({ store, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), home, renderer: null, suiteRunner: null });
+    delete process.env.ORCHEZ_PORT;
+    assert.ok(engine().closedPorts().includes(4317));
+    process.env.ORCHEZ_PORT = '5123';
+    assert.ok(engine().closedPorts().includes(5123));
+    // A daemon on this home, alive (this process stands in for it), announced its ports.
+    writeServedPorts(home, [6001, 6002]);
+    assert.ok([6001, 6002].every((p) => engine().closedPorts().includes(p)));
+    // One that has died: its ports are free again for the tests' own servers.
+    writeFileSync(join(home, 'ports.json'), JSON.stringify({ pid: 999_999_9, ports: [6003] }));
+    assert.ok(!engine().closedPorts().includes(6003));
+    // A broken file changes nothing.
+    writeFileSync(join(home, 'ports.json'), 'nonsense');
+    assert.ok(engine().closedPorts().includes(5123));
+  } finally {
+    if (saved === undefined) delete process.env.ORCHEZ_PORT;
+    else process.env.ORCHEZ_PORT = saved;
+    store.close();
+    rmSync(home, { recursive: true, force: true });
   }
 });
 

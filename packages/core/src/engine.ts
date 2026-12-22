@@ -15,6 +15,7 @@ import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { devToolsPorts } from './chrome.ts';
+import { configuredDaemonPort, servedPorts } from './ports.ts';
 import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, judgeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
@@ -385,9 +386,13 @@ export class Engine {
     this.baselines.set(runId, { ac, done });
   }
 
-  /** The ports Orchez's test runs may not connect to right now: the daemon's, its page servers', live Chromes' DevTools. */
+  /**
+   * The ports Orchez's test runs may not connect to right now: the daemon's, its page servers',
+   * live Chromes' DevTools. An engine without a daemon of its own (the CLI's) still closes the
+   * daemon's usual port and whatever a daemon on this home announced: one may be running.
+   */
   closedPorts(): number[] {
-    return [...new Set([...this.protectedPorts(), ...devToolsPorts()])].filter((p) => p > 0);
+    return [...new Set([...this.protectedPorts(), configuredDaemonPort(), ...servedPorts(this.home), ...devToolsPorts()])].filter((p) => p > 0);
   }
 
   /** Resolves once the run's baseline test run (if any) has ended. */
