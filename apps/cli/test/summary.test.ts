@@ -102,7 +102,7 @@ test('the summary ticks off the acceptance criteria, names the prepared toolchai
     const tree = t.store.eventsOfType(run.id, 'run.status').filter((e) => e.data.status === 'done').at(-1)!.data.tree;
     t.store.addEvent(run.id, 'hygiene.checked', { tree, findings: [{ kind: 'unused-import', file: 'a.py', line: 1, text: 'a.py:1 imports `sys` but never uses it.' }] });
     const out = new Sink();
-    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
     assert.match(out.data, /Done when\n {2}✓ A1 {2}Arguments show their help text · met, .+: cli --help lists it\n {2}! A2 {2}A deprecated argument without help still shows \(DEPRECATED\) · not met, .+: no row without help\n {2}○ A3 {2}The docs say arguments can have help · no check confirmed it/);
     assert.match(out.data, /Tools {2}Python 3\.8–3\.10 with the project's dependencies and pytest; mypy\n {10}Python 3\.14 couldn’t be installed: offline/);
     assert.match(out.data, /a\.py:1 imports `sys` but never uses it\. · Orchez, from the diff/);
@@ -127,7 +127,7 @@ test('info notes are folded into one line (shown with --verbose); blocking ones 
     t.store.updateRun(run.id, { tested: true, notes: 0 });
     const summary = (verbose = false) => {
       const out = new Sink();
-      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null, verbose });
+      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null, verbose });
       return out.data;
     };
     const quiet = summary();
@@ -137,10 +137,10 @@ test('info notes are folded into one line (shown with --verbose); blocking ones 
     assert.match(loud, /For information\n {2}○ T1 {2}I did not build the docs \(no Sphinx here\)\. · .+, while approving\n {2}○ T1 {2}mypy has one error outside the change\./);
     // The command the hint names shows them: `log --verbose` of a finished run ends with the summary.
     const logged = new Sink();
-    await followLog({ ui: createUi({ stdout: logged, stderr: new Sink(), env: {} }), engine: t.engine }, run.id, { verbose: true, json: false, follow: false });
+    await followLog({ ui: createUi({ stdout: logged, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, run.id, { verbose: true, json: false, follow: false });
     assert.match(logged.data, /For information\n {2}○ T1 {2}I did not build the docs/);
     const plain = new Sink();
-    await followLog({ ui: createUi({ stdout: plain, stderr: new Sink(), env: {} }), engine: t.engine }, run.id, { verbose: false, json: false, follow: false });
+    await followLog({ ui: createUi({ stdout: plain, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, run.id, { verbose: false, json: false, follow: false });
     assert.doesNotMatch(plain.data, /For information|notes for information/, 'a plain log is just the feed, as before');
 
     // A blocking concern is amber, listed first, and says it blocks.

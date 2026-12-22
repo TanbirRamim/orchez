@@ -768,7 +768,7 @@ test('proofState: tests that can only error on the starting code prove nothing',
   assert.equal(proofState({ ...base, counts: { passed: 3, failed: 0, errors: 0, skipped: 0 } }), 'unproven');
 });
 
-test('proven tests: a test that only fails on an older Python is tried on the oldest one Orchez prepared, and a file that can’t be collected doesn’t hide the rest', async () => {
+test('proven tests: a test that only fails on an older Python is tried on the oldest one Orchez prepared, and a file that can’t be collected doesn’t hide the rest', { skip: process.platform === 'win32' && 'proof runs in the macOS suite sandbox, and toolchains are off on Windows' }, async () => {
   const seen: { command: string; allowRead: string[] }[] = [];
   const runner: SuiteRunner = {
     async run(req) {
