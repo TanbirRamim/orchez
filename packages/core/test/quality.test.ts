@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClaudeCliProvider, Engine, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { ClaudeCliProvider, Engine, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
@@ -71,7 +71,7 @@ test('the planner is asked for acceptance criteria from the job’s wording, and
   };
   const { plan } = normalizePlan(raw, 'goal');
   assert.equal(plan.acceptance!.length, MAX_CRITERIA);
-  assert.deepEqual(plan.acceptance!.slice(0, 2), ['Arguments show their help text', 'A deprecated argument without help still shows (DEPRECATED)']);
+  assert.deepEqual(plan.acceptance!.slice(0, 2), [{ text: 'Arguments show their help text' }, { text: 'A deprecated argument without help still shows (DEPRECATED)' }]);
   assert.equal(normalizePlan({ ...raw, acceptance: undefined }, 'goal').plan.acceptance, undefined);
 });
 
@@ -128,7 +128,10 @@ class Scripted implements Provider {
           { title: 'Add help to arguments', description: 'src/app.py', assignee: 'maker', reviewer: 'checker' },
           { title: 'Final check', description: 'Check the job.', assignee: 'checker', reviewer: null, dependsOn: [1], check: true },
         ],
-        acceptance: ['Arguments show their help text', 'A deprecated argument without help still shows (DEPRECATED)'],
+        acceptance: [
+          { text: 'Arguments show their help text', check: 'run cli --help' },
+          { text: 'A deprecated argument without help still shows (DEPRECATED)', reference: 'Options show (DEPRECATED) even without help', check: 'compare a deprecated option and argument without help side by side' },
+        ],
       };
       return { text: JSON.stringify(plan) };
     }
@@ -176,8 +179,8 @@ test('acceptance: every turn sees the criteria; the final check is not skipped w
   try {
     const run = await t.engine.createRun({ task: 'Add help to arguments, the same way as for options', providerId: 'scripted', project: p.dir });
     assert.deepEqual(run.acceptance, [
-      { id: 'A1', text: 'Arguments show their help text' },
-      { id: 'A2', text: 'A deprecated argument without help still shows (DEPRECATED)' },
+      { id: 'A1', text: 'Arguments show their help text', check: 'run cli --help' },
+      { id: 'A2', text: 'A deprecated argument without help still shows (DEPRECATED)', reference: 'Options show (DEPRECATED) even without help', check: 'compare a deprecated option and argument without help side by side' },
     ]);
     assert.match(agent.requests[0].prompt, /"the same way as"/);
     assert.match(agent.requests[0].prompt, /"acceptance": \[/);
@@ -187,7 +190,7 @@ test('acceptance: every turn sees the criteria; the final check is not skipped w
     assert.equal(done.status, 'done', done.statusNote ?? '');
 
     const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
-    assert.match(make.prompt, /## Acceptance criteria for the whole job\n- A1: Arguments show their help text\n- A2: A deprecated/);
+    assert.match(make.prompt, /## Acceptance criteria for the whole job\n- A1: Arguments show their help text\n {2}Check: run cli --help\n- A2: A deprecated/);
     assert.match(make.prompt, /add a test for each one your change makes true/);
     assert.doesNotMatch(make.system, /"acceptance": \[\{"id"/, 'makers are not asked to tick');
     const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
@@ -209,7 +212,7 @@ test('acceptance: every turn sees the criteria; the final check is not skipped w
       report.notes.filter((n) => n.kind === 'acceptance').map((n) => n.text),
       ['A2 is not met: A deprecated argument without help still shows (DEPRECATED) (a deprecated argument without help shows no row)'],
     );
-    assert.equal(done.notes, report.notes.length);
+    assert.equal(done.notes, amberNotes(report.notes).length);
     assert.ok(done.notes! >= 1, 'Done, with notes');
   } finally {
     await t.cleanup();
@@ -498,7 +501,8 @@ test('diffHygiene: imports the change left unused or split, and files still on t
       ],
     );
     const brief = secondLookBriefing(found, 'review');
-    assert.match(brief, /Ask for each of these to be fixed/);
+    assert.match(brief, /Ask for each of these to be fixed, unless changing it would break something or the job rules it out/);
+    assert.match(brief, /A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes\./);
     assert.match(brief, /a sentence in the docs, README, docstrings or comments that the change makes false/);
     assert.match(secondLookBriefing([], 'check'), /found no unused or doubled imports/);
     // An import a later one replaces before any use is dead too (the change removed its only use).

@@ -16,7 +16,7 @@ import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { devToolsPorts } from './chrome.ts';
 import { configuredDaemonPort, servedPorts } from './ports.ts';
-import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
+import { amberNotes, doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import { diffHygiene } from './hygiene.ts';
@@ -288,6 +288,7 @@ export class Engine {
         maxTurns: run.settings.maxTurns,
         abilities: this.abilities(provider, run.settings),
         project: overview,
+        projectDir: run.project ? ws.repo : null,
         model: run.model,
         signal: ac.signal,
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
@@ -536,7 +537,7 @@ export class Engine {
       ids.push(task.id);
       this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee }, { taskId: task.id });
     }
-    this.store.updateRun(runId, { acceptance: (plan.acceptance ?? []).map((text, i) => ({ id: `A${i + 1}`, text })) });
+    this.store.updateRun(runId, { acceptance: (plan.acceptance ?? []).map((c, i) => ({ id: `A${i + 1}`, ...c })) });
     await this.syncTeamFolder(runId, 'Team proposed by the planner');
   }
 
@@ -1119,8 +1120,8 @@ export class Engine {
             }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
-            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: report.notes.length });
-            this.emit(runId, 'run.status', { status: 'done', tested: report.tested, notes: report.notes.length, tree });
+            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: amberNotes(report.notes).length });
+            this.emit(runId, 'run.status', { status: 'done', tested: report.tested, notes: amberNotes(report.notes).length, tree });
             break;
           }
         } else {

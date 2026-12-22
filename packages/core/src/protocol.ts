@@ -1,5 +1,6 @@
 import type { Agent, Criterion, Message, Task } from './types.ts';
 import type { ProviderKind } from './providers/types.ts';
+import { parseApproach, type ApproachRecord } from './approach.ts';
 
 /**
  * The coordination protocol: how an agent learns what to do on a turn (the briefing)
@@ -47,11 +48,26 @@ export interface TurnReport {
    * What a check that passes still wants the person to know before they merge: a change in
    * behaviour, an edge case that still fails, something it couldn't confirm. Empty when none.
    */
-  concerns: string[];
+  concerns: Concern[];
+  /** How a maker weighed the job's suggested approach against others. Null when it didn't say. */
+  approach: ApproachRecord | null;
   /** A check's ticks of the job's acceptance criteria, each with what it ran or saw. Empty when none. */
   acceptance: AcceptanceTick[];
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
+}
+
+/**
+ * How much a note matters. `blocking`: the change is wrong or incomplete for the job.
+ * `worth-a-look`: it works, but something deserves the person's eye (a change in behaviour, an
+ * edge case that still fails, something nobody could confirm). `info`: context that doesn't
+ * question the change. Only the first two make a finished run amber.
+ */
+export type NoteLevel = 'blocking' | 'worth-a-look' | 'info';
+
+export interface Concern {
+  text: string;
+  level: NoteLevel;
 }
 
 /** A check's verdict on one acceptance criterion. Met without evidence doesn't count as met. */
@@ -125,7 +141,8 @@ export function protocolInstructions(
                 '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
               ]
             : []),
-          '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
+          '- concerns: when the work passes but something is still worth the person\'s attention, list each as one short sentence with a level: "concerns": [{"text": "...", "level": "blocking" | "worth-a-look" | "info"}]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
+          '  "blocking": the change is wrong or incomplete for the job, so it shouldn\'t be merged as it is (on a review, ask for changes instead). "worth-a-look": it works, but there is a change in behaviour, a trade-off, an edge case that still fails, or something about the change you could not confirm. "info": context that doesn\'t question the change: something that is the same on the starting code or lies outside the change, or a tool that isn\'t available here (a docs build). When unsure, pick the higher level.',
         ]
       : []),
     '- Be honest. Never claim something works if you did not check it.',
@@ -165,6 +182,8 @@ export function buildBriefing(input: {
   acceptance?: Criterion[];
   /** For a review or check of code: Orchez's maintainability look at the change (hygiene.ts). */
   secondLook?: string | null;
+  /** When the job suggests how to do it: weigh that approach (approach.ts). */
+  approach?: string | null;
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -213,6 +232,7 @@ export function buildBriefing(input: {
       'They come from merging the latest shared work. Resolve them first, keeping both sides\' intent. Work with markers left in is never merged.',
     );
   }
+  if (input.approach) out.push('', input.approach);
   if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make'));
   out.push('', '## Board', boardTable(tasks, agents));
   // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
@@ -242,16 +262,32 @@ export function buildBriefing(input: {
 
 /** The job's acceptance criteria, and what this turn does with them. */
 export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check'): string {
-  const lines = ['## Acceptance criteria for the whole job', ...criteria.map((c) => `- ${c.id}: ${c.text}`)];
+  const lines = ['## Acceptance criteria for the whole job'];
+  for (const c of criteria) {
+    lines.push(`- ${c.id}: ${c.text}`);
+    if (c.reference) lines.push(`  Reference today: ${c.reference}`);
+    if (c.check) lines.push(`  Check: ${c.check}`);
+  }
+  const parity = criteria.some((c) => c.reference);
   if (role === 'make') {
     lines.push('Your work counts as done only when the criteria your task covers are met. A check will try each one, so test them yourself first, and add a test for each one your change makes true.');
+    if (parity) {
+      lines.push(
+        'Before you build, read the code of each reference above and confirm what it does today in each case. Where a criterion says less than the reference does (or says it wrong), follow the reference, test that case too, and tell your reviewer in a message.',
+      );
+    }
   } else if (role === 'review') {
     lines.push(
-      'Try each criterion this task covers, by running it where you can, and tick it in your report ("acceptance"). Approve only when every criterion this task covers is met; for one that is not, ask for changes and say which criterion fails and how.',
+      'Try each criterion this task covers, by running its check where you can, and tick it in your report ("acceptance"). Approve only when every criterion this task covers is met; for one that is not, ask for changes and say which criterion fails and how.',
     );
   } else {
     lines.push(
       'This is the final check: try every criterion and tick each one in your report ("acceptance"), with what you ran and saw. If one is not met and the fix is small, fix it, test it and tick it; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
+    );
+  }
+  if (role !== 'make' && parity) {
+    lines.push(
+      'For a criterion with a reference: run the new thing and the reference set up the same way, side by side, in every case the reference covers (with and without the optional values), and compare what they show. It is met only when they match, or when the job asks for the difference. If the reference does something the criterion leaves out, that case counts too.',
     );
   }
   return lines.join('\n');
@@ -334,6 +370,7 @@ export function parseReport(text: string): TurnReport {
       verified: null,
       question: null,
       concerns: [],
+      approach: null,
       acceptance: [],
       wellFormed: false,
     };
@@ -385,6 +422,7 @@ export function parseReport(text: string): TurnReport {
     verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified),
     question,
     concerns: parseConcerns(r.concerns ?? r.reservations ?? (r.review as Record<string, unknown> | undefined)?.concerns),
+    approach: parseApproach(r.approach),
     acceptance: parseAcceptance(r.acceptance ?? r.acceptanceCriteria ?? (r.review as Record<string, unknown> | undefined)?.acceptance),
     wellFormed,
   };
@@ -413,13 +451,35 @@ export function parseAcceptance(v: unknown): AcceptanceTick[] {
   return [...out.values()];
 }
 
-function parseConcerns(v: unknown): string[] {
+/** A level as an agent might write it; anything unclear is worth a look, never info. */
+export function noteLevel(v: unknown): NoteLevel {
+  const w = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  if (/^(block|must|high|critical|error|fail)/.test(w)) return 'blocking';
+  if (/^(info|fyi|context|low|minor|note)/.test(w)) return 'info';
+  return 'worth-a-look';
+}
+
+/**
+ * Words that say the change broke or still misses something. An "info" concern with one of
+ * these is read as worth a look: a real problem is never folded away by its own label.
+ */
+const SERIOUS = /\b(regress\w*|breaks?|broke|broken|raises?|NameError|TypeError|AttributeError|ImportError|Traceback|crash\w*|hangs?|data loss|still fails?|no longer|not met|wrong|incorrect)\b/i;
+
+/** Concerns as strings (worth a look) or as `{text, level}`. */
+export function parseConcerns(v: unknown): Concern[] {
   const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
-  return list
-    .map((x) => (typeof x === 'string' ? x : typeof x === 'number' ? String(x) : ''))
-    .map((x) => x.trim().slice(0, 500))
-    .filter(Boolean)
-    .slice(0, 8);
+  const out: Concern[] = [];
+  for (const x of list) {
+    const o = x && typeof x === 'object' ? (x as Record<string, unknown>) : null;
+    const raw = o ? (o.text ?? o.concern ?? o.note ?? o.body) : x;
+    const text = (typeof raw === 'string' ? raw : typeof raw === 'number' ? String(raw) : '').trim().slice(0, 500);
+    if (!text) continue;
+    let level = o ? noteLevel(o.level ?? o.severity ?? o.kind) : 'worth-a-look';
+    if (level === 'info' && SERIOUS.test(text)) level = 'worth-a-look';
+    out.push({ text, level });
+    if (out.length === 8) break;
+  }
+  return out;
 }
 
 /** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */

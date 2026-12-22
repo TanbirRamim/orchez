@@ -1345,7 +1345,7 @@ test('a run whose check passed with a reservation is amber "Done, with notes", a
     assert.equal(store.getRun(run.id)!.status, 'done');
     // The check approved T1 with a reservation.
     const reviewer = store.getAgents(run.id).find((a) => a.id !== store.getTask(run.id, 'T1')!.assignee)!.id;
-    store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.'], acceptance: [{ id: 'A1', met: true, evidence: 'python3 app.py printed hello' }] }, { agentId: reviewer, taskId: 'T1' });
+    store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.', { text: 'I did not build the docs here.', level: 'info' }], acceptance: [{ id: 'A1', met: true, evidence: 'python3 app.py printed hello' }] }, { agentId: reviewer, taskId: 'T1' });
     store.updateRun(run.id, { tested: true, notes: 1, acceptance: [{ id: 'A1', text: 'The greeting says hello' }, { id: 'A2', text: 'The README shows the new greeting' }] });
     store.addEvent(run.id, 'toolchain.ready', { bin: '/c/bin', readPaths: ['/c'], pythons: [{ version: '3.9', packages: true }, { version: '3.10', packages: true }, { version: '3.11', packages: true }], tools: ['mypy'], srcLayout: false, notes: [], ms: 1 });
 
@@ -1357,6 +1357,11 @@ test('a run whose check passed with a reservation is amber "Done, with notes", a
     // The note is on screen without opening anything.
     const note = await page.eval<{ text: string; shown: boolean }>(`(() => { const p = document.querySelector('.notes .note-text'); return { text: p?.textContent ?? '', shown: !!p?.offsetParent }; })()`);
     assert.deepEqual(note, { text: 'At width 1 a wide character becomes a space.', shown: true });
+    // An info note is folded away under the amber ones, and opens on demand.
+    const info = await page.eval<{ summary: string; open: boolean; shown: boolean }>(`(() => { const d = document.querySelector('.info-notes'); const p = d?.querySelector('.note-text'); return { summary: d?.querySelector('summary')?.textContent ?? '', open: !!d?.open, shown: !!p?.checkVisibility() }; })()`);
+    assert.deepEqual(info, { summary: '1 note for information ', open: false, shown: false });
+    await page.eval(`document.querySelector('.info-notes summary').click()`);
+    assert.deepEqual(await page.eval<{ text: string; shown: boolean }>(`(() => { const p = document.querySelector('.info-notes .note-text'); return { text: p.textContent, shown: p.checkVisibility() }; })()`), { text: 'I did not build the docs here.', shown: true });
     const facts = await page.eval<string>(`document.querySelector('.suite-facts').textContent`);
     assert.match(facts, /Already failing before this run1/);
     // The acceptance checklist: what a check confirmed, and what none did (that makes it amber too).

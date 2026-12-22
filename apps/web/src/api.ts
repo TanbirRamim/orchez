@@ -102,9 +102,14 @@ export interface CheckedTask {
   coveredBy?: string;
 }
 
-/** Something to read before relying on the result: a check's reservation, flaky or new test failures. */
+/**
+ * Something to read before relying on the result: a check's reservation, flaky or new test
+ * failures. Blocking and worth-a-look notes make the result amber; info notes are folded away.
+ * Older daemons send no level: treat that as worth a look.
+ */
 export interface RunNote {
   kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene' | 'proof';
+  level?: 'blocking' | 'worth-a-look' | 'info';
   taskId?: string;
   by?: string;
   text: string;
@@ -152,7 +157,7 @@ export interface RunCheckReport {
   verified: CheckedTask[];
   notVerified: CheckedTask[];
   requests: { from: string; taskId: string | null; body: string; at: number }[];
-  /** Amber: what to read before relying on the result. */
+  /** What to read before relying on the result: amber unless every one is info. */
   notes: RunNote[];
   /** The project's test suite before the run and on the final code (project runs with a test command). */
   suite: SuiteSummary | null;

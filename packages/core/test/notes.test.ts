@@ -1,0 +1,146 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { amberNotes, doneNote, parseConcerns, runReport } from '../src/index.ts';
+import { setup } from './helpers.ts';
+import { Team, project } from './s0b-helpers.ts';
+
+// Notes by level: only blocking and worth-a-look ones make a run amber. All 9 S0 benchmark runs
+// ended amber, mostly on checks' honest context (no Sphinx, an old mypy error, a pytest warning).
+
+
+test('parseConcerns: plain strings are worth a look; levels are read leniently; a serious "info" is not folded away', () => {
+  assert.deepEqual(
+    parseConcerns([
+      'Arguments subclasses now show under Arguments.',
+      { text: 'I did not build the docs (no Sphinx here).', level: 'info' },
+      { text: 'A deprecated argument without help shows no (DEPRECATED).', level: 'Blocking' },
+      { concern: 'mypy has one error outside the change.', severity: 'FYI' },
+      { text: 'get_type_hints(Progress.__enter__) now raises NameError.', level: 'info' },
+      { text: 'Something odd.', level: 'medium' },
+      { level: 'info' },
+    ]),
+    [
+      { text: 'Arguments subclasses now show under Arguments.', level: 'worth-a-look' },
+      { text: 'I did not build the docs (no Sphinx here).', level: 'info' },
+      { text: 'A deprecated argument without help shows no (DEPRECATED).', level: 'blocking' },
+      { text: 'mypy has one error outside the change.', level: 'info' },
+      { text: 'get_type_hints(Progress.__enter__) now raises NameError.', level: 'worth-a-look' },
+      { text: 'Something odd.', level: 'worth-a-look' },
+    ],
+  );
+});
+
+test('a run whose only notes are info is green, with them folded away; worth-a-look and blocking ones make it amber', async () => {
+  const cases: [Record<string, unknown>, number, RegExp][] = [
+    [{ concerns: [{ text: 'I did not build the docs.', level: 'info' }, { text: 'mypy has one error outside the change.', level: 'info' }] }, 0, /the checks ran the work or opened the page; 2 notes for information\./],
+    [{ concerns: [{ text: 'I did not build the docs.', level: 'info' }, { text: 'An argument subclass may now show twice.', level: 'worth-a-look' }] }, 1, /with 1 note to read before you rely on it \(and 1 for information\)\./],
+    [{ concerns: [{ text: 'The label is missing without help.', level: 'blocking' }] }, 1, /with 1 note to read before you rely on it, 1 of them blocking\./],
+  ];
+  for (const [review, amber, note] of cases) {
+    const agent = new Team(review);
+    const t = setup({ extra: [agent] });
+    const p = await project();
+    try {
+      const run = await t.engine.createRun({ task: 'Make the app greet with hello.', providerId: 'team', project: p.dir });
+      await t.engine.start(run.id);
+      await t.engine.waitForLoop(run.id);
+      const done = t.store.getRun(run.id)!;
+      const report = runReport(t.store, run.id);
+      assert.equal(done.notes, amber, JSON.stringify(report.notes));
+      assert.equal(amberNotes(report.notes).length, amber);
+      assert.match(done.statusNote ?? '', note);
+    } finally {
+      await t.cleanup();
+      p.done();
+    }
+  }
+});
+
+test('never folded away: an unmet criterion is blocking, an unconfirmed one and a test that can’t fail are worth a look, and an info concern naming an open criterion is too', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    t.store.updateRun(run.id, {
+      acceptance: [
+        { id: 'A1', text: 'Arguments show help' },
+        { id: 'A2', text: 'A deprecated argument without help shows (DEPRECATED)' },
+        { id: 'A3', text: 'The docs say so' },
+      ],
+    });
+    const reviewer = t.store.getAgents(run.id).find((a) => a.id !== t.store.getTask(run.id, 'T1')!.assignee)!.id;
+    t.store.addEvent(
+      run.id,
+      'turn.end',
+      {
+        kind: 'review',
+        status: 'done',
+        verdict: 'approve',
+        summary: 'ok',
+        verified: { method: 'executed', how: 'ran it', stated: true },
+        acceptance: [
+          { id: 'A1', met: true, evidence: 'saw it' },
+          { id: 'A2', met: false, evidence: 'no row without help' },
+        ],
+        concerns: [
+          { text: 'A3 could not be checked: the docs were not built.', level: 'info' },
+          { text: 'pytest prints a deprecation warning on 3.14.', level: 'info' },
+        ],
+      },
+      { agentId: reviewer, taskId: 'T1' },
+    );
+    // The new tests pass on the starting code too: they can't tell the change from no change.
+    t.store.addEvent(run.id, 'tests.proof', { files: ['tests/test_help.py'], commit: 'c', counts: { passed: 2, failed: 0, errors: 0, skipped: 0 }, failing: [], ms: 1, at: 1 }, { taskId: 'T1' });
+    const report = runReport(t.store, run.id);
+    const level = (re: RegExp) => report.notes.find((n) => re.test(n.text))?.level;
+    assert.equal(level(/^A2 is not met/), 'blocking');
+    assert.equal(level(/^No check confirmed A3/), 'worth-a-look');
+    assert.equal(level(/^A3 could not be checked/), 'worth-a-look', 'an info concern about an open criterion is not folded away');
+    assert.equal(level(/deprecation warning/), 'info');
+    assert.equal(report.notes.find((n) => n.kind === 'proof')?.level, 'worth-a-look', 'a test that can\'t fail is never folded away');
+    // Blocking first.
+    assert.equal(amberNotes(report.notes)[0].level, 'blocking');
+    assert.match(doneNote({ ...report, tested: true }), /1 of them blocking \(and 1 for information\)/);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('an older run’s plain-string concerns still count as worth a look', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const reviewer = t.store.getAgents(run.id).find((a) => a.id !== t.store.getTask(run.id, 'T1')!.assignee)!.id;
+    t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'ran', stated: true }, concerns: ['At width 1 a wide character becomes a space.'] }, { agentId: reviewer, taskId: 'T1' });
+    const report = runReport(t.store, run.id);
+    assert.deepEqual(report.notes.filter((n) => n.kind === 'concern').map((n) => n.level), ['worth-a-look']);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('new test failures are blocking unless every one is a test Orchez saw flake', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    t.store.updateRun(run.id, { project: { root: '/p', name: 'p', subdir: null, base: 'abc1234def', branch: 'main', testCommand: 'python3 -m pytest', envs: [], submodules: [], handback: null } });
+    const rec = (tree: string, failing: string[]) => ({ command: 'python3 -m pytest', tree, commit: 'c', by: 'orchez', taskId: null, outcome: failing.length ? 'failed' : 'passed', counts: { passed: 9, failed: failing.length, errors: 0, skipped: 0 }, failing, complete: true, at: Date.now() });
+    t.store.addEvent(run.id, 'suite.baseline', rec('t0', []));
+    t.store.addEvent(run.id, 'suite.run', rec('t1', ['tests/test_pager.py::test_a']));
+    const level = () => runReport(t.store, run.id, { finalTree: 't1' }).notes.find((n) => n.kind === 'new-failures')?.level;
+    assert.equal(level(), 'blocking');
+    // The same code passed on another run: the failure is flaky, still worth a look.
+    t.store.addEvent(run.id, 'suite.run', rec('t1', []));
+    t.store.addEvent(run.id, 'suite.run', rec('t1', ['tests/test_pager.py::test_a']));
+    const notes = runReport(t.store, run.id, { finalTree: 't1' }).notes;
+    assert.equal(notes.find((n) => n.kind === 'new-failures')?.level, 'worth-a-look');
+    assert.equal(notes.find((n) => n.kind === 'flaky')?.level, 'worth-a-look');
+  } finally {
+    await t.cleanup();
+  }
+});

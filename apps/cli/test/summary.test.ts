@@ -111,3 +111,39 @@ test('the summary ticks off the acceptance criteria, names the prepared toolchai
     await t.cleanup();
   }
 });
+
+test('info notes are folded into one line (shown with --verbose); blocking ones say so; a run with only info notes is not amber', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const reviewer = t.store.getAgents(run.id).find((a) => a.id !== t.store.getTask(run.id, 'T1')!.assignee)!.id;
+    const concerns = [
+      { text: 'I did not build the docs (no Sphinx here).', level: 'info' },
+      { text: 'mypy has one error outside the change.', level: 'info' },
+    ];
+    t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns }, { agentId: reviewer, taskId: 'T1' });
+    t.store.updateRun(run.id, { tested: true, notes: 0 });
+    const summary = (verbose = false) => {
+      const out = new Sink();
+      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null, verbose });
+      return out.data;
+    };
+    const quiet = summary();
+    assert.doesNotMatch(quiet, /Done, with notes|\nNotes\n|I did not build the docs/);
+    assert.match(quiet, new RegExp(`○ 2 notes for information, folded away: \`orchez log ${run.id} --verbose\` shows them`));
+    const loud = summary(true);
+    assert.match(loud, /For information\n {2}○ T1 {2}I did not build the docs \(no Sphinx here\)\. · .+, while approving\n {2}○ T1 {2}mypy has one error outside the change\./);
+
+    // A blocking concern is amber, listed first, and says it blocks.
+    t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: [...concerns, { text: 'An edge case still fails.', level: 'worth-a-look' }, { text: 'The label is missing without help.', level: 'blocking' }] }, { agentId: reviewer, taskId: 'T1' });
+    t.store.updateRun(run.id, { notes: 2 });
+    const amber = summary();
+    assert.match(amber, /! Done, with notes/);
+    assert.match(amber, /Notes\n {2}! T1 {2}Blocking: The label is missing without help\. · .+\n {2}! T1 {2}An edge case still fails\./);
+    assert.match(amber, /○ 2 notes for information, folded away/);
+  } finally {
+    await t.cleanup();
+  }
+});

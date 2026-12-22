@@ -1,0 +1,174 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ClaudeCliProvider, PLANNER_READ_STEPS, acceptanceBriefing, lintCriteria, normalizePlan, parityWording, planTeam } from '../src/index.ts';
+import { GOOD_CRITERIA, PlannerScript, Q1, Q2, Q4, S0_CRITERIA, planWith } from './s0b-helpers.ts';
+
+// Acceptance criteria that name the reference and compare against it. In the S0 benchmark every
+// Q1 run wrote "a deprecated argument with help is still marked", the opposite of what options
+// do without help, and the checklist ticked it (benchmark/quality-after-s0/RESULTS.md).
+
+
+test('parity wording: the Q1 issue asks to match options; Q2 and Q4 do not', () => {
+  assert.match(parityWording(Q1)!, /in the same way that there is for options/);
+  assert.equal(parityWording(Q2), null);
+  assert.equal(parityWording(Q4), null);
+  assert.match(parityWording('Make `--name` work just like `--title` does.')!, /just like/);
+  // "Unlike" is not "like".
+  assert.equal(parityWording('Unlike regular parameters it is added automatically.'), null);
+});
+
+test('criteria are objects with a reference and a check; plain strings still work', () => {
+  const { plan } = normalizePlan(
+    {
+      agents: [{ id: 'maker', name: 'Maker' }, { id: 'checker', name: 'Checker' }],
+      tasks: [{ title: 'Do it', assignee: 'maker', reviewer: 'checker' }],
+      acceptance: [
+        'Arguments show their help text',
+        {
+          text: '  A deprecated argument shows (DEPRECATED) in its help row, with or without help text ',
+          reference: 'Option.get_help_extra in src/click/core.py adds "deprecated" even when help is None',
+          check: 'Declare a deprecated option and a deprecated argument, both without help; compare their rows side by side',
+        },
+        { criterion: 'The docs say arguments take help', how: 'read docs/arguments.md' },
+        { text: '' },
+      ],
+    },
+    'goal',
+  );
+  assert.deepEqual(plan.acceptance, [
+    { text: 'Arguments show their help text' },
+    {
+      text: 'A deprecated argument shows (DEPRECATED) in its help row, with or without help text',
+      reference: 'Option.get_help_extra in src/click/core.py adds "deprecated" even when help is None',
+      check: 'Declare a deprecated option and a deprecated argument, both without help; compare their rows side by side',
+    },
+    { text: 'The docs say arguments take help', check: 'read docs/arguments.md' },
+  ]);
+});
+
+test('the criteria self-check catches what the Q1 runs got wrong', () => {
+  // What every S0 Q1 run wrote: true, ticked, and the wrong way round.
+  const s0 = [{ text: 'A deprecated argument with help text is still clearly marked as deprecated.', check: 'run --help on a deprecated argument with help' }];
+  const findings = lintCriteria(Q1, s0);
+  assert.ok(findings.some((f) => /asks for parity \("We are now open to a PR for adding a help kwarg to arguments in the same way that there is for options/.test(f)), findings.join('\n'));
+
+  // With the reference read from the code, the narrow wording is caught on its own.
+  const narrow = [
+    {
+      text: 'A deprecated argument with help text is still clearly marked as deprecated.',
+      reference: 'An option marked deprecated shows "(DEPRECATED)" in its help row even with no help text (Option.get_help_extra)',
+      check: 'Declare a deprecated option and argument the same way and compare both help rows',
+    },
+  ];
+  assert.deepEqual(lintCriteria(Q1, narrow), [
+    'A1 covers fewer cases than its reference: the reference also covers the case without it ("An option marked deprecated shows "(DEPRECATED)" in its help row even with no help text (Option.get_help_extra)"). Take over every case.',
+  ]);
+
+  // The right way round passes.
+  const right = [{ ...narrow[0], text: 'A deprecated argument shows (DEPRECATED) in its help row, with or without help text, as an option does.' }];
+  assert.deepEqual(lintCriteria(Q1, right), []);
+
+  // A reference whose check doesn't compare, and a criterion nobody could try.
+  assert.deepEqual(lintCriteria('Fix the crash.', [{ text: 'It works', reference: 'Option dedents help (Option.__init__)', check: 'run the cli' }, { text: 'Nothing else breaks' }]), [
+    'A1 names a reference, but its "check" doesn\'t compare the new behaviour with the reference\'s.',
+    'A2 has no "check": say how to try it and what it must show.',
+  ]);
+  // No criteria at all is not sent back (planners without them, the demo).
+  assert.deepEqual(lintCriteria(Q1, []), []);
+});
+
+test('a planner that can read opens the project read-only, and its prompt asks for references read from the code', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'oz-plan-read-'));
+  try {
+    const p = new PlannerScript([planWith(GOOD_CRITERIA)]);
+    const res = await planTeam(p, Q1, { project: 'Python project: click', projectDir: dir });
+    assert.equal(p.requests.length, 1);
+    const req = p.requests[0];
+    assert.equal(req.readOnly, true);
+    assert.equal(req.textOnly, undefined);
+    assert.equal(req.cwd, dir);
+    assert.equal(req.maxSteps, PLANNER_READ_STEPS);
+    assert.match(req.prompt, /You can open the project's files yourself \(Read, Grep, Glob\)/);
+    assert.match(req.prompt, /Give each of these a "reference": what the reference does today in exactly that case, and where \(file and function\)/);
+    assert.match(req.prompt, /runs both side by side and compares what they show/);
+    assert.match(req.prompt, /Write a parity criterion in the reference's direction/);
+    assert.match(req.prompt, /Does each "reference" say what the code does today \(you read it\)/);
+    assert.deepEqual(res.plan.acceptance, GOOD_CRITERIA);
+    assert.deepEqual(res.warnings.filter((w) => w.startsWith('Acceptance criteria')), []);
+
+    // A chat provider, or a run without a project, plans text-only and says it couldn't read.
+    const chat = new PlannerScript([planWith(GOOD_CRITERIA)]);
+    chat.kind = 'chat';
+    await planTeam(chat, Q1, { project: 'Python project: click', projectDir: dir });
+    assert.equal(chat.requests[0].textOnly, true);
+    assert.equal(chat.requests[0].readOnly, undefined);
+    assert.match(chat.requests[0].prompt, /\(not read: the maker confirms it first\)/);
+    const noProject = new PlannerScript([planWith(GOOD_CRITERIA)]);
+    await planTeam(noProject, 'make a page the same way as the home page', {});
+    assert.equal(noProject.requests[0].textOnly, true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('criteria that fail the self-check go back to the planner once, with its own answer and the findings', async () => {
+  const p = new PlannerScript([planWith(S0_CRITERIA), planWith(GOOD_CRITERIA)]);
+  const res = await planTeam(p, Q1, { project: 'click' });
+  assert.equal(p.requests.length, 2);
+  assert.match(p.requests[1].prompt, /Your previous answer:\n\{"title":"Help for arguments"/);
+  assert.match(p.requests[1].prompt, /Its acceptance criteria need another pass:\n- The job asks for parity/);
+  assert.match(p.requests[1].prompt, /- A2 has no "check"/);
+  assert.deepEqual(res.plan.acceptance, GOOD_CRITERIA);
+  assert.deepEqual(res.warnings.filter((w) => w.startsWith('Acceptance criteria')), []);
+  assert.equal(res.usage?.costUsd, 0.02, 'both calls are counted');
+});
+
+test('failure paths: criteria still weak after the retry are kept with warnings; an unreadable retry keeps the first plan', async () => {
+  const twice = new PlannerScript([planWith(S0_CRITERIA)]);
+  const weak = await planTeam(twice, Q1, { project: 'click' });
+  assert.equal(twice.requests.length, 2, 'only one retry');
+  assert.equal(weak.fallback, false);
+  assert.deepEqual(weak.plan.acceptance, S0_CRITERIA.map((text) => ({ text })));
+  assert.ok(weak.warnings.some((w) => w.startsWith('Acceptance criteria: The job asks for parity')));
+
+  const garbled = new PlannerScript([planWith(S0_CRITERIA), 'Sorry, here is my thinking but no JSON']);
+  const kept = await planTeam(garbled, Q1, { project: 'click' });
+  assert.equal(kept.fallback, false, 'not the generic two-person team');
+  assert.equal(kept.plan.title, 'Help for arguments');
+  assert.ok(kept.warnings.some((w) => w.startsWith('Acceptance criteria:')));
+});
+
+test('Claude Code plans with read-only tools: no Write, Edit or Bash, and no accepted edits', () => {
+  const args = new ClaudeCliProvider('claude').buildArgs({ system: 's', prompt: 'p', readOnly: true, cwd: '/tmp/x', maxSteps: 30 });
+  const tools = args[args.indexOf('--tools') + 1];
+  assert.equal(tools, 'Read,Glob,Grep');
+  assert.ok(args.includes('--restricted'));
+  assert.ok(!args.includes('acceptEdits'));
+  assert.ok(!args.includes('--allowedTools'));
+  assert.equal(args[args.indexOf('--max-turns') + 1], '30');
+  // textOnly still wins: no tools at all.
+  const text = new ClaudeCliProvider('claude').buildArgs({ system: 's', prompt: 'p', readOnly: true, textOnly: true });
+  assert.equal(text[text.indexOf('--tools') + 1], '');
+});
+
+test('briefings show each reference and check; makers confirm the reference in the code, checks compare side by side', () => {
+  const criteria = [
+    { id: 'A1', text: 'Arguments show help', check: 'run --help' },
+    { id: 'A2', ...GOOD_CRITERIA[1] },
+  ];
+  const make = acceptanceBriefing(criteria, 'make');
+  assert.match(make, /- A2: A deprecated argument shows \(DEPRECATED\).*\n {2}Reference today: Option\.get_help_extra .*\n {2}Check: declare a deprecated option/);
+  assert.match(make, /read the code of each reference above and confirm what it does today in each case/);
+  for (const role of ['review', 'check'] as const) {
+    const b = acceptanceBriefing(criteria, role);
+    assert.match(b, /run the new thing and the reference set up the same way, side by side, in every case the reference covers \(with and without the optional values\)/);
+    assert.doesNotMatch(b, /confirm what it does today/);
+  }
+  // Without a reference there is nothing to compare: the briefing stays as it was.
+  const plain = acceptanceBriefing([{ id: 'A1', text: 'Arguments show help' }], 'review');
+  assert.doesNotMatch(plain, /Reference today|side by side/);
+});
+

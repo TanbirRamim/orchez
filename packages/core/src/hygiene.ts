@@ -262,7 +262,11 @@ export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 
   const lines = ['## A second look at maintainability'];
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
-    lines.push(role === 'review' ? 'Ask for each of these to be fixed, unless it is intended (then say why in "concerns").' : 'Fix each of these, unless it is intended (then say why in "concerns").');
+    lines.push(
+      role === 'review' ? 'Ask for each of these to be fixed, unless changing it would break something or the job rules it out (then say why in "concerns").' : 'Fix each of these, unless changing it would break something or the job rules it out (then say why in "concerns").',
+      // S0-Q4-r1 kept an example on the removed import as "outside rich/"; the blind review counted it.
+      'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
+    );
   } else {
     lines.push('Orchez found no unused or doubled imports and no file still on a pattern the change removed.');
   }

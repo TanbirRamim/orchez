@@ -71,6 +71,7 @@ export class ClaudeCliProvider implements Provider {
   label = 'Claude Code (your subscription)';
   kind = 'agentic' as const;
   readonly takesPath = true;
+  readonly readsForPlanning = true;
   billing = 'subscription-cli' as const;
   defaultModel: string | null = null; // whatever the user's Claude Code defaults to
 
@@ -129,6 +130,9 @@ export class ClaudeCliProvider implements Provider {
     ];
     if (req.textOnly) {
       args.push('--tools', '', '--max-turns', '2');
+    } else if (req.readOnly) {
+      // Reading only: no Write or Edit, no Bash, and no permission to accept edits.
+      args.push('--restricted', '--tools', 'Read,Glob,Grep', '--max-turns', String(req.maxSteps ?? 20));
     } else {
       const sandboxed = this.sandboxed(req);
       const tools = ['Read', 'Write', 'Edit', 'Glob', 'Grep'];

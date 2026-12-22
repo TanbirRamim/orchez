@@ -22,6 +22,7 @@ import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
 import { toolchainRules } from './toolchains.ts';
 import { diffHygiene, secondLookBriefing } from './hygiene.ts';
 import { proofBriefing, proveTests, provesWithPytest, type TestProof } from './proof.ts';
+import { approachBriefing, suggestedApproach, type ApproachRecord } from './approach.ts';
 
 /** A turn waits at most this long for Orchez's toolchains, then runs with what is there. */
 export const TOOLCHAIN_WAIT_MS = 10 * 60_000;
@@ -288,6 +289,15 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       const latest = [...new Map(proofs.map((e) => [e.taskId, e.data as unknown as TestProof])).values()];
       if (latest.length) secondLook = [...latest.map(proofBriefing), secondLook].join('\n\n');
     }
+    // When the job says how to do it, makers weigh that against other options and reviews probe
+    // the side effects of the one picked (approach.ts).
+    const suggestion = run.project ? suggestedApproach(run.task) : null;
+    let approach: string | null = null;
+    if (suggestion) {
+      const role = pick.kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make';
+      const records = store.eventsOfType(runId, 'turn.end').filter((e) => e.data.approach && (role === 'check' || e.taskId === task.id));
+      approach = approachBriefing(suggestion, role, (records.at(-1)?.data.approach as ApproachRecord | undefined) ?? null);
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -304,6 +314,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       tests,
       acceptance: run.acceptance,
       secondLook,
+      approach,
     });
     let result;
     try {
@@ -485,6 +496,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         summary: report.summary,
         ms: Date.now() - startedAt,
         usage: result.usage ?? null,
+        ...(report.approach ? { approach: report.approach } : {}),
         ...(claim
           ? {
               verified: {

@@ -10,6 +10,7 @@ import {
   findEntryPage,
   moreTurns,
   runReport,
+  amberNotes,
   countsText,
   openQuestions,
   toJobCard,
@@ -123,7 +124,10 @@ export function printTeam(ctx: Ctx, runId: string) {
     p.line();
     p.line(p.c.bold('Done when'));
     const idW = Math.max(...run.acceptance.map((c) => c.id.length));
-    for (const c of run.acceptance) p.line(`  ${p.c.dim(c.id.padEnd(idW))}  ${wrap(c.text, p.width - 1, idW + 4)}`);
+    for (const c of run.acceptance) {
+      p.line(`  ${p.c.dim(c.id.padEnd(idW))}  ${wrap(c.text, p.width - 1, idW + 4)}`);
+      if (c.reference) p.line(`  ${' '.repeat(idW)}  ${p.c.dim(wrap(`Reference today: ${c.reference}`, p.width - 1, idW + 4))}`);
+    }
   }
 }
 
@@ -270,7 +274,7 @@ export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean;
     off();
   }
   const run = engine.store.getRun(runId)!;
-  printSummary(ctx, run, { elapsedMs: Date.now() - startedAt });
+  printSummary(ctx, run, { elapsedMs: Date.now() - startedAt, verbose: opts.verbose });
   if (interrupts) return 130;
   return run.status === 'done' ? 0 : 1;
 }
@@ -313,7 +317,7 @@ export async function followLog(ctx: Ctx, runId: string, opts: { verbose: boolea
   });
   status.stop();
   const run = store.getRun(runId);
-  if (code === 0 && run && !opts.json) printSummary(ctx, run, { elapsedMs: null });
+  if (code === 0 && run && !opts.json) printSummary(ctx, run, { elapsedMs: null, verbose: opts.verbose });
   return code;
 }
 
@@ -341,7 +345,7 @@ const HEAD: Record<Run['status'], { word: string; mark: (p: Printer) => string }
  *   Result  ~/.orchez/runs/r09a0735eb4/main
  * ```
  */
-export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null }) {
+export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null; verbose?: boolean }) {
   const { ui, engine } = ctx;
   const p = ui.out;
   const report = run.status === 'done' ? runReport(engine.store, run.id) : null;
@@ -389,7 +393,7 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   }
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
-  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null, acceptance: [], toolchain: null });
+  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null, acceptance: [], toolchain: null }, !!opts.verbose);
   if (hb && run.project) {
     p.line();
     p.line(p.c.bold('Review it and merge it yourself'));
@@ -424,7 +428,7 @@ function requestsOf(ctx: Ctx, run: Run) {
 }
 
 /** What was checked and how, what wasn't, and what the team asks of the person. */
-function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
+function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>, verbose = false) {
   const p = ctx.ui.out;
   const agents = ctx.engine.store.getAgents(run.id, { includeRemoved: true });
   const style = agentStyler(p, agents);
@@ -459,15 +463,26 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
       p.line(`  ${mark} ${p.c.dim(a.id.padEnd(aw))}  ${p.tty ? wrap(text, p.width - 1, aw + 6) : text}`);
     }
   }
-  // Unmet criteria are already in the list above.
-  const notes = report.notes.filter((n) => !(n.kind === 'acceptance' && report.acceptance.length));
+  // Unmet criteria are already in the list above. Info notes are folded into one line, unless asked for.
+  const notes = amberNotes(report.notes).filter((n) => !(n.kind === 'acceptance' && report.acceptance.length));
+  const info = report.notes.filter((n) => n.level === 'info');
+  const noteLine = (n: RunNote, mark: string) => {
+    const who = noteSource(n, nm);
+    const text = `${n.level === 'blocking' ? `${p.c.bold('Blocking:')} ` : ''}${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
+    p.line(`  ${mark} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+  };
   if (notes.length) {
     p.line();
     p.line(p.c.bold('Notes'));
-    for (const n of notes) {
-      const who = noteSource(n, nm);
-      const text = `${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
-      p.line(`  ${p.c.yellow(p.sym.warn)} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+    for (const n of notes) noteLine(n, p.c.yellow(p.sym.warn));
+  }
+  if (info.length) {
+    p.line();
+    if (verbose) {
+      p.line(p.c.bold('For information'));
+      for (const n of info) noteLine(n, p.c.dim(p.sym.idle));
+    } else {
+      p.line(p.c.dim(`${p.sym.idle} ${info.length} note${info.length === 1 ? '' : 's'} for information, folded away: \`${ctx.ui.bin} log ${run.id} --verbose\` shows them`));
     }
   }
   if (report.requests.length) {

@@ -240,10 +240,13 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
 function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report: RunCheckReport }) {
   const done = run.status === 'done';
   const acceptance = report.acceptance ?? [];
+  // Info notes don't make the result amber: they are folded away under the amber ones.
+  const all = report.notes ?? [];
+  const amber = [...all.filter((n) => n.level === 'blocking'), ...all.filter((n) => n.level !== 'blocking' && n.level !== 'info')];
   // An unmet criterion shows in the checklist; it still makes the result amber.
-  const amber = report.notes ?? [];
   const notes = acceptance.length ? amber.filter((n) => n.kind !== 'acceptance') : amber;
-  if (!done && !report.verified.length && !report.requests.length && !notes.length) return null;
+  const info = all.filter((n) => n.level === 'info');
+  if (!done && !report.verified.length && !report.requests.length && !notes.length && !info.length) return null;
   const agent = (id: string | null | undefined) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
   const notTested = done && !report.tested;
   const withNotes = done && !notTested && amber.length > 0;
@@ -290,19 +293,16 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
       {notes.length > 0 && (
         <div className="checks-group notes-group">
           <h3 className="checks-title">Notes</h3>
-          <ul className="check-list notes">
-            {notes.map((n, i) => (
-              <li key={i}>
-                <span className="dot amber" aria-hidden />
-                <span className="check-id">{n.taskId ?? ''}</span>
-                <div className="check-body">
-                  <p className="note-text">{n.text}</p>
-                  <span className="check-how">{noteSource(n, agent)}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
+          <NoteList notes={notes} agent={agent} />
         </div>
+      )}
+      {info.length > 0 && (
+        <details className="checks-group notes-group info-notes">
+          <summary className="checks-title">
+            {info.length} note{info.length === 1 ? '' : 's'} for information <ChevronDown size={12} className="chev" aria-hidden />
+          </summary>
+          <NoteList notes={info} agent={agent} />
+        </details>
       )}
       {report.suite && <SuiteLine suite={report.suite} agent={agent} />}
       {report.toolchain && <ToolsLine toolchain={report.toolchain} />}
@@ -326,6 +326,26 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
         </div>
       )}
     </section>
+  );
+}
+
+function NoteList({ notes, agent }: { notes: RunNote[]; agent: (id: string | null | undefined) => Agent | null }) {
+  return (
+    <ul className="check-list notes">
+      {notes.map((n, i) => (
+        <li key={i}>
+          <span className={`dot ${n.level === 'info' ? '' : 'amber'}`} aria-hidden />
+          <span className="check-id">{n.taskId ?? ''}</span>
+          <div className="check-body">
+            <p className="note-text">
+              {n.level === 'blocking' && <strong className="note-level">Blocking: </strong>}
+              {n.text}
+            </p>
+            <span className="check-how">{noteSource(n, agent)}</span>
+          </div>
+        </li>
+      ))}
+    </ul>
   );
 }
 

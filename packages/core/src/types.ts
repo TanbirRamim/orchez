@@ -62,8 +62,9 @@ export interface Run {
    */
   tested: boolean | null;
   /**
-   * For a finished run: how many notes its finish has (a check's reservations, new or flaky test
-   * failures). More than 0 shows as "Done, with notes". Null while the run isn't done.
+   * For a finished run: how many blocking or worth-a-look notes its finish has (a check's
+   * reservations, new or flaky test failures, unmet criteria). More than 0 shows as "Done, with
+   * notes"; info notes don't count. Null while the run isn't done.
    */
   notes: number | null;
   /** The person's own project the run works in, or null for a run that starts from an empty folder. */
@@ -77,9 +78,21 @@ export interface Run {
 }
 
 /** One acceptance criterion: A1, A2… */
-export interface Criterion {
+export interface Criterion extends PlannedCriterion {
   id: string;
+}
+
+/** A criterion as the planner wrote it, before it gets its id. */
+export interface PlannedCriterion {
+  /** What the finished result does, in one sentence. */
   text: string;
+  /**
+   * For a criterion that asks to match something that exists ("the same way as options"): what
+   * that reference does today in exactly this case, and where in the code.
+   */
+  reference?: string;
+  /** One concrete way to try it: the command, input or test, and what it must show. */
+  check?: string;
 }
 
 /** A Python virtual environment or a node_modules folder in the person's project, linked read-only into each agent's folder. */
@@ -266,5 +279,5 @@ export interface TeamPlan {
   agents: AgentBlueprint[];
   tasks: TaskBlueprint[];
   /** Acceptance criteria for the whole job, in the planner's words. */
-  acceptance?: string[];
+  acceptance?: PlannedCriterion[];
 }
