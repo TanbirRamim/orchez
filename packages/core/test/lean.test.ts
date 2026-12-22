@@ -476,7 +476,8 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
   const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
   const run0 = runner.run.bind(runner);
   runner.run = async (req) => {
-    const child = spawn('sleep', ['30'], { detached: true, stdio: 'ignore' });
+    // Node itself rather than sleep(1), so the test process is a real one on Windows too.
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' });
     try {
       req.onSpawn?.(child.pid!);
       const runId = store!.listRuns()[0].id;
@@ -497,8 +498,11 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
     assert.deepEqual(t.store.processes(run.id), [], 'and forgotten once they end');
 
     // One left by an Orchez that died: stopped when the run is picked up again, and the feed says whose it was.
-    // (Not a child of this process, like a real orphan: its parent shell has exited.)
-    const orphan = Number(spawnSync('sh', ['-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], { encoding: 'utf8' }).stdout.trim());
+    // (Not a child of this process, like a real orphan: its parent has exited. Started by Node,
+    // not sh, so on Windows its pid is a Windows one and not Git Bash's own.)
+    const orphan = Number(
+      spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
+    );
     const alive = () => {
       try {
         process.kill(orphan, 0);
