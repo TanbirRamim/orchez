@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync
 import { hostname, tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { Engine, MockProvider, PLANNER_MARKER, writeServedPorts, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
+import { Engine, MockProvider, PLANNER_MARKER, writeServedPorts, clearServedPorts, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
 import type { SuiteRunRequest, SuiteRunResult, SuiteRunner, ToolStep } from '../src/suite.ts';
 
 /**
@@ -627,12 +627,21 @@ test('an engine started without a daemon (the CLI) still closes the daemon’s p
     // A daemon on this home, alive (this process stands in for it), announced its ports.
     writeServedPorts(home, [6001, 6002]);
     assert.ok([6001, 6002].every((p) => engine().closedPorts().includes(p)));
+    // A second daemon on the same home (the desktop app took the next port), alive too: both count,
+    // and the first one stopping doesn't take back the second's.
+    mkdirSync(join(home, 'ports'), { recursive: true });
+    writeFileSync(join(home, 'ports', `${process.ppid}.json`), JSON.stringify({ pid: process.ppid, ports: [6004] }));
+    assert.ok([6001, 6002, 6004].every((p) => engine().closedPorts().includes(p)));
+    clearServedPorts(home);
+    assert.ok(!engine().closedPorts().includes(6001));
+    assert.ok(engine().closedPorts().includes(6004));
     // One that has died: its ports are free again for the tests' own servers.
-    writeFileSync(join(home, 'ports.json'), JSON.stringify({ pid: 999_999_9, ports: [6003] }));
+    writeFileSync(join(home, 'ports', '9999999.json'), JSON.stringify({ pid: 999_999_9, ports: [6003] }));
     assert.ok(!engine().closedPorts().includes(6003));
     // A broken file changes nothing.
-    writeFileSync(join(home, 'ports.json'), 'nonsense');
+    writeFileSync(join(home, 'ports', '1.json'), 'nonsense');
     assert.ok(engine().closedPorts().includes(5123));
+    assert.ok(engine().closedPorts().includes(6004));
   } finally {
     if (saved === undefined) delete process.env.ORCHEZ_PORT;
     else process.env.ORCHEZ_PORT = saved;

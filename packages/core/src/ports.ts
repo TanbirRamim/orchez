@@ -1,4 +1,4 @@
-import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pidAlive } from './lease.ts';
 
@@ -11,13 +11,17 @@ import { pidAlive } from './lease.ts';
 /** The daemon's port when nobody said otherwise. */
 export const DEFAULT_DAEMON_PORT = 4317;
 
-const file = (home: string) => join(home, 'ports.json');
+// One file per server process, so two daemons on one home (the desktop app takes the next port when
+// 4317 is busy) never hide or take back each other's ports.
+const dir = (home: string) => join(home, 'ports');
+const file = (home: string, pid = process.pid) => join(dir(home), `${pid}.json`);
 const valid = (p: unknown): p is number => Number.isInteger(p) && (p as number) > 0 && (p as number) < 65536;
 
 /** Say which ports this process serves on (replacing what it said before). */
 export function writeServedPorts(home: string, ports: number[]) {
-  const tmp = `${file(home)}.${process.pid}.tmp`;
+  const tmp = `${file(home)}.tmp`;
   try {
+    mkdirSync(dir(home), { recursive: true });
     writeFileSync(tmp, JSON.stringify({ pid: process.pid, ports: [...new Set(ports.filter(valid))] }));
     renameSync(tmp, file(home));
   } catch {
@@ -25,24 +29,30 @@ export function writeServedPorts(home: string, ports: number[]) {
   }
 }
 
-/** Take the announcement back, if it is this process's. */
+/** Take this process's announcement back. */
 export function clearServedPorts(home: string) {
-  try {
-    if (JSON.parse(readFileSync(file(home), 'utf8')).pid === process.pid) rmSync(file(home), { force: true });
-  } catch {
-    // none, or not ours
-  }
+  rmSync(file(home), { force: true });
 }
 
-/** The ports an Orchez server on this home announced, while that server is alive. */
+/** The ports the Orchez servers on this home announced, while each server is alive. */
 export function servedPorts(home: string): number[] {
+  let names: string[];
   try {
-    const { pid, ports } = JSON.parse(readFileSync(file(home), 'utf8')) as { pid?: unknown; ports?: unknown };
-    if (typeof pid !== 'number' || !pidAlive(pid) || !Array.isArray(ports)) return [];
-    return ports.filter(valid);
+    names = readdirSync(dir(home)).filter((f) => /^\d+\.json$/.test(f));
   } catch {
     return [];
   }
+  const out = new Set<number>();
+  for (const name of names) {
+    try {
+      const { pid, ports } = JSON.parse(readFileSync(join(dir(home), name), 'utf8')) as { pid?: unknown; ports?: unknown };
+      if (typeof pid !== 'number' || !pidAlive(pid) || !Array.isArray(ports)) continue;
+      for (const p of ports) if (valid(p)) out.add(p);
+    } catch {
+      // half-written or not ours: skip it
+    }
+  }
+  return [...out];
 }
 
 /** The daemon's port as configured here: `ORCHEZ_PORT`, else 4317. */
