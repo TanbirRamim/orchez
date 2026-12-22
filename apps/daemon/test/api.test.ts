@@ -548,3 +548,37 @@ test('closing the daemon does not wait for an open event stream (a run page left
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('many open run pages add no listener per stream to one shared signal (no MaxListenersExceededWarning)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-sse-many-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  const warnings: string[] = [];
+  const onWarning = (w: Error) => warnings.push(`${w.name}: ${w.message}`);
+  process.on('warning', onWarning);
+  const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  let closed = false;
+  try {
+    const run = await d.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+    for (let i = 0; i < 15; i++) {
+      const res = await fetch(`http://127.0.0.1:${d.port}/api/runs/${run.id}/events?after=0`);
+      const reader = res.body!.getReader();
+      readers.push(reader);
+      await reader.read(); // this stream's loop is running
+    }
+    await new Promise((r) => setTimeout(r, 50)); // warnings are emitted on a later tick
+    assert.deepEqual(warnings.filter((w) => w.startsWith('MaxListenersExceededWarning')), []);
+    await d.close();
+    closed = true;
+    // Shutting down still ends every one of them.
+    for (const r of readers) {
+      while (!(await r.read().catch(() => ({ done: true }))).done);
+    }
+  } finally {
+    process.off('warning', onWarning);
+    if (!closed) {
+      await Promise.all(readers.map((r) => r.cancel().catch(() => undefined)));
+      await d.close();
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
