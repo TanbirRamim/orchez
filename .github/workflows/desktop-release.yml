@@ -35,11 +35,15 @@ jobs:
     # Never from a branch: tagName below would make a release called "main".
     if: github.event_name != 'release' && startsWith(github.ref, 'refs/tags/desktop-v')
     runs-on: ubuntu-latest
+    outputs:
+      # From the version, not the tag: "desktop-v" has a hyphen of its own.
+      prerelease: ${{ steps.compare.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Compare
+        id: compare
         run: |
           want="$(jq -r .version apps/desktop/package.json)"
           tag="${GITHUB_REF_NAME#desktop-v}"
@@ -47,6 +51,8 @@ jobs:
             echo "::error::The tag says $tag but apps/desktop/package.json says $want. Tag desktop-v$want, or bump the version first."
             exit 1
           fi
+          case "$tag" in *-*) pre=true ;; *) pre=false ;; esac
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
 
   build:
     name: ${{ matrix.name }}
@@ -132,7 +138,7 @@ jobs:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
           # MSI (WiX) can't take a version like 0.3.0-beta.1, so a pre-release ships the NSIS installer only.
-          args: --target ${{ matrix.target }} --bundles ${{ (contains(github.ref_name, '-') && runner.os == 'Windows') && 'nsis' || matrix.bundles }}
+          args: --target ${{ matrix.target }} --bundles ${{ (needs.version.outputs.prerelease == 'true' && runner.os == 'Windows') && 'nsis' || matrix.bundles }}
           tagName: ${{ github.ref_name }}
           releaseName: Orchez desktop __VERSION__
           releaseBody: |
@@ -141,7 +147,7 @@ jobs:
             - Windows: SmartScreen shows "Windows protected your PC": choose More info > Run anyway.
             - Linux: chmod +x the AppImage, or install the .deb.
           releaseDraft: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ needs.version.outputs.prerelease == 'true' }}
           includeUpdaterJson: true
           updaterJsonPreferNsis: true
 
