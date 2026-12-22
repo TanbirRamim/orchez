@@ -71,7 +71,7 @@ struct AppState {
     summary: Mutex<Summary>,
     tray: Mutex<Option<(TrayIcon<Wry>, MenuItem<Wry>)>>,
     /// The daemon's port while the main window shows its page; None on the app's own page
-    /// (until the engine is ready). Kept through a restart, so Reload still works then.
+    /// (until the engine is ready). Kept through a restart (see window_navigation).
     daemon_page: Mutex<Option<u16>>,
     quitting: Mutex<bool>,
 }
@@ -869,12 +869,21 @@ fn navigation(url: &Url, app: &Url, daemon_port: Option<u16>) -> Nav {
     }
 }
 
-/// The daemon port that may load in the main window: the one its page came from, so Reload
-/// keeps working while the engine restarts; else the ready engine's.
-fn window_daemon_port(daemon_page: Option<u16>, phase: &Phase) -> Option<u16> {
-    match phase {
-        Phase::Ready { port, .. } => daemon_page.or(Some(*port)),
-        _ => daemon_page,
+/// A navigation in the main window, given the engine's state. Only a ready engine's port loads.
+/// While it restarts, the port the window's page came from does nothing: nothing of ours is on
+/// it (anything may bind it), and Reload shouldn't open the browser either. The window moves
+/// to the new engine once it is ready.
+fn window_navigation(url: &Url, app: &Url, daemon_page: Option<u16>, phase: &Phase) -> Nav {
+    let ready = match phase {
+        Phase::Ready { port, .. } => Some(*port),
+        _ => None,
+    };
+    let nav = navigation(url, app, ready);
+    let held = ready.is_none() && daemon_page.is_some() && url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port() == daemon_page;
+    if held {
+        Nav::Block
+    } else {
+        nav
     }
 }
 
@@ -890,8 +899,7 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .on_navigation(move |url| {
             let st = state(&nav);
             let page = *st.daemon_page.lock().unwrap();
-            let port = window_daemon_port(page, &st.engine.phase());
-            match navigation(url, &local_url(""), port) {
+            match window_navigation(url, &local_url(""), page, &st.engine.phase()) {
                 Nav::Stay => true,
                 Nav::Browser => {
                     let _ = nav.opener().open_url(url.as_str(), None::<&str>);
@@ -1090,12 +1098,22 @@ mod tests {
     }
 
     #[test]
-    fn the_page_in_the_window_still_reloads_while_the_engine_restarts() {
+    fn while_the_engine_restarts_its_old_port_neither_loads_nor_opens_the_browser() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let app = u("tauri://localhost/");
         let ready = |port| Phase::Ready { port, owned: true, version: "0".into(), note: None, ms: 1 };
-        assert_eq!(window_daemon_port(Some(4317), &Phase::Starting), Some(4317), "Reload during a key or crash restart stays in the window");
-        assert_eq!(window_daemon_port(Some(4317), &Phase::Failed { message: "x".into() }), Some(4317));
-        assert_eq!(window_daemon_port(None, &ready(4318)), Some(4318), "the first-run page may open the daemon's");
-        assert_eq!(window_daemon_port(None, &Phase::Starting), None);
+        let old = u("http://127.0.0.1:4317/");
+        // Nothing of ours is on the old port while the engine restarts, and anything may bind
+        // it: Reload does nothing instead of loading it or opening the browser.
+        assert_eq!(window_navigation(&old, &app, Some(4317), &Phase::Starting), Nav::Block);
+        assert_eq!(window_navigation(&old, &app, Some(4317), &Phase::Failed { message: "x".into() }), Nav::Block);
+        assert_eq!(window_navigation(&u("http://127.0.0.1:5173/"), &app, Some(4317), &Phase::Starting), Nav::Browser);
+        // Ready: only the live port, never a remembered one.
+        assert_eq!(window_navigation(&old, &app, Some(4317), &ready(4317)), Nav::Stay);
+        assert_eq!(window_navigation(&old, &app, Some(4317), &ready(4318)), Nav::Browser);
+        assert_eq!(window_navigation(&u("http://127.0.0.1:4318/"), &app, Some(4317), &ready(4318)), Nav::Stay);
+        assert_eq!(window_navigation(&u("http://127.0.0.1:4318/"), &app, None, &ready(4318)), Nav::Stay, "the first-run page opens the daemon's");
+        assert_eq!(window_navigation(&old, &app, None, &Phase::Starting), Nav::Browser);
     }
 
     #[test]
