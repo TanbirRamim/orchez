@@ -391,6 +391,8 @@ function toggle(id: string, checked: boolean, onChange: (v: boolean) => Promise<
 }
 
 let flashTimer: number | undefined;
+/** While a saved or removed key waits for the engine: what was done, for the "restarting" line. */
+let keyPending: string | null = null;
 function flash(text: string | Node, tone: 'ok' | 'bad' | 'info' = 'info', action?: { label: string; run: () => void }) {
   const el = document.getElementById('flash');
   if (!el) return;
@@ -508,6 +510,7 @@ async function pageKeys(): Promise<HTMLElement> {
           ev.preventDefault();
           save.disabled = true;
           err.hidden = true;
+          keyPending = `${k.label} key saved.`;
           try {
             const c = await invoke<KeyChange>('set_key', { env: k.env, value: input.value });
             input.value = '';
@@ -517,23 +520,28 @@ async function pageKeys(): Promise<HTMLElement> {
             err.textContent = errText(e);
             err.hidden = false;
           } finally {
+            keyPending = null;
             save.disabled = false;
           }
         });
         input.addEventListener('keydown', (ev) => ev.key === 'Escape' && close());
         if (k.set) {
-          actions.append(
-            h('button', { type: 'button', class: 'btn sm', onclick: open }, 'Replace'),
-            h('button', { type: 'button', class: 'btn sm danger', onclick: async () => {
-              try {
-                const c = await invoke<KeyChange>('delete_key', { env: k.env });
-                after(c, `${k.label} key removed.`);
-                await refresh();
-              } catch (e) {
-                flash(errText(e), 'bad');
-              }
-            } }, 'Remove'),
-          );
+          const remove: HTMLButtonElement = h('button', { type: 'button', class: 'btn sm danger', onclick: async () => {
+            // Removing waits for the engine to restart: one click at a time.
+            remove.disabled = true;
+            keyPending = `${k.label} key removed.`;
+            try {
+              const c = await invoke<KeyChange>('delete_key', { env: k.env });
+              after(c, `${k.label} key removed.`);
+              await refresh();
+            } catch (e) {
+              flash(errText(e), 'bad');
+            } finally {
+              keyPending = null;
+              remove.disabled = false;
+            }
+          } }, 'Remove');
+          actions.append(h('button', { type: 'button', class: 'btn sm', onclick: open }, 'Replace'), remove);
         } else actions.append(h('button', { type: 'button', class: 'btn sm', disabled: !!view.error, onclick: open }, 'Add key'));
         return h('div', { class: 'row key-row' }, h('div', { class: 'row-text' }, h('div', { class: 'row-label' }, k.label), h('div', { class: 'row-desc' }, status)), h('div', { class: 'row-control' }, actions), editor);
       }),
@@ -609,6 +617,10 @@ async function boot() {
     document.title = 'Settings';
     renderSettings((['general', 'keys', 'check'].includes(m[1] ?? '') ? m[1] : 'general') as Page);
     await listen<string>('settings-page', (e) => renderSettings(e.payload as Page));
+    // A saved or removed key restarts the engine, which takes a moment: say so meanwhile.
+    await listen('keys-restarting', () => {
+      if (keyPending) flash(`${keyPending} Restarting the engine…`, 'info');
+    });
     return;
   }
   renderMain(info.engine);

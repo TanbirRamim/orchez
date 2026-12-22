@@ -596,7 +596,10 @@ fn active_jobs(app: &AppHandle, port: u16) -> usize {
 async fn after_key_change(app: AppHandle) -> KeyChange {
     let change = state(&app).engine.keys_changed();
     tauri::async_runtime::spawn_blocking(move || {
-        let outcome = state(&app).engine.restart_for_keys(change, || start_options(&app), |port| active_jobs(&app, port));
+        // The keys page says "restarting" while the engine stops and starts.
+        let outcome = state(&app).engine.restart_for_keys(change, || start_options(&app), |port| active_jobs(&app, port), || {
+            let _ = app.emit("keys-restarting", ());
+        });
         log(&app, &format!("keys: change {change}: {outcome:?}"));
         if let KeyRestart::Restarted(phase) = &outcome {
             // Also moves the window to the new engine's page.

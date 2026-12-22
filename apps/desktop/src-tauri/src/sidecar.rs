@@ -215,8 +215,8 @@ impl Engine {
     /// any start under way is done. Not when a start that read the keys after the change
     /// already ran (several keys saved during one start), when no engine of ours runs, or when
     /// `active_jobs(port)` says the engine is busy: it resumes interrupted jobs as it starts,
-    /// and a key is no reason to pause them.
-    pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions, active_jobs: impl FnOnce(u16) -> usize) -> KeyRestart {
+    /// and a key is no reason to pause them. `on_restart` is called when the restart begins.
+    pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions, active_jobs: impl FnOnce(u16) -> usize, on_restart: impl FnOnce()) -> KeyRestart {
         let (_g, gen, opts) = self.lock_current(&opts);
         if self.closed.load(Ordering::SeqCst) {
             return KeyRestart::NotRunning(self.phase()); // quitting: close() stops the engine
@@ -235,6 +235,7 @@ impl Engine {
             }
         }
         self.keys_read.store(gen, Ordering::SeqCst);
+        on_restart();
         if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
@@ -646,13 +647,18 @@ mod tests {
             std::thread::spawn(move || e.start(|| fake.opts("slow")))
         };
         std::thread::sleep(Duration::from_millis(100));
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let restarts: Vec<_> = (0..3)
             .map(|_| e.keys_changed())
             .collect::<Vec<_>>()
             .into_iter()
             .map(|change| {
-                let (e, fake) = (e.clone(), fake.clone());
-                std::thread::spawn(move || e.restart_for_keys(change, || fake.opts("ready"), |_| 0))
+                let (e, fake, told) = (e.clone(), fake.clone(), told.clone());
+                std::thread::spawn(move || {
+                    e.restart_for_keys(change, || fake.opts("ready"), |_| 0, || {
+                        told.fetch_add(1, Ordering::SeqCst);
+                    })
+                })
             })
             .collect();
         assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
@@ -660,9 +666,10 @@ mod tests {
         assert_eq!(done.iter().filter(|o| matches!(o, KeyRestart::Restarted(_))).count(), 1, "{done:?}");
         assert_eq!(done.iter().filter(|o| matches!(o, KeyRestart::Covered(_))).count(), 2, "{done:?}");
         assert_eq!(fake.pids().len(), 2, "the first engine and one restart");
+        assert_eq!(told.load(Ordering::SeqCst), 1, "the page hears of the one restart that runs");
         // A change no start has read yet still restarts.
         let change = e.keys_changed();
-        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0), KeyRestart::Restarted(Phase::Ready { .. })));
+        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0, || {}), KeyRestart::Restarted(Phase::Ready { .. })));
         assert_eq!(fake.pids().len(), 3);
         e.stop(&|_| {});
     }
@@ -688,6 +695,7 @@ mod tests {
                 asked = Some(port);
                 2
             },
+            || panic!("no restart for a busy engine"),
         );
         assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
         assert_eq!(outcome, KeyRestart::Busy(2));
@@ -696,7 +704,7 @@ mod tests {
         assert_eq!(pids.len(), 1, "not restarted");
         assert!(alive(pids[0]) && e.owns_child());
         // Idle: restarted.
-        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0), KeyRestart::Restarted(Phase::Ready { .. })));
+        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0, || {}), KeyRestart::Restarted(Phase::Ready { .. })));
         assert_eq!(fake.pids().len(), 2);
         e.stop(&|_| {});
     }
@@ -708,7 +716,7 @@ mod tests {
         let e = fake.engine(Duration::from_secs(10));
         e.set_phase(Phase::Failed { message: "x".into() });
         let change = e.keys_changed();
-        assert_eq!(e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("no engine to ask")), KeyRestart::NotRunning(Phase::Failed { message: "x".into() }));
+        assert_eq!(e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("no engine to ask"), || panic!("nothing to restart")), KeyRestart::NotRunning(Phase::Failed { message: "x".into() }));
         assert!(fake.pids().is_empty());
     }
 
@@ -722,7 +730,7 @@ mod tests {
         assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
         e.closed.store(true, Ordering::SeqCst); // close() has begun and waits for the lock
         let change = e.keys_changed();
-        let outcome = e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("asked a quitting engine about its jobs"));
+        let outcome = e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("asked a quitting engine about its jobs"), || panic!("restarted while quitting"));
         assert!(matches!(outcome, KeyRestart::NotRunning(_)), "{outcome:?}");
         assert!(e.owns_child(), "left for close() to stop");
         e.close(&|_| {});
@@ -751,6 +759,7 @@ mod tests {
                 fake.opts("ready")
             },
             |_| 0,
+            || {},
         );
         assert!(matches!(outcome, KeyRestart::Restarted(Phase::Ready { .. })), "{outcome:?}");
         assert_eq!(reads.load(Ordering::SeqCst), 2);
