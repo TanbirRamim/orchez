@@ -557,11 +557,16 @@ struct KeyChange {
     external: bool,
 }
 
-/// What the keys page says after a change.
+/// What the keys page says after a change: from the phase the start ended in, since a start
+/// can find someone's `orchez serve` and leave it alone (the key never reaches it).
 fn key_change(outcome: &KeyRestart) -> KeyChange {
     let none = KeyChange { restarted: false, active: 0, external: false };
     match outcome {
-        KeyRestart::Restarted(_) | KeyRestart::Covered(_) => KeyChange { restarted: true, ..none },
+        KeyRestart::Restarted(phase) | KeyRestart::Covered(phase) => match phase {
+            Phase::Ready { owned: true, .. } => KeyChange { restarted: true, ..none },
+            Phase::Ready { owned: false, .. } => KeyChange { external: true, ..none },
+            _ => none,
+        },
         KeyRestart::Busy(n) => KeyChange { active: *n, ..none },
         KeyRestart::NotRunning(Phase::Ready { owned: false, .. }) => KeyChange { external: true, ..none },
         KeyRestart::NotRunning(_) => none,
@@ -1111,6 +1116,11 @@ mod tests {
         assert_eq!(key_change(&KeyRestart::Busy(2)), change(false, 2, false), "running jobs are not paused for a key");
         assert_eq!(key_change(&KeyRestart::NotRunning(ready(false))), change(false, 0, true), "a terminal's `orchez serve` is not ours to restart");
         assert_eq!(key_change(&KeyRestart::NotRunning(Phase::Failed { message: "x".into() })), change(false, 0, false), "Try Again reads the keys");
+        // Said from where the start ended: a restart that found someone's `orchez serve` gave it no key.
+        assert_eq!(key_change(&KeyRestart::Restarted(ready(false))), change(false, 0, true));
+        assert_eq!(key_change(&KeyRestart::Covered(ready(false))), change(false, 0, true));
+        assert_eq!(key_change(&KeyRestart::Restarted(Phase::Failed { message: "x".into() })), change(false, 0, false), "the app's page says the engine failed");
+        assert_eq!(key_change(&KeyRestart::Covered(Phase::Starting)), change(false, 0, false));
     }
 
     #[test]
