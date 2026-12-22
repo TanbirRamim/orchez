@@ -1,0 +1,6 @@
+# LF everywhere, also in a Windows checkout (Git for Windows defaults to core.autocrlf=true),
+# so snapshot tests, fixtures and shebang scripts are the same bytes on every OS.
+* text=auto eol=lf
+# cmd.exe wants CRLF in batch files.
+*.cmd text eol=crlf
+*.bat text eol=crlf

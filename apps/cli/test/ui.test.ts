@@ -63,7 +63,7 @@ test('tables: aligned with a header on a terminal, cut to fit; TSV without heade
     ['r2', 'running', 'a title that is far too long to fit in a sixty column terminal window'],
   ];
   const tty = new Sink(true, 60);
-  table(createUi({ stdout: tty, env: { NO_COLOR: '1' } }).out, ['id', 'status', 'title'], rows);
+  table(createUi({ stdout: tty, env: { NO_COLOR: '1' }, platform: 'linux' }).out, ['id', 'status', 'title'], rows);
   assert.equal(
     tty.data,
     ['ID  STATUS   TITLE', 'r1  done     a short title', 'r2  running  a title that is far too long to fit in a sixt…', ''].join('\n'),

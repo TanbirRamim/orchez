@@ -20,7 +20,8 @@ function make(opts: Parameters<typeof createApp>[1] = {}) {
   return { home, store, engine, req, done: async () => { await engine.shutdown(); store.close(); rmSync(home, { recursive: true, force: true }); } };
 }
 
-const until = async (fn: () => boolean, ms = 5000) => {
+// Generous: git is several times slower on the Windows runners. Only a failure waits this long.
+const until = async (fn: () => boolean, ms = 20_000) => {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error('timed out');
@@ -369,8 +370,9 @@ test('the daemon sweeps job-card folders a killed daemon left in the temp folder
   const { utimesSync } = await import('node:fs');
   const home = mkdtempSync(join(tmpdir(), 'orchez-sweep-home-'));
   const tmp = mkdtempSync(join(tmpdir(), 'orchez-sweep-tmp-'));
-  const saved = process.env.TMPDIR;
-  process.env.TMPDIR = tmp;
+  // os.tmpdir() reads TMPDIR on POSIX and TEMP/TMP on Windows
+  const saved = { TMPDIR: process.env.TMPDIR, TEMP: process.env.TEMP, TMP: process.env.TMP };
+  process.env.TMPDIR = process.env.TEMP = process.env.TMP = tmp;
   const stale = join(tmp, 'orchez-card-left-by-kill9');
   mkdirSync(stale);
   writeFileSync(join(stale, 'system.md'), 'the whole job card');
@@ -381,8 +383,10 @@ test('the daemon sweeps job-card folders a killed daemon left in the temp folder
     assert.equal(existsSync(stale), false);
   } finally {
     await d.close();
-    if (saved === undefined) delete process.env.TMPDIR;
-    else process.env.TMPDIR = saved;
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     rmSync(home, { recursive: true, force: true });
     rmSync(tmp, { recursive: true, force: true });
   }

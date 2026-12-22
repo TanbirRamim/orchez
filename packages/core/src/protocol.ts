@@ -381,7 +381,7 @@ export function parseFileBlocks(text: string): FileWrite[] {
   const out: FileWrite[] = [];
   // A block ends at the last </file> before the next <file ...> or the final <report>, so
   // content that itself mentions </file> (docs about markup, this protocol...) stays whole.
-  const openers = [...text.matchAll(/<file\s+path=["']([^"']+)["']\s*>\n?/g)];
+  const openers = [...text.matchAll(/<file\s+path=["']([^"']+)["']\s*>(?:\r?\n)?/g)];
   const report = text.lastIndexOf('<report>');
   openers.forEach((m, i) => {
     const start = m.index! + m[0].length;
@@ -391,8 +391,8 @@ export function parseFileBlocks(text: string): FileWrite[] {
     if (close < start) return; // unterminated: don't guess
     let content = text.slice(start, close);
     // Models often wrap the content in a code fence inside the block.
-    const fenced = /^\s*```[\w-]*\n([\s\S]*?)\n```\s*$/.exec(content);
-    if (fenced) content = fenced[1] + '\n';
+    const fenced = /^\s*```[\w-]*(\r?\n)([\s\S]*?)\r?\n```\s*$/.exec(content);
+    if (fenced) content = fenced[2] + fenced[1];
     out.push({ path: m[1].trim(), content });
   });
   return out;

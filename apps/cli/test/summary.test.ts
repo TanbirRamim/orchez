@@ -22,7 +22,7 @@ test('regression: the summary takes "tested" from the run, so a run finished bef
     await t.engine.waitForLoop(run.id);
     const summary = () => {
       const out = new Sink();
-      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {} }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+      printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
       return out.data;
     };
     // The demo reads only: done, not tested.

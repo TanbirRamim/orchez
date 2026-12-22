@@ -34,3 +34,12 @@ These are known problems that are not fixed yet. Everything here has been looked
 - **"Open the page" keeps serving until you delete the run or stop Orchez.** Each run you open gets its own small read-only server on 127.0.0.1. They are closed when the run is deleted or the daemon stops, not when you close the tab.
 
 - **Changes you make in `main/` pause the run.** `main/` is where the team merges its work. If you edit a file the team has merged there, or add a file the team is about to write, the run pauses and asks you to commit or undo the change. Your files are never overwritten. A separate integration checkout, so that `main/` is only ever a copy for you, is planned.
+
+## Windows
+
+- **Not tried on a real Windows machine yet.** The core handles Windows (npm `.cmd` shims run as node + script without a shell, `taskkill /T` for process trees, no CRLF conversion in run repositories, device names refused as file names) and the CI runs the tests on Windows, but no one has done a real run there.
+- **Runs stay in `%USERPROFILE%\.orchez`**, not `%LOCALAPPDATA%`: it is the shorter path, and agent worktrees under it can get deep. Long paths are turned on for Orchez's own git commands. Set `ORCHEZ_HOME` to move it.
+- **The job card file's 0600 mode means nothing on Windows.** Its folder is in your own `%TEMP%`, which other users can't read.
+- **Ctrl-Break in a terminal running `orchez run` isn't handled yet**, so Orchez exits without its usual cleanup; use Ctrl-C. `orchez serve` and the daemon handle both.
+- **Ctrl-C in a terminal running `orchez run` also reaches the agent CLIs on Windows.** On macOS and Linux each CLI runs in its own process group, so only Orchez sees it; Windows has no such groups. The turn stops either way, and the run resumes the next time it starts.
+- **Stopping a run waits on `taskkill` on Windows.** It runs synchronously, so with many agents the app can stall for a moment while a run stops.

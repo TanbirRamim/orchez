@@ -16,6 +16,7 @@ import {
   checkPage,
   launchChrome,
   readBytesNoFollow,
+  readFileNoFollow,
   PLANNER_MARKER,
   Store,
   Workspace,
@@ -47,7 +48,7 @@ const FAKE = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url
 
 // ---------------------------------------------------------------------------------- sandbox rules
 
-test('sandbox settings: the worktree is the only place a check can read or write; no network, no secrets', () => {
+test('sandbox settings: the worktree is the only place a check can read or write; no network, no secrets', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-home-'));
   try {
     const h = realpathSync(home);
@@ -111,7 +112,7 @@ test('sandbox settings: no permission rule covers the worktree, even when the Or
   }
 });
 
-test('secretEnvNames and toolchainReadPaths', () => {
+test('secretEnvNames finds secrets by name and by value, on every system', () => {
   assert.deepEqual(
     secretEnvNames({
       AWS_SECRET_ACCESS_KEY: '1',
@@ -128,6 +129,9 @@ test('secretEnvNames and toolchainReadPaths', () => {
     }),
     ['AWS_SECRET_ACCESS_KEY', 'GITHUB_PAT', 'NPM_TOKEN', 'REDIS_URL', 'SENTRY_DSN', 'SENTRY_URL', 'SLACK_WEBHOOK_URL'],
   );
+});
+
+test('toolchainReadPaths', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'orchez-home-')));
   try {
     for (const d of ['.cargo/bin', '.nvm/versions/node/v24.1.0/bin']) mkdirSync(join(home, d), { recursive: true });
@@ -316,7 +320,7 @@ test('reviews get Orchez’s own look at the page; claims that did not happen ar
     assert.equal(done.status, 'done', done.statusNote ?? '');
     // the review and the final check each got the page opened, from their own worktree
     assert.equal(checked.length, 2);
-    assert.ok(checked.every((c) => c.endsWith('|index.html') && c.includes('/worktrees/checker')));
+    assert.ok(checked.every((c) => c.endsWith('|index.html') && c.replace(/\\/g, '/').includes('/worktrees/checker')));
     const review = scripted.requests.find((r) => /## Your turn: REVIEW T1/.test(r.prompt))!;
     assert.match(review.prompt, /## Orchez opened index.html for you/);
     assert.match(review.prompt, /console.error: boom/);
@@ -507,7 +511,7 @@ test('a page check that fails: one retry for a dropped connection, none for a sl
   }
 });
 
-test('Chrome that is missing, crashes or never starts: a clear error, and nothing left behind', async () => {
+test('Chrome that is missing, crashes or never starts: a clear error, and nothing left behind', { skip: process.platform === 'win32' && 'the fakes are sh scripts' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-chrome-'));
   // Each fake Chrome writes down the profile folder it was given, to check it was removed.
   const record = 'for a in "$@"; do case "$a" in --user-data-dir=*) echo "${a#--user-data-dir=}" >> "$0.profiles";; esac; done\n';
@@ -541,7 +545,7 @@ test('Chrome that is missing, crashes or never starts: a clear error, and nothin
   }
 });
 
-test('claude-cli: a sandbox that cannot start is a plain, non-retryable error; other failures may be retried', async () => {
+test('claude-cli: a sandbox that cannot start is a plain, non-retryable error; other failures may be retried', { skip: process.platform === 'win32' && 'the fakes are sh scripts' }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchez-fake-claude-'));
   try {
     const bin = join(dir, 'claude');
@@ -583,6 +587,14 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
     assert.equal((await fetch(`${site.origin}big.bin`)).status, 413);
     assert.equal((await fetch(`${site.origin}folder.png`)).status, 404);
     assert.equal(readBytesNoFollow(join(root, 'folder.png')), null);
+    // A link is never read through, here or in a run's files: on Windows, where the open itself
+    // follows links, by checking that the name is still the file that was opened.
+    writeFileSync(join(root, 'real.txt'), 'secret');
+    symlinkSync(join(root, 'real.txt'), join(root, 'link.txt'));
+    assert.equal(readBytesNoFollow(join(root, 'link.txt')), null);
+    assert.equal(readFileNoFollow(join(root, 'link.txt'), 1000), null);
+    assert.equal((await fetch(`${site.origin}link.txt`)).status, 404);
+    assert.equal(readBytesNoFollow(join(root, 'index.html'))?.toString(), 'hi');
     // the page check's own server keeps the page's connections at home
     const isolated = await startSiteServer(root, { isolate: true });
     try {
@@ -598,11 +610,15 @@ test('site server: a file over 25 MB is refused, and a folder is never read as a
   }
 });
 
-test('Orchez keeps its temp files in one private folder, which sandboxed checks cannot read', () => {
-  const root = orchezTempRoot();
-  const st = statSync(root);
-  assert.equal(st.mode & 0o777, 0o700);
+test('Orchez keeps its temp files in one folder of its own, on every system', () => {
+  // Windows uses it too (job cards), so it must be made there as well.
+  const st = statSync(orchezTempRoot());
   assert.ok(st.isDirectory());
+  if (process.platform !== 'win32') assert.equal(st.mode & 0o777, 0o700); // no file modes on Windows
+});
+
+test('sandboxed checks cannot read the temp folder', { skip: process.platform === 'win32' && "Claude Code's sandbox is macOS and Linux only" }, () => {
+  const root = orchezTempRoot();
   const ws = new Workspace('/runs/r1');
   const settings = claudeSandboxSettings(sandboxPolicy('/home/o', ws, 'tester'), { env: {}, home: '/home/u' });
   assert.ok(settings.sandbox.filesystem.denyRead.includes(realpathSync(root)), settings.sandbox.filesystem.denyRead.join('\n'));
@@ -610,7 +626,7 @@ test('Orchez keeps its temp files in one private folder, which sandboxed checks 
   assert.deepEqual(settings.sandbox.filesystem.denyWrite, ['/runs/r1/main', '/runs/r1/worktrees/tester/.git']);
 });
 
-test('the private temp folder: ours, 0700 and never a link, checked every time, with a fallback that is ours too', () => {
+test('the private temp folder: ours, 0700 and never a link, checked every time, with a fallback that is ours too', { skip: process.platform === 'win32' && 'POSIX file modes and user ids' }, () => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'orchez-tmpcheck-')));
   const saved = { TMPDIR: process.env.TMPDIR, XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, HOME: process.env.HOME };
   try {

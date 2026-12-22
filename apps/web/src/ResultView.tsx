@@ -33,19 +33,20 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
   const [opening, setOpening] = useState(false);
   const path = `${run.workspace}/main`;
 
-  // Reload as the team merges work (lastSeq moves with every event).
+  // Reload as the team merges work (lastSeq moves with every event). The files and the report
+  // are shown together: the report's card sits above the list, and arriving second it pushed
+  // the list down under the pointer.
   useEffect(() => {
     if (run.status === 'planning') return;
     let live = true;
     const t = window.setTimeout(() => {
-      api.resultFiles(run.id).then(
-        (f) => live && setFiles(f),
-        (e: Error) => live && toast(e.message, 'error'),
-      );
-      api.report(run.id).then(
-        (r) => live && setReport(r),
-        () => undefined, // the files still show; the card waits for the next event
-      );
+      void Promise.allSettled([api.resultFiles(run.id), api.report(run.id)]).then(([f, r]) => {
+        if (!live) return;
+        if (f.status === 'fulfilled') setFiles(f.value);
+        else toast((f.reason as Error).message, 'error');
+        // A failed report leaves the last card; the files still show and the next event retries.
+        if (r.status === 'fulfilled') setReport(r.value);
+      });
     }, 150);
     return () => {
       live = false;

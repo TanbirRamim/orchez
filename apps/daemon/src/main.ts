@@ -25,5 +25,6 @@ const shutdown = async () => {
   await daemon.close();
   process.exit(0);
 };
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
+// SIGINT/SIGTERM, SIGBREAK on Windows (which never sends SIGTERM), or a `shutdown` IPC message.
+const { onShutdown } = await import('@orchez/core');
+onShutdown(shutdown);

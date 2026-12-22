@@ -30,7 +30,7 @@ test('claude-cli: drives the CLI headless with isolation flags and never --bare'
     assert.ok(!call.args.includes('SYS'), 'job card not in argv');
     assert.ok(!call.args.includes('--append-system-prompt'));
     assert.equal(call.system, 'SYS');
-    assert.equal(call.systemMode, 0o600);
+    if (process.platform !== 'win32') assert.equal(call.systemMode, 0o600); // no file modes on Windows
     assert.ok(!existsSync(call.args[call.args.indexOf('--append-system-prompt-file') + 1]), 'removed after the turn');
     assert.equal(call.args[call.args.indexOf('--max-turns') + 1], '7');
     assert.equal(call.args[call.args.indexOf('--tools') + 1], 'Read,Write,Edit,Glob,Grep');
@@ -154,7 +154,8 @@ test('codex-cli: an OpenAI API key in the environment does not reach the CLI tha
   const { writeFileSync, chmodSync } = await import('node:fs');
   const { CodexCliProvider } = await import('../src/index.ts');
   const dir = mkdtempSync(join(tmpdir(), 'pg-codex-test-'));
-  const bin = join(dir, 'codex');
+  // .cjs: run through its shebang on POSIX, and with node on Windows (no shebangs there).
+  const bin = join(dir, 'codex.cjs');
   const log = join(dir, 'env.json');
   writeFileSync(
     bin,

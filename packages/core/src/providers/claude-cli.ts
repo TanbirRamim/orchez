@@ -30,7 +30,7 @@ const bwrapChecked = new Map<string, boolean>();
 export function bwrapWorks(bin: string): boolean {
   let ok = bwrapChecked.get(bin);
   if (ok === undefined) {
-    const r = spawnSync(bin, ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-net', 'true'], { stdio: 'ignore', timeout: 5000 });
+    const r = spawnSync(bin, ['--ro-bind', '/', '/', '--dev', '/dev', '--unshare-net', 'true'], { stdio: 'ignore', timeout: 5000, windowsHide: true });
     ok = r.status === 0;
     bwrapChecked.set(bin, ok);
   }

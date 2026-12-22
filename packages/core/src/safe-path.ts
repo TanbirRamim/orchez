@@ -1,5 +1,6 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeSync } from 'node:fs';
 import { dirname, join, posix, relative, sep, win32 } from 'node:path';
+import { portableNameProblem } from './platform/index.ts';
 
 /**
  * Paths that come from a model (or from anything a model may have written) are hostile.
@@ -31,11 +32,24 @@ export function isGitName(segment: string): boolean {
   return s === '.git' || /^git~\d+$/.test(s); // GIT~1 is the 8.3 short name of .git on NTFS
 }
 
+export interface PathCheckOptions {
+  /**
+   * Refuse names Windows can't hold (device names, trailing dots, `<>"|?*`). On by default,
+   * for writes: a run's files must open everywhere. Reads of files that already exist (a
+   * preview, the page server) only need it on Windows, where `con.go` opens the console.
+   */
+  portable?: boolean;
+}
+
+/** For reading a file that is already there: the portable-name check only where it matters. */
+export const READ_CHECK: PathCheckOptions = { portable: process.platform === 'win32' };
+
 /**
  * Lexical checks. Returns the path's segments, or throws for anything absolute, anything
- * with `..`, `.git` in any spelling, control characters or drive/stream colons.
+ * with `..`, `.git` in any spelling, control characters, drive/stream colons, or a name that
+ * Windows can't hold as written (device names like NUL, trailing dots, `<>"|?*`).
  */
-export function checkRelativePath(p: unknown): string[] {
+export function checkRelativePath(p: unknown, opts: PathCheckOptions = {}): string[] {
   if (typeof p !== 'string') throw new UnsafePathError(String(p), 'not a path');
   if (!p.trim()) throw new UnsafePathError(p, 'empty path');
   if (/[\u0000-\u001f\u007f]/.test(p)) throw new UnsafePathError(p, 'control characters in the path');
@@ -48,6 +62,8 @@ export function checkRelativePath(p: unknown): string[] {
     if (/^\.+ *$/.test(s.normalize('NFKC').replace(IGNORABLE, ''))) throw new UnsafePathError(p, 'parent-directory segments are not allowed');
     if (s.includes(':')) throw new UnsafePathError(p, 'colons are not allowed');
     if (isGitName(s)) throw new UnsafePathError(p, 'git metadata is off limits');
+    const problem = opts.portable === false ? null : portableNameProblem(s);
+    if (problem) throw new UnsafePathError(p, problem);
   }
   return segments;
 }
@@ -57,8 +73,8 @@ export function checkRelativePath(p: unknown): string[] {
  * directory (no symbolic links anywhere on the way), the target must not be a link or a
  * directory, and the canonical result must stay inside the canonical root.
  */
-export function resolveInside(root: string, p: string): { abs: string; rel: string } {
-  const segments = checkRelativePath(p);
+export function resolveInside(root: string, p: string, opts: PathCheckOptions = {}): { abs: string; rel: string } {
+  const segments = checkRelativePath(p, opts);
   const realRoot = realpathSync(root);
   let cur = realRoot;
   for (let i = 0; i < segments.length; i++) {
@@ -82,11 +98,36 @@ export function resolveInside(root: string, p: string): { abs: string; rel: stri
   const rel = relative(realRoot, cur);
   if (!rel || rel.startsWith('..') || posix.isAbsolute(rel) || win32.isAbsolute(rel)) throw new UnsafePathError(p, 'leaves the folder');
   // belt and braces: the canonical relative path must pass the same checks
-  checkRelativePath(rel);
+  checkRelativePath(rel, opts);
   return { abs: cur, rel: rel.split(sep).join('/') };
 }
 
 const NOFOLLOW = constants.O_NOFOLLOW ?? 0;
+
+/**
+ * Open a file for reading without following a symbolic link at its last step. POSIX refuses
+ * the link in the open itself (O_NOFOLLOW). Windows has no such flag and follows it, so the
+ * name is checked to still be the file that was opened, and not a link: same check on every
+ * system, it costs one lstat. Returns null for a link; other errors (missing...) are thrown.
+ */
+export function openNoFollow(abs: string): number | null {
+  let fd: number;
+  try {
+    fd = openSync(abs, constants.O_RDONLY | NOFOLLOW);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') return null;
+    throw err;
+  }
+  try {
+    const named = lstatSync(abs, { bigint: true });
+    const opened = fstatSync(fd, { bigint: true });
+    if (!named.isSymbolicLink() && named.ino === opened.ino && named.dev === opened.dev) return fd;
+  } catch {
+    // the name went away after the open: not the file we were asked for
+  }
+  closeSync(fd);
+  return null;
+}
 
 /**
  * Write a file at a path already checked with `resolveInside`. Missing folders are created

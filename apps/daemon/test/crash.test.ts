@@ -22,7 +22,8 @@ function startDaemon(home: string, port: number, env: Record<string, string> = {
   return new Promise((res, rej) => {
     const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', '--import', 'tsx', MAIN], {
       env: { ...process.env, ORCHEZ_HOME: home, ORCHEZ_PORT: String(port), ...env },
-      stdio: ['ignore', 'pipe', 'pipe'],
+      // The IPC channel is how a desktop host (and this test, on Windows) asks for a clean stop.
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     let out = '';
     child.stdout!.on('data', (d) => {
@@ -106,7 +107,7 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
   // behind is removed with it instead of piling up in the real temp folder.
   const tmp = join(home, 'tmp');
   mkdirSync(tmp);
-  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log, TMPDIR: tmp };
+  const env = { ORCHEZ_CLAUDE_BIN: FAKE, FAKE_CLAUDE_MODE: 'hang', FAKE_CLAUDE_LOG: log, TMPDIR: tmp, TEMP: tmp, TMP: tmp };
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const api = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
@@ -140,8 +141,14 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     daemon.kill('SIGKILL');
     await new Promise((r) => daemon.once('exit', r));
     await new Promise((r) => setTimeout(r, 300));
-    // the agent process outlives a kill -9 of the daemon; the restart must deal with it
-    assert.ok(alive(first.pid), 'the orphaned agent is still running before the restart');
+    if (process.platform === 'win32') {
+      // Node puts a child in a job object that is closed with the parent, so on Windows the
+      // agent goes with the daemon and there is no orphan to find.
+      await until(() => !alive(first.pid), 'the agent to stop with the killed daemon', 5000);
+    } else {
+      // the agent process outlives a kill -9 of the daemon; the restart must deal with it
+      assert.ok(alive(first.pid), 'the orphaned agent is still running before the restart');
+    }
 
     daemon = await startDaemon(home, port, env);
     await until(() => calls().length === 2, 'the restarted turn');
@@ -152,8 +159,9 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     assert.equal(second.cwd, first.cwd);
     assert.ok(alive(second.pid));
 
-    // a clean shutdown takes its agents with it
-    daemon.kill('SIGTERM');
+    // a clean shutdown takes its agents with it (Windows has no SIGTERM: the stop message)
+    if (process.platform === 'win32') daemon.send({ type: 'shutdown' });
+    else daemon.kill('SIGTERM');
     await new Promise((r) => daemon.once('exit', r));
     await until(() => !alive(second.pid), 'the agent to stop with the daemon', 8000).catch(() => undefined);
     assert.ok(!alive(second.pid), 'shutdown killed the running agent');

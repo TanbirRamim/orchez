@@ -17,7 +17,7 @@ export function TeamView({
   onReplan,
 }: {
   snap: RunSnapshot;
-  refresh: () => void;
+  refresh: () => Promise<void> | void;
   toast: Toast;
   adding: boolean;
   setAdding: (a: boolean) => void;

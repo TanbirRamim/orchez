@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, relative, sep } from 'node:path';
-import { UnsafePathError, resolveInside, writeFilesInside } from './safe-path.ts';
+import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join, posix, relative, sep } from 'node:path';
+import { READ_CHECK, UnsafePathError, openNoFollow, resolveInside, writeFilesInside } from './safe-path.ts';
+import { findExecutable, gitPlatformConfig, looksLikePath } from './platform/index.ts';
 
 export class GitError extends Error {
   constructor(
@@ -14,7 +15,30 @@ export class GitError extends Error {
   }
 }
 
-const GIT = () => process.env.ORCHEZ_GIT || 'git';
+const gitPaths = new Map<string, string>();
+
+/**
+ * The git to run. On Windows it is always a full path: given a bare name, Windows looks in
+ * the working folder (an agent's worktree) before PATH, so a git.exe an agent wrote there
+ * would run with Orchez's rights. Not found on PATH means a path that doesn't exist, which
+ * fails with ENOENT like a missing git does elsewhere.
+ */
+export function gitCommand(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): string {
+  const name = env.ORCHEZ_GIT || 'git';
+  // A relative ORCHEZ_GIT means a file under Orchez's own folder, never one in the agent's.
+  if (platform !== 'win32') return looksLikePath(name, platform) && !posix.isAbsolute(name) ? posix.resolve(name) : name;
+  const key = `${name}\0${env.PATH ?? env.Path ?? ''}`;
+  let found: string | null | undefined = gitPaths.get(key);
+  if (found === undefined) {
+    // Only .exe and .com, as Windows' own lookup for a program does: a git.cmd or git.bat
+    // wrapper earlier on PATH can't be started without a shell (EINVAL).
+    found = findExecutable(name, { platform, env: { ...env, PATHEXT: '.COM;.EXE' } });
+    // only a hit is remembered, so installing git while Orchez runs is picked up
+    if (found) gitPaths.set(key, found);
+  }
+  return found ?? `${env.SystemRoot || 'C:\\Windows'}\\orchez-git-not-found\\git.exe`;
+}
+const GIT = () => gitCommand();
 
 /**
  * The environment git runs with. Every GIT_* variable is dropped: GIT_DIR, GIT_WORK_TREE,
@@ -50,7 +74,7 @@ const GIT_MISSING =
 /** Can Orchez run git here? `detail` is git's version, or what to do about it. */
 export function checkGit(): Promise<{ ok: boolean; detail: string }> {
   return new Promise((res) => {
-    execFile(GIT(), ['--version'], { env: gitEnv(), timeout: 15_000 }, (err, stdout, stderr) => {
+    execFile(GIT(), ['--version'], { env: gitEnv(), timeout: 15_000, windowsHide: true }, (err, stdout, stderr) => {
       if (!err) return res({ ok: true, detail: String(stdout).trim() });
       const missing = (err as NodeJS.ErrnoException).code === 'ENOENT';
       const why = String(stderr).trim() || err.message;
@@ -64,12 +88,14 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
     execFile(
       GIT(),
       // No hooks, no file-system monitor, no transports: nothing in a repository's config or
-      // folders gets to start a program. Orchez never fetches or pushes.
-      ['-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...args],
+      // folders gets to start a program. Orchez never fetches or pushes. gitPlatformConfig adds
+      // the empty hooks folder, no line-ending conversion and long paths on Windows.
+      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...gitPlatformConfig(), ...args],
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,
         env: gitEnv(),
+        windowsHide: true,
       },
       (err, stdout, stderr) => {
         const raw = err ? (err as unknown as { code?: number | string }).code : 0;
@@ -148,6 +174,8 @@ export class Workspace {
     await git(this.repo, ['init', '-q', '-b', 'main']);
     await git(this.repo, ['config', 'user.name', 'Coordinator']);
     await git(this.repo, ['config', 'user.email', 'coordinator@orchez.local']);
+    // Also for the user's own git commands in main/: Git for Windows converts to CRLF by default.
+    await git(this.repo, ['config', 'core.autocrlf', 'false']);
     this.ensureExcludes();
     writeFileSync(join(this.repo, 'GOAL.md'), `# Goal\n\n${goal.trim()}\n`);
     await git(this.repo, ['add', '-A']);
@@ -162,7 +190,7 @@ export class Workspace {
   private worktreeGitDir(agentId: string): string | null {
     const wt = this.worktree(agentId);
     if (!existsSync(wt)) return null;
-    const realWt = realpathSync(wt);
+    const realWt = canonicalPath(wt);
     const base = join(this.repo, '.git', 'worktrees');
     if (!existsSync(base)) return null;
     const names = readdirSync(base);
@@ -171,7 +199,7 @@ export class Workspace {
     for (const name of names) {
       try {
         const pointer = readFileSync(join(base, name, 'gitdir'), 'utf8').trim();
-        if (realpathSync(dirname(pointer)) === realWt) return join(base, name);
+        if (canonicalPath(dirname(pointer)) === realWt) return join(base, name);
       } catch {
         // a stale entry whose folder is gone
       }
@@ -206,7 +234,7 @@ export class Workspace {
     if (st?.isFile()) {
       const m = /^gitdir:\s*(.+)$/m.exec(readFileSync(p, 'utf8'));
       try {
-        if (m && realpathSync(m[1].trim()) === realpathSync(gitDir)) return;
+        if (m && canonicalPath(m[1].trim()) === canonicalPath(gitDir)) return;
       } catch {
         // points at something that doesn't exist: rewrite it
       }
@@ -229,9 +257,19 @@ export class Workspace {
     return wt;
   }
 
+  /**
+   * Remove an agent's worktree. On Windows a file still held open (an editor, an antivirus
+   * scan, a process that outlived its turn) makes `git worktree remove` fail, so it is tried
+   * again, then the folder is deleted directly and the registration pruned.
+   */
   async removeWorktree(agentId: string) {
     const wt = this.worktree(agentId);
-    if (existsSync(wt)) await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
+    for (let attempt = 0; attempt < 3 && existsSync(wt); attempt++) {
+      if (attempt) await new Promise((r) => setTimeout(r, 200 * attempt));
+      await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
+    }
+    if (existsSync(wt)) rmSync(wt, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    await git(this.repo, ['worktree', 'prune'], { allowFail: true });
   }
 
   async head(ref = 'main'): Promise<string> {
@@ -382,7 +420,7 @@ export class Workspace {
   async commitToMain(files: { path: string; content: string | null }[], message: string): Promise<boolean> {
     // Agents' work is merged into main, so main's folders get the same checks as a worktree.
     writeFilesInside(this.repo, files);
-    await git(this.repo, ['add', '-A', '--', ...new Set(files.map((f) => f.path.split('/')[0]))]);
+    await git(this.repo, ['add', '-A', '--', ...new Set(files.map((f) => f.path.split(/[\\/]/)[0]))]);
     const staged = await git(this.repo, ['diff', '--cached', '--quiet'], { allowFail: true });
     if (staged.code === 0) return false;
     await git(this.repo, ['commit', '-q', '-m', message]);
@@ -409,7 +447,7 @@ export class Workspace {
 
   /** One file of the result for a preview, with the same path checks as model output. */
   readResult(path: string, maxBytes = 512 * 1024): { path: string; size: number; text: string | null; reason?: string } {
-    const { abs, rel } = resolveInside(this.repo, path);
+    const { abs, rel } = resolveInside(this.repo, path, READ_CHECK);
     const st = lstatSync(abs); // throws ENOENT for a missing file
     if (!st.isFile()) throw new UnsafePathError(path, 'not a file');
     // Read what was checked: a link swapped in after the check is refused by the open itself.
@@ -475,14 +513,27 @@ export class Workspace {
  * a regular file; the text is left out when the file is larger than `maxBytes`.
  * Exported for tests.
  */
-export function readFileNoFollow(abs: string, maxBytes: number): { size: number; text: string } | null {
-  let fd: number;
+/**
+ * A path in one spelling, for comparing two paths to the same folder. Git writes worktree
+ * pointers with forward slashes and long names (C:/Users/runneradmin/...), while the temp
+ * folder can come as an 8.3 short name (C:\\Users\\RUNNER~1\\...). The native realpath
+ * expands both, and Windows compares names without case.
+ */
+export function canonicalPath(p: string, platform: NodeJS.Platform = process.platform, native: (p: string) => string = realpathSync.native): string {
+  let real: string;
   try {
-    fd = openSync(abs, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ELOOP') return null;
-    throw err;
+    real = native(p);
+  } catch {
+    // The native call fails on some Windows volumes (RAM disks, some virtual and synced
+    // drives) where walking the path still works; it just won't expand 8.3 short names there.
+    real = realpathSync(p);
   }
+  return platform === 'win32' ? real.replace(/\//g, '\\').toLowerCase() : real;
+}
+
+export function readFileNoFollow(abs: string, maxBytes: number): { size: number; text: string } | null {
+  const fd = openNoFollow(abs);
+  if (fd === null) return null;
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) return null;

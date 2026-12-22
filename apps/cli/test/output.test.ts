@@ -176,8 +176,9 @@ test('shell completions are valid scripts that know every command', () => {
       // bash: actually complete `orchez ru<TAB>` and `orchez run --prov<TAB>`.
       const script = join(dir, 'orchez.bash');
       const probe = `source ${script}; COMP_WORDS=(orchez ru); COMP_CWORD=1; _orchez; echo "\${COMPREPLY[@]}"; COMP_WORDS=(orchez run --prov); COMP_CWORD=2; _orchez; echo "\${COMPREPLY[@]}"; COMP_WORDS=(orchez run --provider cl); COMP_CWORD=3; _orchez; echo "\${COMPREPLY[@]}"`;
+      // On Windows `bash` may be WSL's, which can't read a C:\ path; the -n check above still ran.
       const b = spawnSync('bash', ['-c', probe], { encoding: 'utf8' });
-      if (!b.error) assert.deepEqual(b.stdout.trim().split('\n'), ['run runs', '--provider', 'claude-cli']);
+      if (!b.error && process.platform !== 'win32') assert.deepEqual(b.stdout.trim().split('\n'), ['run runs', '--provider', 'claude-cli']);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

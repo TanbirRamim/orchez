@@ -23,6 +23,7 @@ import {
 import { COMMANDS, FLAGS, findCommand, parseOptions, renderCommandHelp, renderHelp, type CommandSpec } from './commands.ts';
 import { completionScript, SHELLS } from './completion.ts';
 import { followLog, printTeam, runHere, type Ctx } from './live.ts';
+import { shellCommand } from '@orchez/core';
 import { CliError, UsageError, closest, createUi, formatDuration, printError, relativeTime, StatusLine, table, tildify, warn, type Cell, type Ui } from './ui.ts';
 
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version;
@@ -477,9 +478,11 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
       const dir = mkdtempSync(join(tmpdir(), 'pg-edit-'));
       const file = join(dir, `${a.id}.md`);
       writeFileSync(file, a.prompt);
-      const editor = process.env.VISUAL || process.env.EDITOR || 'vi';
-      // Through the shell, so settings like EDITOR="code --wait" work; the file is passed as $1.
-      const r = spawnSync('/bin/sh', ['-c', `${editor} "$1"`, 'sh', file], { stdio: 'inherit' });
+      const editor = process.env.VISUAL || process.env.EDITOR || (process.platform === 'win32' ? 'notepad' : 'vi');
+      // Through the shell (cmd.exe on Windows), so settings like EDITOR="code --wait" work; the file stays one argument.
+      const sh = shellCommand(editor, [file]);
+      // windowsHide stays off: the editor's own window (notepad, VS Code) must show.
+      const r = spawnSync(sh.command, sh.args, { stdio: 'inherit', windowsHide: false, windowsVerbatimArguments: sh.windowsVerbatimArguments });
       const next = readFileSync(file, 'utf8');
       rmSync(dir, { recursive: true, force: true });
       if (r.status !== 0) throw new CliError(`The editor (${editor}) exited with an error, so nothing was saved`);

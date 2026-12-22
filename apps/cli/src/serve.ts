@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { checkGit } from '@orchez/core';
+import { checkGit, onShutdown } from '@orchez/core';
 import { CliError, formatDuration, StatusLine, tildify, warn, type Ui } from './ui.ts';
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
@@ -49,6 +49,7 @@ async function buildWeb(ui: Ui): Promise<number> {
       cwd: WEB,
       env: { ...process.env, FORCE_COLOR: ui.err.color ? '1' : '0' },
       stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
     });
     child.stdout.on('data', (b: Buffer) => output.push(b.toString()));
     child.stderr.on('data', (b: Buffer) => output.push(b.toString()));
@@ -119,7 +120,6 @@ export async function serve(ui: Ui, opts: { port?: number; allowShell: boolean; 
       await daemon.close();
       res(0);
     };
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    onShutdown(shutdown);
   });
 }

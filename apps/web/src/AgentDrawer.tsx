@@ -37,7 +37,7 @@ function fromLines(key: CardSectionKey, text: string): string {
  * edit the SAME prompt string: plain fields rewrite one section each, the full prompt is
  * the whole text.
  */
-export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run; agent: Agent; onClose: () => void; refresh: () => void; toast: Toast }) {
+export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run; agent: Agent; onClose: () => void; refresh: () => Promise<void> | void; toast: Toast }) {
   const [mode, setMode] = useState<Mode>('plain');
   // The card as it was when the drawer opened: saving fails if someone else changed it since.
   const [openedRev] = useState(agent.rev);
@@ -69,7 +69,9 @@ export function AgentDrawer({ run, agent, onClose, refresh, toast }: { run: Run;
         prompt: draft !== agent.prompt ? draft : undefined,
         name: name.trim() && name.trim() !== agent.name ? name.trim() : undefined,
       });
-      refresh();
+      // Close once the page shows the saved card: opened again right away, the sheet would
+      // otherwise start from the old one, and its next save would be refused as changed elsewhere.
+      await refresh();
       toast(agent.status === 'working' ? `Saved as rev ${updated.rev}. ${agent.name} uses it from the next turn.` : `Saved as rev ${updated.rev}.`, 'success');
       onClose();
     } catch (e) {

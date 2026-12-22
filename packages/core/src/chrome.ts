@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, win32 } from 'node:path';
 import { signalGroup } from './lease.ts';
 import { makeTempDir } from './temp.ts';
 
@@ -21,10 +21,24 @@ const CANDIDATES = [
   '/snap/bin/chromium',
 ];
 
+/** Chrome (machine-wide or per user), then Edge, which is Chromium and ships with Windows. */
+function windowsCandidates(env: NodeJS.ProcessEnv): string[] {
+  const roots = [env.ProgramFiles, env['ProgramFiles(x86)'], env.LOCALAPPDATA].filter((r): r is string => !!r && win32.isAbsolute(r));
+  return [
+    ...roots.map((r) => win32.join(r, 'Google', 'Chrome', 'Application', 'chrome.exe')),
+    ...roots.map((r) => win32.join(r, 'Microsoft', 'Edge', 'Application', 'msedge.exe')),
+  ];
+}
+
 /** Chrome or Chromium on this machine: `ORCHEZ_CHROME`, else the usual install places. */
-export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null {
-  if (env.ORCHEZ_CHROME) return existsSync(env.ORCHEZ_CHROME) ? env.ORCHEZ_CHROME : null;
-  return CANDIDATES.find((p) => existsSync(p)) ?? null;
+export function findChrome(
+  env: NodeJS.ProcessEnv = process.env,
+  opts: { platform?: NodeJS.Platform; exists?: (path: string) => boolean } = {},
+): string | null {
+  const exists = opts.exists ?? existsSync;
+  if (env.ORCHEZ_CHROME) return exists(env.ORCHEZ_CHROME) ? env.ORCHEZ_CHROME : null;
+  const places = (opts.platform ?? process.platform) === 'win32' ? windowsCandidates(env) : CANDIDATES;
+  return places.find((p) => exists(p)) ?? null;
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -133,7 +147,7 @@ export async function launchChrome(
   ];
   let child: ChildProcess;
   try {
-    child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+    child = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'], detached: true, windowsHide: true });
   } catch (err) {
     rmSync(profile, { recursive: true, force: true });
     throw err;
@@ -150,7 +164,13 @@ export async function launchChrome(
       const until = Date.now() + 3000;
       while (!exited && Date.now() < until) await sleep(20);
     }
-    rmSync(profile, { recursive: true, force: true });
+    // On Windows a renderer can hold profile files for a moment after Chrome exits. A folder
+    // that won't go is left for the temp sweep; it must not hide why the check stopped.
+    try {
+      rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // left behind
+    }
   };
   try {
     const portFile = join(profile, 'DevToolsActivePort');

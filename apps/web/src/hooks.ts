@@ -17,7 +17,10 @@ export function useRun(runId: string | null) {
   const refresh = useCallback(async () => {
     if (!runId) return;
     try {
-      setSnap(await api.run(runId));
+      const next = await api.run(runId);
+      // Requests overlap (every burst of events asks again, and so does a save): an older
+      // answer that arrives last must not put back the state from before a change.
+      setSnap((prev) => (prev && prev.run.id === next.run.id && prev.lastSeq > next.lastSeq ? prev : next));
       setError(null);
     } catch (e) {
       setError(e as Error);
