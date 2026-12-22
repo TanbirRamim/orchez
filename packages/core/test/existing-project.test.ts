@@ -78,7 +78,8 @@ async function project() {
 
 test('a run in an existing project: planned against the code, built in a copy, handed back as a branch', async () => {
   const agentic = new Agentic();
-  const t = setup({ extra: [agentic] });
+  // The starting commit's tests pass in Orchez's sandbox (a stand-in for it, the same on every machine).
+  const t = setup({ extra: [agentic], suiteRunner: { run: async () => ({ ok: true, output: '1 passed in 0.01s', timedOut: false, ms: 5 }) } });
   const p = await project();
   try {
     const head = (await git(p.dir, ['rev-parse', 'HEAD'])).stdout.trim();
@@ -103,6 +104,7 @@ test('a run in an existing project: planned against the code, built in a copy, h
     assert.equal(existsSync(join(main, 'GOAL.md')), false);
     assert.equal((await git(main, ['rev-parse', 'HEAD~1'])).stdout.trim(), head, 'main is the project plus the team folder');
 
+    await t.engine.waitForBaseline(run.id);
     await t.engine.start(run.id);
     await t.engine.waitForLoop(run.id);
     const done = t.store.getRun(run.id)!;
