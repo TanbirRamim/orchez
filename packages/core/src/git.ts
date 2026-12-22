@@ -92,9 +92,11 @@ export function git(
     execFile(
       GIT(),
       // No hooks, no file-system monitor, no transports: nothing in a repository's config or
-      // folders gets to start a program. Orchez never fetches or pushes. gitPlatformConfig adds
-      // the empty hooks folder, no line-ending conversion and long paths on Windows.
-      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...gitPlatformConfig(), ...args],
+      // folders gets to start a program. Orchez never fetches or pushes. No background upkeep
+      // either: a commit or merge would otherwise leave a detached `git maintenance` running,
+      // whose lock in .git/objects can break deleting a run or copying a project. gitPlatformConfig
+      // adds the empty hooks folder, no line-ending conversion and long paths on Windows.
+      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...gitPlatformConfig(), ...args],
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,

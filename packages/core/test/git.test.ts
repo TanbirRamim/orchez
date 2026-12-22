@@ -109,3 +109,24 @@ test('the result preview reads the file it checked: a symbolic link put there af
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a commit or merge through Orchez starts no background git upkeep, which could lock files in a folder being deleted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pg-upkeep-'));
+  try {
+    const id = ['-c', 'user.name=T', '-c', 'user.email=t@example.com'];
+    await git(dir, ['init', '-q', '-b', 'trunk']);
+    writeFileSync(join(dir, 'a.txt'), '1\n');
+    await git(dir, ['add', '-A']);
+    await git(dir, [...id, 'commit', '-q', '-m', 'one']);
+    await git(dir, ['checkout', '-q', '-b', 'side']);
+    writeFileSync(join(dir, 'a.txt'), '2\n');
+    await git(dir, [...id, 'commit', '-qam', 'two']);
+    await git(dir, ['checkout', '-q', 'trunk']);
+    const traced = await git(dir, [...id, 'merge', '-q', '--no-edit', 'side'], { env: { GIT_TRACE: '1' } });
+    assert.equal(traced.code, 0, traced.stderr);
+    assert.match(traced.stderr, /built-in: git merge/, 'the trace is on');
+    assert.doesNotMatch(traced.stderr, /maintenance run|\bgc --auto/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
