@@ -1115,8 +1115,10 @@ export class Engine {
             const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
             // What a maintainability look still finds in the final code is a note.
             if (run.project) {
-              const findings = await diffHygiene(this.ws(run).repo, run.project.base, 'main').catch(() => null);
-              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings });
+              // Whether Python imports were checked goes with it, so the report never implies they were.
+              let imports: { importsChecked: boolean; importsUnread: string[] } | null = null;
+              const findings = await diffHygiene(this.ws(run).repo, run.project.base, 'main', { onImports: (ok, unread) => (imports = { importsChecked: ok, importsUnread: unread }) }).catch(() => null);
+              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings, ...(imports ?? {}) });
             }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;

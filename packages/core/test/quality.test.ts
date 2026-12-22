@@ -692,7 +692,11 @@ test('the second look: reviews of code in a project get it, and what the final c
     assert.match(review.prompt, /## A second look at maintainability/);
     const make = agent.requests.find((r) => /## Your turn: T1/.test(r.prompt))!;
     assert.doesNotMatch(make.prompt, /## A second look/, 'makers are not given it');
-    assert.ok(t.store.eventsAfter(run.id, 0, 999).some((e) => e.type === 'hygiene.checked'));
+    const checked = t.store.eventsAfter(run.id, 0, 999).filter((e) => e.type === 'hygiene.checked').at(-1);
+    assert.ok(checked);
+    // The change touched app.py, so the end says whether its imports were checked.
+    assert.equal(typeof checked.data.importsChecked, 'boolean');
+    assert.ok(Array.isArray(checked.data.importsUnread));
   } finally {
     await t.cleanup();
     p.done();

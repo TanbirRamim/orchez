@@ -140,6 +140,25 @@ test('the second look at the end: a tool’s cache left in the change is worth a
   }
 });
 
+test('the second look at the end: Python imports it couldn’t check or read are a note for information', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    const hygieneNotes = () => runReport(t.store, run.id, { finalTree: 't' }).notes.filter((n) => n.kind === 'hygiene');
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: false, importsUnread: [] });
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t check Python imports in the final code (no working Python 3.8 or newer).']]);
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: true, importsUnread: ['a.py', 'b.py'] });
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t read the imports in 2 Python files of the final code (a.py, b.py).']]);
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: true, importsUnread: [] });
+    assert.deepEqual(hygieneNotes(), []);
+    // Older events say nothing about imports.
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [] });
+    assert.deepEqual(hygieneNotes(), []);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('an older run’s plain-string concerns still count as worth a look', async () => {
   const t = setup();
   try {
