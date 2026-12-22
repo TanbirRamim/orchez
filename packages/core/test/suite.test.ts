@@ -670,3 +670,11 @@ test('a review relying on a green run Orchez can’t read in full is told what i
   const py = recOf('==== 3 passed in 0.1s ====', true, { by: 'fixer' });
   assert.doesNotMatch(evidenceBriefing('python -m pytest', { record: py, verdict: judgeSuite(py, null) }, (id) => id, 'reviewing'), /skipped or removed/);
 });
+
+test('pnpm -r with the workspace root too ("Scope: all N workspace projects") is read like any other pnpm -r', () => {
+  const out = runnerOutput('pnpm-r').replace(/^Scope: \d+ of \d+ workspace projects/m, 'Scope: all 6 workspace projects');
+  assert.match(out, /^Scope: all 6 workspace projects/m);
+  const p = parseTestOutput(out)!;
+  assert.equal(p.counts.passed, 471 + 25 + 37 + 34 + 38);
+  assert.equal(p.complete, false);
+});

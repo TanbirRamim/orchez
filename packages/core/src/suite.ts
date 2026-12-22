@@ -95,7 +95,7 @@ const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
 export function parseTestOutput(raw: string): ParsedSuite | null {
   let lines = stripAnsi(raw).split('\n');
   // pnpm -r puts "<package folder> <script>: " in front of every line a package's script prints.
-  if (lines.some((l) => /^Scope: \d+ of \d+ workspace projects/.test(l))) lines = lines.map((l) => l.replace(/^\S+ [\w:.-]+: /, ''));
+  if (lines.some((l) => /^Scope: (?:\d+ of \d+|all \d+) workspace projects/.test(l))) lines = lines.map((l) => l.replace(/^\S+ [\w:.-]+: /, ''));
   const found = [pytest(lines), vitest(lines), jest(lines), nodeTest(lines), cargo(lines), goTest(lines)].filter((x): x is ParsedSuite & { sections: number } => !!x);
   if (!found.length) return null;
   // A runner that stopped at the first failure (pytest -x, jest --bail, cargo's fail-fast across
