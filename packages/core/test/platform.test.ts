@@ -217,6 +217,15 @@ test('planSpawn on Windows: .exe runs directly; a .js/.mjs script runs with node
   assert.throws(() => planSpawn('nope', ['x'], { platform: 'win32', env, isExecutable }), (err: NodeJS.ErrnoException) => err.code === 'ENOENT' && /spawn nope ENOENT/.test(err.message));
 });
 
+test('planSpawn on Windows: a script with no node on PATH runs with this process only when it is node', () => {
+  const env = { PATH: 'C:\\bin', PATHEXT: '.EXE;.CMD' };
+  const isExecutable = winFiles('C:\\t\\fake-claude.mjs');
+  const plan = (execPath: string) => planSpawn('C:\\t\\fake-claude.mjs', ['-p'], { platform: 'win32', env, isExecutable, execPath });
+  assert.equal(plan('C:\\Program Files\\nodejs\\node.exe').command, 'C:\\Program Files\\nodejs\\node.exe');
+  // Inside the desktop app this process is the engine host: never start another one.
+  assert.throws(() => plan('C:\\Users\\me\\AppData\\Local\\Orchez\\orchez-host.exe'), (err: NodeJS.ErrnoException) => err.code === 'ENOENT');
+});
+
 test('planSpawn on POSIX changes nothing, except that a relative path is made full from Orchez\'s folder', () => {
   assert.deepEqual(planSpawn('claude', ['-p', ''], { platform: 'linux' }), { command: 'claude', args: ['-p', ''], windowsVerbatimArguments: false, via: 'direct' });
   assert.equal(planSpawn('/opt/claude', [], { platform: 'linux' }).command, '/opt/claude');

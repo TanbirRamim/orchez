@@ -463,3 +463,122 @@ test('start with more turns: a whole number from 1 to 1000 in a JSON object, nev
     await t.done();
   }
 });
+
+test('a bundled host passes its own web folder and version: /api/health reports it and the folder is served', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-opts-'));
+  const web = join(home, 'web');
+  mkdirSync(join(web, 'assets'), { recursive: true });
+  writeFileSync(join(web, 'index.html'), '<!doctype html><title>bundled</title>');
+  writeFileSync(join(web, 'assets', 'a.js'), 'console.log(1)');
+  try {
+    const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: web, version: '9.8.7' });
+    try {
+      const h = await (await fetch(`http://127.0.0.1:${d.port}/api/health`)).json();
+      assert.equal(h.version, '9.8.7');
+      assert.equal(d.hasWeb, true);
+      assert.match(await (await fetch(`http://127.0.0.1:${d.port}/`)).text(), /bundled/);
+      assert.equal((await fetch(`http://127.0.0.1:${d.port}/assets/a.js`)).status, 200);
+    } finally {
+      await d.close();
+    }
+    // null: the API only, and no web app is claimed.
+    const api = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+    try {
+      assert.equal(api.hasWeb, false);
+      assert.match(await (await fetch(`http://127.0.0.1:${api.port}/`)).text(), /web UI is not built/);
+    } finally {
+      await api.close();
+    }
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a daemon that cannot take its port closes the database it opened', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-port-'));
+  const providers = new ProviderRegistry([new MockProvider({ latencyMs: 0 })]);
+  const first = await startDaemon({ home, port: 0, providers, quiet: true, webDist: null });
+  const realClose = Store.prototype.close;
+  let closed = 0;
+  Store.prototype.close = function (this: Store) {
+    closed++;
+    return realClose.call(this);
+  };
+  try {
+    // The desktop host tries one port after another; each miss must not leave a database open.
+    await assert.rejects(startDaemon({ home, port: first.port, providers, quiet: true, webDist: null }), /EADDRINUSE/);
+    assert.equal(closed, 1);
+  } finally {
+    Store.prototype.close = realClose;
+    await first.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('closing the daemon does not wait for an open event stream (a run page left open)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-sse-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  let closed = false;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  try {
+    const run = await d.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+    const res = await fetch(`http://127.0.0.1:${d.port}/api/runs/${run.id}/events?after=0`);
+    assert.equal(res.headers.get('content-type')?.split(';')[0], 'text/event-stream');
+    reader = res.body!.getReader();
+    await reader.read(); // the stream is open and has said something
+    const t = Date.now();
+    const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 3000).unref());
+    const outcome = await Promise.race([d.close().then(() => 'closed' as const), timeout]);
+    assert.equal(outcome, 'closed', 'close() finished with the stream still open');
+    closed = true;
+    assert.ok(Date.now() - t < 3000);
+    // The client sees the stream end instead of hanging on a dead daemon.
+    const r = reader;
+    await r.read().then(
+      async function drain(x): Promise<void> {
+        if (!x.done) return r.read().then(drain);
+      },
+      () => undefined,
+    );
+  } finally {
+    if (!closed) {
+      await reader?.cancel().catch(() => undefined);
+      await d.close();
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('many open run pages add no listener per stream to one shared signal (no MaxListenersExceededWarning)', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-sse-many-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  const warnings: string[] = [];
+  const onWarning = (w: Error) => warnings.push(`${w.name}: ${w.message}`);
+  process.on('warning', onWarning);
+  const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
+  let closed = false;
+  try {
+    const run = await d.engine.createRun({ task: 'job', providerId: 'mock', teamSize: 2 });
+    for (let i = 0; i < 15; i++) {
+      const res = await fetch(`http://127.0.0.1:${d.port}/api/runs/${run.id}/events?after=0`);
+      const reader = res.body!.getReader();
+      readers.push(reader);
+      await reader.read(); // this stream's loop is running
+    }
+    await new Promise((r) => setTimeout(r, 50)); // warnings are emitted on a later tick
+    assert.deepEqual(warnings.filter((w) => w.startsWith('MaxListenersExceededWarning')), []);
+    await d.close();
+    closed = true;
+    // Shutting down still ends every one of them.
+    for (const r of readers) {
+      while (!(await r.read().catch(() => ({ done: true }))).done);
+    }
+  } finally {
+    process.off('warning', onWarning);
+    if (!closed) {
+      await Promise.all(readers.map((r) => r.cancel().catch(() => undefined)));
+      await d.close();
+    }
+    rmSync(home, { recursive: true, force: true });
+  }
+});

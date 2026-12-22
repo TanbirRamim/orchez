@@ -1,0 +1,6 @@
+{
+  "extends": "../../tsconfig.base.json",
+  // vite/client: the pages import CSS for its side effects, which TypeScript 7 checks.
+  "compilerOptions": { "lib": ["ES2023", "DOM", "DOM.Iterable"], "types": ["node", "vite/client"] },
+  "include": ["host/src", "host/test", "ui/src"]
+}

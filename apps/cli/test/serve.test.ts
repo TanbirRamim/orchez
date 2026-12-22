@@ -49,10 +49,14 @@ test('the web app is rebuilt only when a file it is built from is newer', () => 
     assert.equal(webIsStale(web, root), true, 'never built');
     mkdirSync(join(web, 'dist'));
     writeFileSync(join(web, 'dist/index.html'), 'x');
+    // Dated explicitly: Windows file times move in clock ticks (up to ~16 ms), so a source written
+    // right after the build could get the build's own time and not count as newer.
     const past = new Date(Date.now() - 60_000);
+    const builtAt = new Date(Date.now() - 30_000);
     for (const f of ['src/App.tsx', 'src']) utimesSync(join(web, f), past, past);
     utimesSync(join(root, 'packages/core/src/describe.ts'), past, past);
     utimesSync(join(root, 'packages/core/src'), past, past);
+    utimesSync(join(web, 'dist/index.html'), builtAt, builtAt);
     assert.equal(webIsStale(web, root), false, 'built after every source');
     writeFileSync(join(root, 'packages/core/src/describe.ts'), 'y');
     assert.equal(webIsStale(web, root), true, 'core code the web app imports changed');
