@@ -11,7 +11,7 @@ These are known problems that are not fixed yet. Everything here has been looked
 
 ## Checks and plans
 
-- **Checks don't click through a page.** Orchez opens the result's web page for reviewers and hands them errors, text, controls, layout and screenshots, but nothing clicks buttons or fills forms yet. A check can still run the page's logic with Node in its sandbox.
+- **Checks try a page with a small set of steps only.** A review or check can click, type, press keys, wait for something, expect text or a state, and open another page of the result. There is no dragging, hovering or file upload, and the steps never run script in the page. A check can still run the page's logic with Node in its sandbox.
 - **Agents can't use the internet.** Research and travel jobs rely on what the model already knows. Planners and agents are told so, and plans ask them to say when a fact or price may be out of date.
 - **On Linux, checks need `bubblewrap` and `socat`** for Claude Code's sandbox. Without them, checks can't run code; they still get Orchez's look at a web page, and the finish says what was only read.
 

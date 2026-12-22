@@ -18,7 +18,7 @@ npx orchez serve
 ```
 
 ```text
-  Orchez 0.2.0
+  Orchez 0.3.0
 
   Local      http://localhost:4317
   Runs       ~/.orchez

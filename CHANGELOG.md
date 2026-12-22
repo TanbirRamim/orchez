@@ -6,8 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
+The quality of what the team hands you, and running where you work: your own repositories, Windows and Linux, and a desktop app.
+
 ### Added
 
+- A desktop app for macOS (Apple silicon and Intel), Windows and Linux: Orchez in a window, with no terminal and no Node.js to install. It checks for git and the AI tools on first start, runs the engine inside the app (or uses an `orchez serve` that's already running), shows in the tray or menu bar whether a team is working or needs you, sends notifications, and keeps API keys in the system keychain. Builds are unsigned for now; the release notes say how to open them.
+- Windows and Linux. Orchez runs on Windows 10/11 with Git for Windows, and CI runs every test on Windows, macOS and Ubuntu with Node 22 and 24.
+- Checks click, type and press keys in the page. A review or the final check lists steps (click, type, press, wait for, expect, open), and Orchez runs them in its headless Chrome with a screenshot after each one. Orchez decides pass or fail, not the agent. A failing step sends the work back with the step, what Orchez saw and the screenshot; a final check that finds something wrong sends the finished task back to its owner and runs again after the fix. "Tried the page" is a new check method, and it counts only when every step passed and at least one clicked, typed or pressed something.
 - Work in an existing project. Point Orchez at a git repository (**Work in an existing project** in the app, `--project <folder>` in the CLI) and the team works on a copy of its last commit. The planner sees the file tree, README, build files, CONTRIBUTING.md and the test command Orchez found. When the run is done, the changes come back as one commit on a new branch `orchez/<job>` in your repository; your checked-out branch and files are never touched. The Result tab shows only the changed files, with diffs, and the commands to merge or delete the branch. `orchez handback <run>` hands back a paused or stopped run's work. A dirty repository, a folder that isn't one, a repository mid-merge and projects outside your home folder (or `ORCHEZ_PROJECT_ROOTS`) are refused with what to do. An ignored `node_modules` or venv is linked, read-only, into the folders of agents that run code in the sandbox, so tests run. A second hand-back adds a commit on top of the first, so a branch you already merged only brings the new work.
 - Lean runs in a project: the test suite runs once on the starting commit (macOS), so failures from before the run are listed as "already failing before this run" and never blamed on it. A review of exactly the code a maker ran the whole suite on reuses that run instead of running it again, and a one-task job skips a final check its review already did, when the suite passed on that code. The test sandbox connects to nothing beyond this computer and can't reach or take Orchez's own ports there, and Orchez drives its Chrome over a pipe (macOS and Linux), so it has no DevTools port. Only pytest, jest and vitest results get reuse with old failures and can skip the final check; other runners' green runs are shown as passing, and their final check always runs.
 - **Done, with notes**: a check that passes with a reservation, tests that fail now but passed before, and flaky tests end the run in amber, with each note on the Result screen and in the CLI summary. Each note has a level: blocking, worth a look, or info. Only the first two make the run amber; info notes (a docs build that wasn't possible here, something outside the change) are folded away (`orchez log <run> --verbose` shows them). An unmet criterion is always blocking, and an unconfirmed criterion or a test that can't fail is always worth a look.
@@ -22,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Makers run code too. With Claude Code and checks on, every agent gets the sandboxed `Bash` that reviews and checks had, so work is run before it's handed over, not first by the reviewer. `--no-verify` still turns it off for everyone.
 - The CLI's cost line now includes planning.
+- Only an approving review or check vouches for work. A check that gives no verdict reopens nothing, but the tasks it looked at are no longer counted as verified by it.
+- The final check waits for every work task. A task nobody reviewed, or whose review only read it, counts by the final check if that ran after it, and the run report says so in a new `inFinalCheck` field (the check's task id). This is separate from `coveredBy`, which marks a check skipped in a lean run.
 - The planner writes shorter job cards (at most three items per list), which cut planning from about 11 to 9 seconds on a bug fix.
 
 ### Fixed
@@ -29,7 +38,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - No lost work when Claude Code leaves a command running. Once it has answered, Orchez waits 5 seconds and then stops what it left running, instead of waiting for the turn's time limit and throwing the answer away. A turn that runs out of time after it answered keeps the answer.
 - Copying a project no longer fails now and then when git packs the repository in the background at the same moment: the copy is tried again.
 - A project Orchez can't use is no longer called "a bug in Orchez" in the CLI.
-
+- Orchez's own git commands no longer start git's background upkeep (`git maintenance`, automatic `gc`). Its lock in `.git/objects` could make deleting a run or copying a project fail.
+- On Windows: runs no longer pause on every turn (git's long worktree paths are now matched with Windows' short temp paths), git, the agent CLIs and node are always started by full path rather than looked up in the agent's folder first, preview reads refuse symbolic links without `O_NOFOLLOW`, and `orchez serve` and `orchez open` stop on a shutdown message from the app as well as on Ctrl-C.
+- A job card opened again right after saving no longer starts from the old version, which made its next save fail with "changed elsewhere". The result page server never reads through a link on Windows either.
 - A question to you stays open until you answer it. An agent that asks you something and reports its task done in the same turn no longer closes the question: the task waits under "Needs you". Your answer is recorded on the task and every later turn in the run sees it, so the reviewer and the final check no longer reject work because "the answer isn't written down". Agents can also ask with a `question` field in their report.
 - The Result screen's "The team asks you" lists only questions that are still open, not old "I'm blocked" messages you already answered.
 - ⌘S (Ctrl+S) in a job card saves wherever focus is. After a click on empty space in the sheet it used to fall through to the browser's "Save page" and nothing was saved.
@@ -122,7 +133,8 @@ First public version.
 - API keys are never stored, and are removed from the environment of subscription CLIs so a stray key can't bill an API account.
 - The daemon only answers on localhost and refuses cross-origin requests.
 
-[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/TanbirRamim/orchez/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/TanbirRamim/orchez/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/TanbirRamim/orchez/compare/v0.1.0...v0.2.0
 [0.1.1]: https://www.npmjs.com/package/orchez/v/0.1.1
 [0.1.0]: https://github.com/TanbirRamim/orchez/releases/tag/v0.1.0
