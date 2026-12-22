@@ -567,18 +567,21 @@ fn restart_for_key_change(phase: &Phase, active: usize) -> bool {
 /// Apply changed keys: restart our engine if no job is running; otherwise say so.
 fn after_key_change(app: &AppHandle) -> KeyChange {
     let st = state(app);
-    st.engine.keys_changed();
+    let change = st.engine.keys_changed();
     let active = st.summary.lock().unwrap().active;
     let phase = st.engine.phase();
     let external = matches!(phase, Phase::Ready { owned: false, .. });
     let restarted = restart_for_key_change(&phase, active);
     if restarted {
         let a = app.clone();
-        std::thread::spawn(move || {
-            restart_engine_blocking(&a);
-            if state(&a).daemon_page.lock().unwrap().is_some() {
-                open_daemon_page(&a);
+        std::thread::spawn(move || match state(&a).engine.restart_for_keys(change, || start_options(&a)) {
+            Some(phase) => {
+                after_start(&a, phase);
+                if state(&a).daemon_page.lock().unwrap().is_some() {
+                    open_daemon_page(&a);
+                }
             }
+            None => log(&a, "keys: a later start already read this change"),
         });
     }
     KeyChange { restarted, active, external }

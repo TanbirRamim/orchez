@@ -70,6 +70,8 @@ pub struct Engine {
     pub restarts: Mutex<u32>,
     /// Counts key changes (saved or deleted): a start knows whether the keys it read are current.
     keys_gen: AtomicU64,
+    /// The key change the last start read the keys at.
+    keys_read: AtomicU64,
     bin: PathBuf,
     start_timeout: Duration,
 }
@@ -137,6 +139,7 @@ impl Engine {
             phase: Mutex::new(Phase::Starting),
             restarts: Mutex::new(0),
             keys_gen: AtomicU64::new(0),
+            keys_read: AtomicU64::new(0),
             bin,
             start_timeout,
         }
@@ -166,11 +169,9 @@ impl Engine {
     /// Under the lifecycle lock: the options read before it, or read again if a key changed
     /// while this start waited for the lock (rare; quitting may wait for that one read).
     fn current_opts(&self, read: (u64, StartOptions), opts: &impl Fn() -> StartOptions) -> (u64, StartOptions) {
-        if self.keys_gen.load(Ordering::SeqCst) == read.0 {
-            read
-        } else {
-            self.read_opts(opts)
-        }
+        let current = if self.keys_gen.load(Ordering::SeqCst) == read.0 { read } else { self.read_opts(opts) };
+        self.keys_read.store(current.0, Ordering::SeqCst);
+        current
     }
 
     fn running(&self) -> bool {
@@ -189,6 +190,22 @@ impl Engine {
             stop_child(c, &*opts.log);
         }
         self.start_locked(opts)
+    }
+
+    /// Restart for key change `change` (from keys_changed): like `start`, unless a start that
+    /// read the keys after that change already ran, as when several keys are saved while one
+    /// start runs. None then: nothing to do.
+    pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions) -> Option<Phase> {
+        let read = self.read_opts(&opts);
+        let _g = lock(&self.lifecycle);
+        if self.keys_read.load(Ordering::SeqCst) >= change {
+            return None;
+        }
+        let (_, opts) = self.current_opts(read, &opts);
+        if let Some(c) = lock(&self.child).take() {
+            stop_child(c, &*opts.log);
+        }
+        Some(self.start_locked(opts))
     }
 
     /// Like `start`, but leaves a running engine of ours alone (someone else already
@@ -418,7 +435,7 @@ mod tests {
             let bin = dir.join("orchez-host");
             std::fs::write(
                 &bin,
-                "#!/bin/sh\necho $$ >> \"$FAKE_HOST_PIDS\"\n[ \"$FAKE_HOST_MODE\" = silent ] || echo '{\"type\":\"ready\",\"port\":4999,\"ms\":1}'\ncat > /dev/null\n",
+                "#!/bin/sh\necho $$ >> \"$FAKE_HOST_PIDS\"\n[ \"$FAKE_HOST_MODE\" = slow ] && sleep 0.4\n[ \"$FAKE_HOST_MODE\" = silent ] || echo '{\"type\":\"ready\",\"port\":4999,\"ms\":1}'\ncat > /dev/null\n",
             )
             .unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -577,6 +594,38 @@ mod tests {
             fake.opts("ready")
         });
         assert_eq!(reads.load(Ordering::SeqCst), 1, "no change, no second read");
+        e.stop(&|_| {});
+    }
+
+    /// Three keys pasted while the engine starts: one restart picks up all three, not three
+    /// stop-and-start cycles one after another.
+    #[cfg(unix)]
+    #[test]
+    fn key_changes_queued_during_a_start_restart_the_engine_once() {
+        let fake = std::sync::Arc::new(FakeHost::new("coalesce"));
+        let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
+        let first = {
+            let (e, fake) = (e.clone(), fake.clone());
+            std::thread::spawn(move || e.start(|| fake.opts("slow")))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let restarts: Vec<_> = (0..3)
+            .map(|_| e.keys_changed())
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|change| {
+                let (e, fake) = (e.clone(), fake.clone());
+                std::thread::spawn(move || e.restart_for_keys(change, || fake.opts("ready")))
+            })
+            .collect();
+        assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
+        let done: Vec<_> = restarts.into_iter().map(|t| t.join().unwrap()).collect();
+        assert_eq!(done.iter().filter(|p| p.is_some()).count(), 1, "{done:?}");
+        assert_eq!(fake.pids().len(), 2, "the first engine and one restart");
+        // A change no start has read yet still restarts.
+        let change = e.keys_changed();
+        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready")), Some(Phase::Ready { .. })));
+        assert_eq!(fake.pids().len(), 3);
         e.stop(&|_| {});
     }
 
