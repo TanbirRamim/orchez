@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, resolve, sep } from 'node:path';
+import { isAbsolute, join, resolve, sep } from 'node:path';
 import {
   ProjectError,
   Workspace,
@@ -684,8 +684,9 @@ test('links the team made: listed with where they point; ones leading outside th
     for (const target of [join(homedir(), '.aws', 'credentials'), '../../etc/passwd', 'src/../../outside', '/etc/hosts']) {
       const run = await runFor(info, (main) => symlinkSync(target, join(main, 'creds')));
       const listed = await projectChanges(join(run.workspace, 'main'), info.head);
-      // As git stores it: Git for Windows writes a link's target with forward slashes.
-      assert.equal(listed[0].link, process.platform === 'win32' ? target.replace(/\\/g, '/') : target);
+      // As git stores it. On Windows, Node makes an absolute target a full one with its drive
+      // (/etc/hosts becomes D:\etc\hosts), and Git for Windows writes it with forward slashes.
+      assert.equal(listed[0].link, process.platform === 'win32' ? (isAbsolute(target) ? resolve(target) : target).replace(/\\/g, '/') : target);
       const before = (await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout;
       await rejects(handBackProject(run, { roots }), /creds is a link to .* outside the project[\s\S]*The work is still in/);
       assert.equal((await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout, before, target);
