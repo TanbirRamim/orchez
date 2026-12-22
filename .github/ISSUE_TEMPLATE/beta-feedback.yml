@@ -1,0 +1,43 @@
+name: Beta feedback
+description: You tried a beta of the Orchez desktop app. Tell me how it went, good or bad.
+title: "Beta feedback: "
+labels: ["beta", "needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying the beta. Short answers are fine. Please leave out API keys and anything private from your projects.
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      description: The beta you downloaded and where you ran it.
+      placeholder: 0.3.0-beta.1 on macOS 15 (Apple silicon) / Windows 11 / Ubuntu 24.04
+    validations:
+      required: true
+  - type: input
+    id: ai
+    attributes:
+      label: Which AI did you use?
+      placeholder: Claude Code, Codex, Ollama, an API key, or Demo (no AI)
+  - type: textarea
+    id: tried
+    attributes:
+      label: What did you try?
+      description: The job you gave it, roughly, and whether it was a new folder or an existing project.
+    validations:
+      required: true
+  - type: textarea
+    id: broke
+    attributes:
+      label: What broke or confused you?
+      description: Anything that failed, looked wrong, or made you stop. Screenshots help.
+  - type: textarea
+    id: liked
+    attributes:
+      label: What did you like?
+  - type: textarea
+    id: install
+    attributes:
+      label: Installing and first start
+      description: Anything about the download, the "Open Anyway" / SmartScreen step, or the setup check.

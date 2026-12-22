@@ -8,7 +8,7 @@ These are known problems that are not fixed yet. Everything here has been looked
 - **The Team header names the run's provider, not each agent's.** If you switch every agent to another provider, the header still says "Working with" the one the run started with, and the agent cards don't show their own provider yet. Each agent does use the provider you picked for it.
 - **A run whose planning failed has an empty Team tab.** The run header shows the reason and a Plan again button, but the Team tab itself has no sentence. Plan again can't switch to another AI.
 - **The agent drawer has no focus trap.** Focus moves into the drawer when it opens and Escape closes it, but Tab can still move to the page behind it.
-- **Usage and cost are not shown.** Each turn records its token usage and the cost the CLI reports, but the app doesn't add them up or show them yet. With Claude Code on a subscription the cost figure is the API-equivalent price, not what you pay.
+- **Cost is incomplete, and the web UI doesn't show it.** With Claude Code, the CLI shows the API-equivalent cost of agent turns at the end of a run (OpenRouter reports its real price, the other providers none), but the planning call isn't recorded, so the total is a little low. The web UI doesn't show cost yet. With Claude Code on a subscription the cost figure is the API-equivalent price, not what you pay.
 
 ## Checks and plans
 
