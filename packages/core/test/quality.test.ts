@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -233,11 +233,17 @@ test('acceptance on turns that can’t run code: the system prompt and the brief
       return { entry, title: 'Bar', text: 'Progress 50%', headings: [], controls: [], imageProblems: [], errors: [], blocked: [], views: [] };
     },
   };
-  for (const page of [false, true]) {
+  // A page Orchez couldn't open shows nothing: no criterion is ticked from it.
+  const broken: PageRenderer = {
+    async check(): Promise<PageCheck> {
+      throw new Error('Chrome did not start');
+    },
+  };
+  for (const state of ['none', 'given', 'failed'] as const) {
     const agent = new Blind({ review: [], check: [] });
-    const t = setup({ extra: [agent], ...(page ? { renderer } : {}) });
+    const t = setup({ extra: [agent], ...(state === 'given' ? { renderer } : state === 'failed' ? { renderer: broken } : {}) });
     const p = await project();
-    if (page) {
+    if (state !== 'none') {
       writeFileSync(join(p.dir, 'index.html'), '<!doctype html><title>Bar</title><p>Progress 50%</p>\n');
       await git(p.dir, ['add', '-A']);
       await git(p.dir, ['commit', '-q', '-m', 'page']);
@@ -250,11 +256,14 @@ test('acceptance on turns that can’t run code: the system prompt and the brief
       assert.match(review.system, /reading alone never makes a criterion met/);
       assert.match(review.prompt, /Leave out of "acceptance" each one only running could confirm/);
       assert.doesNotMatch(`${review.system}\n${review.prompt}`, /otherwise false|Approve only when every criterion this task covers is met/);
-      if (page) {
+      if (state === 'given') {
         assert.match(review.prompt, /## Orchez opened index\.html for you/);
-        assert.match(review.system, /the page Orchez opened for you on this turn, or a run Orchez recorded/);
+        assert.match(review.system, /or the page Orchez opened for you at the start of this turn, shows it work/);
         assert.match(review.prompt, /Tick met a criterion that page shows working/);
-      } else assert.doesNotMatch(`${review.system}\n${review.prompt}`, /the page Orchez opened for you on this turn, or a run|page shows working/);
+      } else {
+        if (state === 'failed') assert.match(review.prompt, /## Orchez could not open index\.html/);
+        assert.doesNotMatch(`${review.system}\n${review.prompt}`, /page Orchez opened for you at the start of this turn|page shows working/);
+      }
     } finally {
       await t.cleanup();
       p.done();
@@ -609,7 +618,7 @@ test('diffHygiene: the pattern check reads a plain diff whatever the person’s 
   const r = await repoWith({ 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/y.py': 'from typing_extensions import Self\n', '.team/notes.py': 'from six import moves\n', 'other/x.py': 'from six import moves\n' });
   try {
     // Repository config stands in for ~/.gitconfig: an external diff tool, colour, other prefixes.
-    for (const [k, v] of [['diff.external', 'sh -c "echo not a diff"'], ['color.ui', 'always'], ['color.diff', 'always'], ['color.grep', 'always'], ['diff.srcPrefix', 'old/'], ['diff.dstPrefix', 'new/'], ['diff.noprefix', 'false']]) await git(r.dir, ['config', k, v]);
+    for (const [k, v] of [['diff.external', 'sh -c "echo not a diff"'], ['color.ui', 'always'], ['color.diff', 'always'], ['color.grep', 'always'], ['diff.srcPrefix', 'old/'], ['diff.dstPrefix', 'new/'], ['diff.noprefix', 'false'], ['grep.column', 'true'], ['grep.fullName', 'false'], ['diff.renames', 'false']]) await git(r.dir, ['config', k, v]);
     await r.change({ 'pkg/z.py': 'from typing import Self\n', '.team/notes.py': 'x = 1\n' });
     const said: boolean[] = [];
     assert.deepEqual(
@@ -622,29 +631,77 @@ test('diffHygiene: the pattern check reads a plain diff whatever the person’s 
   }
 });
 
-test('diffHygiene: an import moved into a new file is not a leftover; deleted and renamed files remove no pattern', async () => {
+test('diffHygiene: an import moved into a new file is not a leftover; a new file on the old pattern is one', async () => {
   const r = await repoWith({
     'pkg/old.py': 'from helpers import thing\n\ndef f():\n    return thing()\n',
-    'bin/tool': 'from six import moves\n',
-    '.team/notes': 'from six import moves\n',
-    'bin/other': 'from six import moves\n',
+    'pkg/a.py': 'from typing_extensions import Self\n\nclass A:\n    def me(self) -> Self:\n        return self\n',
+    'pkg/y.py': 'from typing_extensions import Self\n',
   });
   try {
-    await r.change({ 'pkg/old.py': 'x = 1\n', 'pkg/new.py': 'from helpers import thing\n\ndef f():\n    return thing()\n', 'bin/tool': null, 'bin/tool2': 'from six import moves\n', '.team/notes': null });
-    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), []);
+    await r.change({
+      // A refactor: f and its import move to a new file; old.py no longer uses `thing`.
+      'pkg/old.py': 'x = 1\n',
+      'pkg/new.py': 'from helpers import thing\n\ndef f():\n    return thing()\n',
+      // A migration: a.py still uses Self, from typing now; a new file is written on the old import.
+      'pkg/a.py': 'from typing import Self\n\nclass A:\n    def me(self) -> Self:\n        return self\n',
+      'pkg/b.py': 'from typing_extensions import Self\n',
+    });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), [
+      'pkg/b.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/a.py.',
+      'pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/a.py.',
+    ]);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
 });
 
-test('diffHygiene: file names with spaces or accents, and an added line that looks like a header, are read right', async () => {
+test('diffHygiene: deleted files and type changes remove no pattern; a renamed and edited file does', async () => {
+  const body = Array.from({ length: 30 }, (_, i) => `def f${i}():\n    return ${i}\n`).join('');
+  const r = await repoWith({
+    'bin/tool': 'from six import moves\n',
+    'bin/other': 'from six import moves\n',
+    '.team/notes': 'from six import moves\n',
+    'bin/link': 'from six import moves\n',
+    'pkg/a.py': `from typing_extensions import Self\n${body}`,
+    'pkg/y.py': 'from typing_extensions import Self\n',
+  });
+  try {
+    await r.change({ 'bin/tool': null, '.team/notes': null });
+    if (process.platform !== 'win32') {
+      rmSync(join(r.dir, 'bin/link'));
+      symlinkSync('other', join(r.dir, 'bin/link'));
+    }
+    await git(r.dir, ['mv', 'pkg/a.py', 'pkg/b.py']);
+    await r.change({ 'pkg/b.py': `from typing import Self\n${body}` });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), ['pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/b.py.']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: file names with spaces, accents, quotes or tabs, and an added line that looks like a header, are read right', async () => {
   const body = 'x = 1\n'.repeat(5);
-  const r = await repoWith({ 'pkg/café.py': 'from typing_extensions import Self\n', 'pkg/my mod.py': 'from typing_extensions import Self\n', 'pkg/a.py': `${body}from typing_extensions import Self\n`, 'pkg/y.py': 'from typing_extensions import Self\n' });
+  const odd = process.platform === 'win32' ? null : 'pkg/q"t\tx.py';
+  const r = await repoWith({
+    'pkg/my mod.py': 'from typing_extensions import Self\n',
+    'pkg/café.py': 'from mock import patch\n',
+    'pkg/a.py': `${body}from pipes import quote\n`,
+    ...(odd ? { [odd]: 'from six import moves\n' } : {}),
+    'other/y.py': 'from typing_extensions import Self\nfrom mock import patch\nfrom pipes import quote\nfrom six import moves\n',
+  });
   try {
     // In a.py, a new first line "++ x" shows in the diff as "+++ x"; the removal comes in a later hunk.
-    await r.change({ 'pkg/café.py': 'from typing import Self\n', 'pkg/my mod.py': 'from typing import Self\n', 'pkg/a.py': `++ x\n${body}from typing import Self\n` });
-    const found = await diffHygiene(r.dir, r.base, 'HEAD', { python: null });
-    assert.deepEqual(found.map((f) => f.text), ['pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/a.py, pkg/café.py and 1 more.']);
+    await r.change({ 'pkg/my mod.py': 'x = 1\n', 'pkg/café.py': 'x = 1\n', 'pkg/a.py': `++ x\n${body}x = 2\n`, ...(odd ? { [odd]: 'x = 1\n' } : {}) });
+    const found = (await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text).sort();
+    assert.deepEqual(
+      found,
+      [
+        'other/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/my mod.py.',
+        'other/y.py:2 still has `from mock import patch`, which this change removed from pkg/café.py.',
+        'other/y.py:3 still has `from pipes import quote`, which this change removed from pkg/a.py.',
+        ...(odd ? ['other/y.py:4 still has `from six import moves`, which this change removed from pkg/q"t\tx.py.'] : []),
+      ].sort(),
+    );
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
@@ -662,12 +719,41 @@ test('diffHygiene: a pattern check that couldn’t run is said to be, not "none 
     const brief = secondLookBriefing([], 'review', { importsChecked: true, patternsChecked: false });
     assert.match(brief, /couldn’t look for files still on a pattern the change removed/);
     assert.doesNotMatch(brief, /no file still on a pattern/);
+    // When git can't even list the change, nothing was looked at, and nothing is "none found".
+    const look: string[] = [];
+    await diffHygiene(r.dir, 'no-such-commit', 'HEAD', { python: null, onStray: (ok) => look.push(`stray ${ok}`), onPatterns: (ok) => look.push(`patterns ${ok}`), onImports: () => look.push('imports') });
+    assert.deepEqual(look, ['stray false', 'patterns false']);
+    const blind = secondLookBriefing([], 'review', { strayChecked: false, patternsChecked: false });
+    assert.match(blind, /Orchez couldn’t run its second look here/);
+    assert.doesNotMatch(blind, /found no|reads imports in Python files only/);
     // A change with no Python files: imports weren't looked at, so nothing is claimed about them.
     const noPy = secondLookBriefing([], 'check');
     assert.doesNotMatch(noPy, /no unused or doubled imports/);
     assert.match(noPy, /reads imports in Python files only/);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: a found Python that starts but fails is looked for again next time', { skip: process.platform === 'win32' && 'the stand-in Python is a shell script' }, async () => {
+  const r = await repoWith({ 'a.py': 'x = 1\n' });
+  const bin = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'oz-py-')));
+  try {
+    await r.change({ 'a.py': 'x = 2\n' });
+    let probes = 0;
+    const gone = fakePython(bin, 'gone', 'echo "pyenv: version 3.12 is not installed" >&2; exit 127');
+    const pythons = pythonLookup(async () => {
+      probes++;
+      return { cmd: gone, args: [] };
+    });
+    const said: boolean[] = [];
+    await diffHygiene(r.dir, r.base, 'HEAD', { pythons, onImports: (ok) => said.push(ok) });
+    await pythons.get();
+    assert.deepEqual(said, [false]);
+    assert.equal(probes, 2, 'forgotten: the next look probes again');
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
   }
 });
 

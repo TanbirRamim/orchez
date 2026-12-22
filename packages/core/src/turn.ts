@@ -283,17 +283,23 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       let importsChecked: boolean | undefined;
       let importsUnread: string[] = [];
       let patternsChecked: boolean | undefined;
+      let strayChecked: boolean | undefined;
       const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id), {
         onImports: (ok, unread) => {
           importsChecked = ok;
           importsUnread = unread;
         },
         onPatterns: (ok) => (patternsChecked = ok),
+        onStray: (ok) => (strayChecked = ok),
       }).catch(() => {
+        // The look failed part way: nothing it said counts.
+        importsChecked = undefined;
+        importsUnread = [];
         patternsChecked = false;
+        strayChecked = false;
         return [];
       });
-      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked, importsUnread, patternsChecked });
+      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked, importsUnread, patternsChecked, strayChecked });
     }
     // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
     if (verifying && secondLook !== null) {

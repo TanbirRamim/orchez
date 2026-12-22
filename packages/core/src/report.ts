@@ -170,6 +170,7 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     const unread = Array.isArray(hygiene.data.importsUnread) ? (hygiene.data.importsUnread as string[]) : [];
     if (hygiene.data.importsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t check Python imports in the final code (Python 3.8 or newer is missing here, or it failed).' });
     else if (unread.length) notes.push({ kind: 'hygiene', level: 'info', text: `Orchez couldn’t read the imports in ${unread.length} Python file${unread.length === 1 ? '' : 's'} of the final code (${listOf(unread)}).` });
+    if (hygiene.data.strayChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t tell whether the final code adds binary files (git’s list of them failed).' });
     if (hygiene.data.patternsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git’s diff failed or was too large).' });
   }
   // New tests that pass on the starting code too can't tell the change from no change.

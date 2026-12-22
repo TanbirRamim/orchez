@@ -264,11 +264,13 @@ test('a check that can’t run code leaves open what only running could confirm,
   assert.match(system, /"acceptance": \[\{"id": "A1", "met": true/);
   // The page Orchez opened is seen work: a criterion it shows is met, in both texts.
   const paged = protocolInstructions('agentic', { verifying: true, acceptance: true, canRunCode: false, pageShown: true });
-  assert.match(paged, /"met" is true only when the page Orchez opened for you on this turn, or a run Orchez recorded on exactly this code, shows it work/);
-  assert.doesNotMatch(system, /the page Orchez opened for you on this turn, or a run/);
+  assert.match(paged, /"met" is true only when a run Orchez recorded on exactly this code, or the page Orchez opened for you at the start of this turn, shows it work/);
+  // The page is a snapshot from the start of the turn: a fix made after it isn't on it.
+  assert.match(paged, /not a criterion whose code you changed after/);
+  assert.doesNotMatch(system, /page Orchez opened for you at the start of this turn/);
   for (const role of ['review', 'check'] as const) {
     const page = acceptanceBriefing(criteria, role, { canRunCode: false, pageShown: true });
-    assert.match(page, /Tick met a criterion that page shows working/);
+    assert.match(page, /Tick met a criterion that page shows working and whose code you didn’t change afterwards/);
     assert.match(page, /Leave out of "acceptance" each one only running could confirm/);
     assert.doesNotMatch(acceptanceBriefing(criteria, role, { canRunCode: false }), /page shows/);
   }

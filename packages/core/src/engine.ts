@@ -1118,11 +1118,18 @@ export class Engine {
               // Whether Python imports were checked goes with it, so the report never implies they were.
               let imports: { importsChecked: boolean; importsUnread: string[] } | null = null;
               let patternsChecked = true;
+              let strayChecked = true;
               const findings = await diffHygiene(this.ws(run).repo, run.project.base, 'main', {
                 onImports: (ok, unread) => (imports = { importsChecked: ok, importsUnread: unread }),
                 onPatterns: (ok) => (patternsChecked = ok),
-              }).catch(() => null);
-              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings, patternsChecked, ...(imports ?? {}) });
+                onStray: (ok) => (strayChecked = ok),
+              }).catch(() => {
+                // The look failed: the report says what went unchecked instead of nothing.
+                patternsChecked = false;
+                strayChecked = false;
+                return [];
+              });
+              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings, patternsChecked, strayChecked, ...(imports ?? {}) });
             }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;

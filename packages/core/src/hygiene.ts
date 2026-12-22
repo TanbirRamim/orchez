@@ -41,6 +41,19 @@ function importsModule(text: string, mod: string): boolean {
   return new RegExp(`^\\s*(from\\s+${m}\\s+import\\b|import\\s+${m}\\b)|from\\s+['"]${m}['"]|require\\(['"]${m}['"]\\)`, 'm').test(text);
 }
 
+/** The names an import line binds: `from m import a, b as c` gives a and c; `import x.y` gives x. */
+export function importedNames(line: string): string[] {
+  const py = /^from\s+[\w.]+\s+import\s+\(?([^)]*)\)?$/.exec(line)?.[1] ?? (/['"]/.test(line) ? null : /^import\s+(.+)$/.exec(line)?.[1]);
+  const js = /^import\s+(.+?)\s+from\s+['"]/.exec(line)?.[1] ?? /^(?:const|let|var)\s+(.+?)\s*=\s*require\(/.exec(line)?.[1];
+  const clause = py ?? js;
+  if (!clause) return [];
+  return clause
+    .replace(/[{}]/g, ',')
+    .split(',')
+    .map((p) => p.trim().split(/\s+as\s+|\s*:\s*/).pop()!.trim().split('.')[0])
+    .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
+}
+
 /** A line without its indentation and a trailing comment (`# pragma: no cover`, `// eslint-disable-line`). */
 const bare = (line: string) => line.replace(/\s+(#|\/\/).*$/, '').trim();
 
@@ -264,23 +277,25 @@ const asciiJson = (v: unknown) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, 
 
 /**
  * What Python found in each file (null for a file it couldn't read), or `files: null` when the
- * check didn't run: no Python, a failure, a timeout, or an answer that isn't one. `startFailed`:
+ * check didn't run: no Python, a failure, a timeout, or an answer that isn't one. `broken`:
  * the Python couldn't be started at all (it may be gone).
  */
-async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<{ files: Record<string, PyFinding[] | null> | null; startFailed: boolean }> {
-  if (!Object.keys(files).length) return { files: {}, startFailed: false };
-  if (!python) return { files: null, startFailed: false };
+async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<{ files: Record<string, PyFinding[] | null> | null; broken: boolean }> {
+  if (!Object.keys(files).length) return { files: {}, broken: false };
+  if (!python) return { files: null, broken: false };
   let startFailed = false;
   const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-B', '-c', PY_RUN], stdin: `${asciiJson(PY_SCRIPT)}\n${asciiJson(files)}`, timeoutMs: 60_000, env: pythonEnv() }).catch(() => {
     startFailed = true;
     return null;
   });
-  if (r?.code !== 0 || r.aborted) return { files: null, startFailed };
+  // A Python that starts but fails (a pyenv shim for a version since removed exits 127) is as gone
+  // as one that can't start. A timeout on a large change is not: that Python works.
+  if (!r || r.aborted || r.code !== 0) return { files: null, broken: startFailed || (!!r && !r.aborted && r.code !== 0) };
   try {
     const out: unknown = JSON.parse(r.stdout);
-    return { files: out && typeof out === 'object' && !Array.isArray(out) ? (out as Record<string, PyFinding[] | null>) : null, startFailed };
+    return { files: out && typeof out === 'object' && !Array.isArray(out) ? (out as Record<string, PyFinding[] | null>) : null, broken: false };
   } catch {
-    return { files: null, startFailed };
+    return { files: null, broken: false };
   }
 }
 
@@ -335,11 +350,17 @@ export async function diffHygiene(
     onImports?: (checked: boolean, unread: string[]) => void;
     /** Whether the look for files still on a pattern the change removed really ran (git's diff can fail or be too large). */
     onPatterns?: (checked: boolean) => void;
+    /** Whether the look for new caches and binary files ran (git's lists of the change can fail). */
+    onStray?: (checked: boolean) => void;
+    /** Where the Python comes from when `python` isn't given (for tests; the process-wide lookup otherwise). */
+    pythons?: { get(): Promise<PythonCmd | null>; forget(): void };
   } = {},
 ): Promise<HygieneFinding[]> {
   const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
   const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
   if (names.code !== 0) {
+    // Nothing could be looked at: never "none found".
+    opts.onStray?.(false);
     opts.onPatterns?.(false);
     return [];
   }
@@ -351,6 +372,8 @@ export async function diffHygiene(
   // Files the change adds that a tool made, or that are binary: the text diff a review reads shows
   // them as one line, if at all.
   const numstat = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--numstat', '-z', '--diff-filter=A', base, head], { allowFail: true });
+  // Without it, a new binary file can't be told apart: the caches (known by name) are still found.
+  opts.onStray?.(numstat.code === 0);
   const binary = new Set(
     numstat.stdout
       .split('\0')
@@ -383,10 +406,11 @@ export async function diffHygiene(
     const was = c.status === 'A' ? null : await show(repo, base, c.path);
     if (was !== null) before[c.path] = was;
   }
-  const python = opts.python === undefined ? await hygienePython() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
+  const lookup = opts.pythons ?? pythons;
+  const python = opts.python === undefined ? await lookup.get() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
   const [now, was] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
   // The Python found earlier couldn't start: it may be gone, so the next look finds one again.
-  if (opts.python === undefined && (now.startFailed || was.startFailed)) pythons.forget();
+  if (opts.python === undefined && (now.broken || was.broken)) lookup.forget();
   // Checked only when Python read both sides. A file is unread when its new version wasn't read,
   // or its starting version wasn't (then old findings would look new): past the first 200 files,
   // too large, or Python couldn't parse it.
@@ -418,11 +442,12 @@ export async function diffHygiene(
   }
 
   // Lines the change removed as an old pattern (imports) that other files still have. No path
-  // list: every modified file is read, however many there are (`MT`: added and deleted files have
-  // no pattern to compare, and a deleted vendored file could make the diff huge). The person's diff
+  // list: every modified or renamed file is read, however many there are (`MR`, with renames found:
+  // a file moved and edited keeps its removals; added and deleted files, and type changes, have no
+  // pattern to compare, and a deleted vendored file could make the diff huge). The person's diff
   // settings (an external tool, colour, other prefixes, textconv) are turned off, and the paths
   // Orchez writes are left out here.
-  const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--no-renames', '-U0', '--diff-filter=MT', base, head], { allowFail: true });
+  const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '-M', '-U0', '--diff-filter=MR', base, head], { allowFail: true });
   // A failed diff, or one cut short at git()'s buffer, didn't look: say so instead of "none found".
   const patternsChecked = diff.code === 0;
   opts.onPatterns?.(patternsChecked);
@@ -438,7 +463,8 @@ export async function diffHygiene(
       continue;
     }
     if (header) {
-      if (line.startsWith('+++ ')) file = diffPath(line.slice(4));
+      // A side that isn't there (/dev/null) has no lines of a file to compare.
+      if (line.startsWith('+++ ')) file = line === '+++ /dev/null' ? '' : diffPath(line.slice(4));
       else if (line.startsWith('@@')) header = false;
       continue;
     }
@@ -460,26 +486,38 @@ export async function diffHygiene(
   };
   const addedFiles = new Set(changed.filter((c) => c.status === 'A').map((c) => c.path));
   for (const [text, from] of removed) {
-    // Moved, not removed: the change wrote it again somewhere.
-    if (added.has(text)) continue;
     // Only where the module is gone from a file is it an old pattern: `from typing import Optional`
     // folded into `from typing import Literal, Optional` is the same pattern, tidied.
     const mod = moduleOf(text);
     const gone: string[] = [];
     for (const f of from) if (!mod || !importsModule(await headOf(f), mod)) gone.push(f);
     if (!gone.length) continue;
-    const grep = await git(repo, ['-c', 'core.quotePath=false', 'grep', '--no-color', '-n', '-F', '-I', '-e', text, head], { allowFail: true });
+    // `-z`: path, line and text split by NUL, whatever the path holds; --no-column whatever grep.column says.
+    const grep = await git(repo, ['-c', 'core.quotePath=false', 'grep', '--no-color', '--no-column', '-n', '-z', '-F', '-I', '-e', text, head], { allowFail: true });
     const all = grep.stdout
       .split('\n')
-      .map((l) => /^[^:]+:([^:]+):(\d+):(.*)$/.exec(l))
-      .filter((m): m is RegExpExecArray => !!m && bare(m[3]) === text && !skip(m[1]));
-    // Moved into a file the change adds (a refactor that splits a module): the new file needs it.
-    if (all.some((m) => addedFiles.has(m[1]))) continue;
+      .map((l) => l.split('\0'))
+      .filter((p) => p.length >= 3 && p[0].startsWith(`${head}:`))
+      .map((p) => ({ file: p[0].slice(head.length + 1), line: Number(p[1]), text: p.slice(2).join('\0') }))
+      .filter((h) => bare(h.text) === text && !skip(h.file));
+    // Moved, not removed: the change wrote it again (in a file it changed or adds, as a refactor
+    // that splits a module does) and the files it came from no longer use what it imports. When
+    // they still do, the import was replaced, and every file on the old one is a leftover,
+    // a file the change adds included.
+    const names = importedNames(text);
+    const movedOut = async () => {
+      for (const f of gone) {
+        const now = await headOf(f);
+        if (names.some((n) => new RegExp(`(^|[^\\w$])${n.replace(/\$/g, '\\$')}([^\\w$]|$)`, 'm').test(now))) return false;
+      }
+      return true;
+    };
+    if ((added.has(text) || all.some((h) => addedFiles.has(h.file))) && (!names.length || (await movedOut()))) continue;
     // Code in the same language; a README showing an example is not code on the old pattern.
-    const hits = all.filter((m) => gone.some((f) => extOf(f) === extOf(m[1])));
-    for (const m of hits.slice(0, 3)) {
+    const hits = all.filter((h) => gone.some((f) => extOf(f) === extOf(h.file)));
+    for (const h of hits.slice(0, 3)) {
       const where = gone.slice(0, 2).join(', ');
-      findings.push({ kind: 'leftover', file: m[1], line: Number(m[2]), text: `${m[1]}:${m[2]} still has \`${text}\`, which this change removed from ${where}${gone.length > 2 ? ` and ${gone.length - 2} more` : ''}.` });
+      findings.push({ kind: 'leftover', file: h.file, line: h.line, text: `${h.file}:${h.line} still has \`${text}\`, which this change removed from ${where}${gone.length > 2 ? ` and ${gone.length - 2} more` : ''}.` });
     }
   }
   return findings.slice(0, MAX_FINDINGS);
@@ -495,17 +533,23 @@ export function secondLookBriefing(
     importsUnread?: string[];
     /** False when the look for files still on a removed pattern couldn't run. */
     patternsChecked?: boolean;
+    /** False when the look for new caches and binary files couldn't run (with patterns false too: nothing ran). */
+    strayChecked?: boolean;
   } = {},
 ): string {
   const lines = ['## A second look at maintainability'];
+  // Git couldn't even list the change (or the look failed): nothing was looked at.
+  const nothing = opts.strayChecked === false && opts.patternsChecked === false && opts.importsChecked !== true;
   const unread = opts.importsChecked === true ? (opts.importsUnread ?? []) : [];
   const n = unread.length;
   // What Orchez couldn't look at, so a quiet second look never reads as "all clear".
   const gaps: string[] = [];
-  if (opts.importsChecked === false) gaps.push('Orchez couldn’t check Python imports here (Python 3.8 or newer is missing here, or it failed), so read for unused or doubled imports yourself.');
+  if (nothing) gaps.push('Orchez couldn’t run its second look here, so read the change yourself for unused or doubled imports, files still on a pattern it removed, and caches or binary files it adds.');
+  else if (opts.importsChecked === false) gaps.push('Orchez couldn’t check Python imports here (Python 3.8 or newer is missing here, or it failed), so read for unused or doubled imports yourself.');
   else if (opts.importsChecked === undefined) gaps.push('Orchez reads imports in Python files only, so check the imports in the files this change touches yourself.');
-  if (n) gaps.push(`Orchez couldn’t read the imports in ${n} changed Python file${n === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${n > 5 ? ` and ${n - 5} more` : ''}), so read ${n === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`);
-  if (opts.patternsChecked === false) gaps.push('Orchez couldn’t look for files still on a pattern the change removed (git’s diff failed or was too large), so look for them yourself.');
+  if (n && !nothing) gaps.push(`Orchez couldn’t read the imports in ${n} changed Python file${n === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${n > 5 ? ` and ${n - 5} more` : ''}), so read ${n === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`);
+  if (!nothing && opts.strayChecked === false) gaps.push('Orchez couldn’t tell whether the change adds binary files (git’s list of them failed), so look at the new files yourself.');
+  if (!nothing && opts.patternsChecked === false) gaps.push('Orchez couldn’t look for files still on a pattern the change removed (git’s diff failed or was too large), so look for them yourself.');
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
     lines.push(
@@ -513,11 +557,11 @@ export function secondLookBriefing(
       // S0-Q4-r1 kept an example on the removed import as "outside rich/"; the blind review counted it.
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
-  } else {
+  } else if (!nothing) {
     // Only what was really looked at is "none found".
     const none = [
       ...(opts.importsChecked === true && !n ? ['no unused or doubled imports'] : []),
-      'no stray cache or binary file',
+      opts.strayChecked === false ? 'no stray cache' : 'no stray cache or binary file',
       ...(opts.patternsChecked === false ? [] : ['no file still on a pattern the change removed']),
       ...(opts.importsChecked === true && n ? ['no unused or doubled imports in the Python files it could read'] : []),
     ];
