@@ -648,6 +648,10 @@ test('an engine started without a daemon (the CLI) still closes the daemon’s p
     writeFileSync(join(home, 'ports', '1.json'), 'nonsense');
     assert.ok(engine().closedPorts().includes(5123));
     assert.ok(engine().closedPorts().includes(6004));
+    // The next daemon to announce its ports deletes the dead one's file (its pid may be reused).
+    writeServedPorts(home, [6005]);
+    assert.ok(!existsSync(join(home, 'ports', '9999999.json')), 'a dead daemon’s file is deleted');
+    assert.ok(existsSync(join(home, 'ports', `${process.ppid}.json`)), 'a live one’s stays');
   } finally {
     if (saved === undefined) delete process.env.ORCHEZ_PORT;
     else process.env.ORCHEZ_PORT = saved;

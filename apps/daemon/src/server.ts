@@ -613,7 +613,6 @@ export async function startDaemon(
     close: async () => {
       clearInterval(sweep);
       listening = false;
-      clearServedPorts(home);
       await sites.close();
       await engine.shutdown();
       // An open run page holds an event stream, and server.close() waits for every
@@ -625,6 +624,8 @@ export async function startDaemon(
       if ('closeAllConnections' in server) server.closeAllConnections();
       await streams.ended();
       await closing;
+      // Only now that nothing listens: until then a test run starting must still keep off its ports.
+      clearServedPorts(home);
       store.close();
     },
   };

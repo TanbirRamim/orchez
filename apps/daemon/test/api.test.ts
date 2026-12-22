@@ -188,6 +188,22 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
   }
 });
 
+test('a stopping daemon keeps its ports announced until it no longer listens', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-d-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  const announced = join(home, 'ports', `${process.pid}.json`);
+  try {
+    assert.ok(existsSync(announced));
+    const closing = d.close();
+    // Still listening while it shuts down: a test run starting now must still be kept off its port.
+    assert.ok(existsSync(announced), 'announced while it still listens');
+    await closing;
+    assert.ok(!existsSync(announced), 'taken back once it has stopped');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('page servers say which ports they listen on while they are up, so test runs can be kept off them', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'orchez-site-'));
   const sites = new SiteServers();

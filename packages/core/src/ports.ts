@@ -22,10 +22,19 @@ export function writeServedPorts(home: string, ports: number[]) {
   const tmp = `${file(home)}.tmp`;
   try {
     mkdirSync(dir(home), { recursive: true });
+    removeDeadAnnouncements(home);
     writeFileSync(tmp, JSON.stringify({ pid: process.pid, ports: [...new Set(ports.filter(valid))] }));
     renameSync(tmp, file(home));
   } catch {
     rmSync(tmp, { force: true });
+  }
+}
+
+// A crashed daemon never took its file back; one whose pid is reused would keep its ports closed.
+function removeDeadAnnouncements(home: string) {
+  for (const name of readdirSync(dir(home))) {
+    const m = /^(\d+)\.json$/.exec(name);
+    if (m && Number(m[1]) !== process.pid && !pidAlive(Number(m[1]))) rmSync(join(dir(home), name), { force: true });
   }
 }
 
