@@ -48,11 +48,14 @@ test('the Quick start begins with the clone, says how to get pnpm, and names the
 test('the README and CONTRIBUTING agree on Node versions: 22.13 or newer, tested on 22 and 24', () => {
   const readme = read('README.md');
   const contributing = read('CONTRIBUTING.md');
-  assert.match(readme, /Tested on Node 22 and 24, on macOS and Linux/);
+  assert.match(readme, /Tested on Node 22 and 24, on macOS, Linux and Windows/);
   assert.match(readme, /Node 22\.13 or newer/);
   assert.match(contributing, /Node\.js 22\.13 or newer/);
   for (const text of [readme, contributing]) assert.doesNotMatch(text, /Node 24 (isn't supported|hasn't been tried)|Node 22 and 23/);
-  assert.match(read('.github/workflows/ci.yml'), /node: \[22, 24\]/);
+  const ci = read('.github/workflows/ci.yml');
+  assert.match(ci, /node: \[22, 24\]/);
+  // the README says which systems CI tests on: keep them the same
+  assert.match(ci, /os: \[ubuntu-latest, macos-latest, windows-latest\]/);
 });
 
 test('one version everywhere: every package.json (the npm package too: publish.yml refuses a tag that does not match it), and the daemon reads its own', () => {

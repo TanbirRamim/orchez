@@ -302,7 +302,7 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
 - Checks open a page and look at it, but they don't click through it yet. Agents can't use the internet, so research jobs rely on what the model already knows.
 - The sandboxed checks were tried on macOS (Claude Code 2.1). On Linux they rely on Claude Code's bubblewrap sandbox, which hasn't been tried with Orchez yet.
 - There's no desktop app yet (Tauri is planned). For now it runs from npm or from a clone.
-- Tested on Node 22 and 24, on macOS and Linux (CI runs all four). An older Node stops with a message saying which version is needed. Windows hasn't been tried.
+- Tested on Node 22 and 24, on macOS, Linux and Windows (CI runs all six). An older Node stops with a message saying which version is needed. On Windows, checks read the work and open the page but don't run it, because Claude Code's sandbox is macOS and Linux only, and nobody has done a real run there yet.
 
 Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 
