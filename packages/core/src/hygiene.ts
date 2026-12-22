@@ -379,6 +379,12 @@ async function show(repo: string, ref: string, path: string): Promise<string | n
 }
 
 /**
+ * Files git compares to find renames (`-l`). Inexact rename detection grows with the square of
+ * the files involved: about 1 s at 1000 moved files, a minute at 8000.
+ */
+const RENAME_LIMIT = 1000;
+
+/**
  * What the change from `base` to `head` (commits in `repo`) leaves behind. Only findings the change
  * brought in: an import that was already unused before it is not one. `skip` leaves out paths
  * Orchez itself writes (`.team/`).
@@ -404,7 +410,12 @@ export async function diffHygiene(
   } = {},
 ): Promise<HygieneFinding[]> {
   const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
-  const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
+  // Renames are found the same way everywhere: a file only moved (`git mv`) is neither a new
+  // binary file nor new code, and its imports are compared with where it came from. Past
+  // RENAME_LIMIT files git skips the inexact renames and says so; the pattern look then says it
+  // couldn't run rather than "none found".
+  const renames = ['-M', `-l${RENAME_LIMIT}`];
+  const names = await git(repo, ['diff', ...renames, '--name-status', '-z', base, head], { allowFail: true });
   if (names.code !== 0) {
     // Nothing could be looked at: never "none found".
     opts.onStray?.(false);
@@ -412,8 +423,18 @@ export async function diffHygiene(
     return [];
   }
   const parts = names.stdout.split('\0').filter(Boolean);
-  const changed: { status: string; path: string }[] = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) if (!skip(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] });
+  // `-z` name-status: a status, then one path, or two (from, to) for a rename or copy.
+  const changed: { status: string; path: string; from?: string }[] = [];
+  for (let i = 0; i < parts.length; ) {
+    const st = parts[i];
+    if (/^[RC]/.test(st)) {
+      if (i + 2 < parts.length && !skip(parts[i + 2])) changed.push({ status: st[0], path: parts[i + 2], from: parts[i + 1] });
+      i += 3;
+    } else {
+      if (i + 1 < parts.length && !skip(parts[i + 1])) changed.push({ status: st, path: parts[i + 1] });
+      i += 2;
+    }
+  }
   const findings: HygieneFinding[] = [];
 
   // Files the change adds that a tool made, or that are binary: the text diff a review reads shows
@@ -450,7 +471,7 @@ export async function diffHygiene(
     const now = await show(repo, head, c.path);
     if (now === null) continue;
     after[c.path] = now;
-    const was = c.status === 'A' ? null : await show(repo, base, c.path);
+    const was = c.status === 'A' ? null : await show(repo, base, c.from ?? c.path);
     if (was !== null) before[c.path] = was;
   }
   const lookup = opts.pythons ?? pythons;
@@ -494,9 +515,9 @@ export async function diffHygiene(
   // pattern to compare, and a deleted vendored file could make the diff huge). The person's diff
   // settings (an external tool, colour, other prefixes, textconv) are turned off, and the paths
   // Orchez writes are left out here.
-  // `-l0`: renames are found however many files there are (past diff.renameLimit, git would
-  // quietly show them as deleted and added, and their removals would go unread).
-  const renames = ['-M', '-l0'];
+  // The same rename detection as above, with its own limit instead of the person's
+  // diff.renameLimit: past it git shows renames as deleted and added and says so on stderr,
+  // and the look counts as one that didn't run.
   const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...renames, '-U0', '--diff-filter=MR', base, head], { allowFail: true });
   // The files the change really adds, with the same rename detection: a file only moved
   // (`git mv`) is not new, and must not count as one that took up the old pattern.

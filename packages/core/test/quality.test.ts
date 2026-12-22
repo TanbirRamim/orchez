@@ -741,6 +741,21 @@ test('diffHygiene: a file moved with git mv is not one the change adds, so it hi
   }
 });
 
+test('diffHygiene: a moved file is neither a new binary file nor new code; a moved and edited file is compared with where it came from', async (t) => {
+  if (!(await hygienePython())) return t.skip('no working Python 3 on this machine');
+  const r = await repoWith({ 'logo.png': 'PNG\0\0binary', 'old.py': 'import os\n\nprint(1)\n', 'm.py': 'import os\n\nprint(os.sep)\n' });
+  try {
+    mkdirSync(join(r.dir, 'assets'), { recursive: true });
+    await git(r.dir, ['mv', 'logo.png', 'assets/logo.png']);
+    await git(r.dir, ['mv', 'old.py', 'new.py']);
+    await git(r.dir, ['mv', 'm.py', 'n.py']);
+    await r.change({ 'n.py': 'import os\nimport sys\n\nprint(os.sep)\n' });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD')).map((f) => f.text), ['n.py:2 imports `sys` but never uses it.']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 test('diffHygiene: a git grep that fails is a check that didn’t run; a path with a line break is read right', async () => {
   const r = await repoWith({ 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/y.py': 'from typing_extensions import Self\n# only in y\n' });
   try {
