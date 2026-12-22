@@ -356,7 +356,7 @@ test('the hand-back is a new branch with the changes, minus .team/, and touches 
     assert.equal((await git(r.dir, ['symbolic-ref', '--short', 'HEAD'])).stdout.trim(), 'trunk');
     assert.equal((await git(r.dir, ['status', '--porcelain'])).stdout, '');
     assert.equal(readFileSync(join(r.dir, 'src/app.py'), 'utf8'), 'print("hi")\n');
-    assert.match(steps.join('\n'), /git merge orchez\/fix-the-greeting[\s\S]*git branch -D orchez\/fix-the-greeting/);
+    assert.match(steps.join('\n'), /git (-C .+ )?merge orchez\/fix-the-greeting[\s\S]*git (-C .+ )?branch -D orchez\/fix-the-greeting/);
     rmSync(run.workspace, { recursive: true, force: true });
   } finally {
     r.done();
@@ -810,8 +810,15 @@ test('the copy has only the commit the run starts from: no tags, no other branch
 test('commands to paste work for folders with spaces under the home folder', () => {
   const root = join(homedir(), 'My Project');
   const steps = handBackSteps({ root, name: 'My Project', subdir: null, base: 'a'.repeat(40), branch: 'main', testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } });
-  assert.equal(steps[0], "cd ~/'My Project'");
-  assert.equal(handBackSteps({ root: join(homedir(), 'code', 'plain'), name: 'plain', subdir: null, base: 'a'.repeat(40), branch: null, testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } })[0], 'cd ~/code/plain');
+  const plain = handBackSteps({ root: join(homedir(), 'code', 'plain'), name: 'plain', subdir: null, base: 'a'.repeat(40), branch: null, testCommand: null, envs: [], submodules: [], handback: { branch: 'orchez/x', sha: 'b'.repeat(40), files: 1, at: 0 } });
+  if (process.platform === 'win32') {
+    // Windows names the folder in each git command (next test), by its full path, quoted.
+    assert.equal(steps[0], `git -C '${root}' diff aaaaaaa orchez/x   # see every change`);
+    assert.ok(plain[0].startsWith(`git -C '${join(homedir(), 'code', 'plain')}' `), plain[0]);
+  } else {
+    assert.equal(steps[0], "cd ~/'My Project'");
+    assert.equal(plain[0], 'cd ~/code/plain');
+  }
   assert.equal(shellPath("~/it's", 'linux'), `~/'it'\\''s'`);
   assert.equal(shellPath('/tmp/a b', 'darwin'), "'/tmp/a b'");
   // Windows: PowerShell quoting (Git Bash takes the cd lines too), forward slashes after ~.
@@ -840,7 +847,7 @@ test('Windows: paste commands name the folder in every git command, so nothing r
   assert.match(steps[0], /diff aaaaaaa orchez\/x {3}# see every change$/);
   assert.match(steps[2], /branch -D orchez\/x {3}# or throw it away$/);
   // macOS and Linux keep cd and &&: a failed cd stops the rest there.
-  assert.deepEqual(inFolder(join(homedir(), 'a b'), ['init'], 'linux'), ["cd ~/'a b'", 'git init']);
+  if (process.platform !== 'win32') assert.deepEqual(inFolder(join(homedir(), 'a b'), ['init'], 'linux'), ["cd ~/'a b'", 'git init']);
 });
 
 test('a huge repository is refused before git looks at its working files', async () => {
