@@ -11,7 +11,7 @@ pub mod status;
 use serde::Serialize;
 use serde_json::{json, Value};
 use settings::Settings;
-use sidecar::{Engine, Log, Phase, StartOptions};
+use sidecar::{Engine, KeyRestart, Log, Phase, StartOptions};
 use status::{RunLite, Summary};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -546,7 +546,7 @@ async fn list_keys() -> KeysView {
     .unwrap_or(KeysView { keys: vec![], error: Some("The keychain did not answer.".into()) })
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct KeyChange {
     /// The engine was restarted with the new keys.
@@ -557,46 +557,58 @@ struct KeyChange {
     external: bool,
 }
 
-/// Whether a saved or deleted key restarts the engine: ours, running or still starting, with no
-/// job it would pause. A start under way may have read the keys before this change, and the
-/// restart reads them once that start is done.
-fn restart_for_key_change(phase: &Phase, active: usize) -> bool {
-    active == 0 && matches!(phase, Phase::Starting | Phase::Ready { owned: true, .. })
+/// What the keys page says after a change.
+fn key_change(outcome: &KeyRestart) -> KeyChange {
+    let none = KeyChange { restarted: false, active: 0, external: false };
+    match outcome {
+        KeyRestart::Restarted(_) | KeyRestart::Covered(_) => KeyChange { restarted: true, ..none },
+        KeyRestart::Busy(n) => KeyChange { active: *n, ..none },
+        KeyRestart::NotRunning(Phase::Ready { owned: false, .. }) => KeyChange { external: true, ..none },
+        KeyRestart::NotRunning(_) => none,
+    }
 }
 
-/// Apply changed keys: restart our engine if no job is running; otherwise say so.
-fn after_key_change(app: &AppHandle) -> KeyChange {
-    let st = state(app);
-    let change = st.engine.keys_changed();
-    let active = st.summary.lock().unwrap().active;
-    let phase = st.engine.phase();
-    let external = matches!(phase, Phase::Ready { owned: false, .. });
-    let restarted = restart_for_key_change(&phase, active);
-    if restarted {
-        let a = app.clone();
-        std::thread::spawn(move || match state(&a).engine.restart_for_keys(change, || start_options(&a)) {
-            Some(phase) => {
-                after_start(&a, phase);
-                if state(&a).daemon_page.lock().unwrap().is_some() {
-                    open_daemon_page(&a);
-                }
-            }
-            None => log(&a, "keys: a later start already read this change"),
-        });
+/// Jobs running on the engine at `port`: asked now, since the last poll may predate a start
+/// that resumed some. The last poll's count if the engine doesn't answer.
+fn active_jobs(app: &AppHandle, port: u16) -> usize {
+    match fetch_runs(port) {
+        Ok(runs) => status::summarize(&runs).active,
+        Err(e) => {
+            log(app, &format!("keys: could not ask the engine about running jobs: {e}"));
+            state(app).summary.lock().unwrap().active
+        }
     }
-    KeyChange { restarted, active, external }
+}
+
+/// Apply changed keys: restart our engine unless jobs are running (after a start under way,
+/// which may resume some). Waits for the restart, so the page says what really happened.
+async fn after_key_change(app: AppHandle) -> KeyChange {
+    let change = state(&app).engine.keys_changed();
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = state(&app).engine.restart_for_keys(change, || start_options(&app), |port| active_jobs(&app, port));
+        log(&app, &format!("keys: change {change}: {outcome:?}"));
+        if let KeyRestart::Restarted(phase) = &outcome {
+            after_start(&app, phase.clone());
+            if state(&app).daemon_page.lock().unwrap().is_some() {
+                open_daemon_page(&app);
+            }
+        }
+        key_change(&outcome)
+    })
+    .await
+    .unwrap_or(KeyChange { restarted: false, active: 0, external: false })
 }
 
 #[tauri::command]
 async fn set_key(app: AppHandle, env: String, value: String) -> Result<KeyChange, String> {
     tauri::async_runtime::spawn_blocking(move || keys::set(&keys::Keychain::default(), &env, &value).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())??;
-    Ok(after_key_change(&app))
+    Ok(after_key_change(app).await)
 }
 
 #[tauri::command]
 async fn delete_key(app: AppHandle, env: String) -> Result<KeyChange, String> {
     tauri::async_runtime::spawn_blocking(move || keys::delete(&keys::Keychain::default(), &env).map_err(|e| e.to_string())).await.map_err(|e| e.to_string())??;
-    Ok(after_key_change(&app))
+    Ok(after_key_change(app).await)
 }
 
 #[tauri::command]
@@ -1091,14 +1103,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_change_restarts_our_engine_even_while_it_is_starting() {
+    fn what_the_keys_page_is_told_after_a_key_change() {
         let ready = |owned| Phase::Ready { port: 4317, owned, version: "0".into(), note: None, ms: 1 };
-        assert!(restart_for_key_change(&ready(true), 0));
-        assert!(restart_for_key_change(&Phase::Starting, 0), "a restart under way may have read the keys before this one was saved");
-        assert!(!restart_for_key_change(&ready(true), 2), "running jobs are not paused for a key");
-        assert!(!restart_for_key_change(&Phase::Starting, 1));
-        assert!(!restart_for_key_change(&ready(false), 0), "a terminal's `orchez serve` is not ours to restart");
-        assert!(!restart_for_key_change(&Phase::Failed { message: "x".into() }, 0), "a failed engine waits for Try Again, which reads the keys");
+        let change = |restarted, active, external| KeyChange { restarted, active, external };
+        assert_eq!(key_change(&KeyRestart::Restarted(ready(true))), change(true, 0, false));
+        assert_eq!(key_change(&KeyRestart::Covered(ready(true))), change(true, 0, false), "a later start has the key");
+        assert_eq!(key_change(&KeyRestart::Busy(2)), change(false, 2, false), "running jobs are not paused for a key");
+        assert_eq!(key_change(&KeyRestart::NotRunning(ready(false))), change(false, 0, true), "a terminal's `orchez serve` is not ours to restart");
+        assert_eq!(key_change(&KeyRestart::NotRunning(Phase::Failed { message: "x".into() })), change(false, 0, false), "Try Again reads the keys");
     }
 
     #[test]

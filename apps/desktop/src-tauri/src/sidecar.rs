@@ -28,6 +28,19 @@ pub enum Phase {
     Failed { message: String },
 }
 
+/// What a key change did to the engine (see Engine::restart_for_keys).
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyRestart {
+    /// Restarted with the keys: the new phase.
+    Restarted(Phase),
+    /// A start that read the keys after this change already ran: the phase it left.
+    Covered(Phase),
+    /// Our engine has this many jobs running: left alone.
+    Busy(usize),
+    /// No engine of ours runs (someone's `orchez serve`, or a failed start): the phase.
+    NotRunning(Phase),
+}
+
 /// The one line the host prints when it is up (or isn't).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostLine {
@@ -192,20 +205,32 @@ impl Engine {
         self.start_locked(opts)
     }
 
-    /// Restart for key change `change` (from keys_changed): like `start`, unless a start that
-    /// read the keys after that change already ran, as when several keys are saved while one
-    /// start runs. None then: nothing to do.
-    pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions) -> Option<Phase> {
+    /// Restart for key change `change` (from keys_changed) so the engine gets the keys, once
+    /// any start under way is done. Not when a start that read the keys after the change
+    /// already ran (several keys saved during one start), when no engine of ours runs, or when
+    /// `active_jobs(port)` says the engine is busy: it resumes interrupted jobs as it starts,
+    /// and a key is no reason to pause them.
+    pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions, active_jobs: impl FnOnce(u16) -> usize) -> KeyRestart {
         let read = self.read_opts(&opts);
         let _g = lock(&self.lifecycle);
         if self.keys_read.load(Ordering::SeqCst) >= change {
-            return None;
+            return KeyRestart::Covered(self.phase());
+        }
+        if !self.running() {
+            return KeyRestart::NotRunning(self.phase());
+        }
+        // (A restart already asked for may have set Starting: it would stop the engine anyway.)
+        if let Phase::Ready { port, owned: true, .. } = self.phase() {
+            let n = active_jobs(port);
+            if n > 0 {
+                return KeyRestart::Busy(n);
+            }
         }
         let (_, opts) = self.current_opts(read, &opts);
         if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
-        Some(self.start_locked(opts))
+        KeyRestart::Restarted(self.start_locked(opts))
     }
 
     /// Like `start`, but leaves a running engine of ours alone (someone else already
@@ -615,18 +640,60 @@ mod tests {
             .into_iter()
             .map(|change| {
                 let (e, fake) = (e.clone(), fake.clone());
-                std::thread::spawn(move || e.restart_for_keys(change, || fake.opts("ready")))
+                std::thread::spawn(move || e.restart_for_keys(change, || fake.opts("ready"), |_| 0))
             })
             .collect();
         assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
         let done: Vec<_> = restarts.into_iter().map(|t| t.join().unwrap()).collect();
-        assert_eq!(done.iter().filter(|p| p.is_some()).count(), 1, "{done:?}");
+        assert_eq!(done.iter().filter(|o| matches!(o, KeyRestart::Restarted(_))).count(), 1, "{done:?}");
+        assert_eq!(done.iter().filter(|o| matches!(o, KeyRestart::Covered(_))).count(), 2, "{done:?}");
         assert_eq!(fake.pids().len(), 2, "the first engine and one restart");
         // A change no start has read yet still restarts.
         let change = e.keys_changed();
-        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready")), Some(Phase::Ready { .. })));
+        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0), KeyRestart::Restarted(Phase::Ready { .. })));
         assert_eq!(fake.pids().len(), 3);
         e.stop(&|_| {});
+    }
+
+    /// The engine resumes interrupted jobs when it starts. A key saved during that start must
+    /// not pause them: whether jobs run is asked of the engine once the start is done.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_saved_during_a_start_leaves_the_jobs_it_resumed_alone() {
+        let fake = std::sync::Arc::new(FakeHost::new("resumed"));
+        let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
+        let first = {
+            let (e, fake) = (e.clone(), fake.clone());
+            std::thread::spawn(move || e.start(|| fake.opts("slow")))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let change = e.keys_changed();
+        let mut asked = None;
+        let outcome = e.restart_for_keys(change, || fake.opts("ready"), |port| {
+            asked = Some(port);
+            2
+        });
+        assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
+        assert_eq!(outcome, KeyRestart::Busy(2));
+        assert_eq!(asked, Some(4999), "asked the engine that had just started");
+        let pids = fake.pids();
+        assert_eq!(pids.len(), 1, "not restarted");
+        assert!(alive(pids[0]) && e.owns_child());
+        // Idle: restarted.
+        assert!(matches!(e.restart_for_keys(change, || fake.opts("ready"), |_| 0), KeyRestart::Restarted(Phase::Ready { .. })));
+        assert_eq!(fake.pids().len(), 2);
+        e.stop(&|_| {});
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_key_change_starts_nothing_when_no_engine_of_ours_runs() {
+        let fake = FakeHost::new("notrunning");
+        let e = fake.engine(Duration::from_secs(10));
+        e.set_phase(Phase::Failed { message: "x".into() });
+        let change = e.keys_changed();
+        assert_eq!(e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("no engine to ask")), KeyRestart::NotRunning(Phase::Failed { message: "x".into() }));
+        assert!(fake.pids().is_empty());
     }
 
     /// Reading the keys can wait on the person (a keychain prompt). Quitting must not wait
