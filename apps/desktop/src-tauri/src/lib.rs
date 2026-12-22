@@ -73,6 +73,8 @@ struct AppState {
     /// The daemon's port while the main window shows its page; None on the app's own page
     /// (until the engine is ready). Kept through a restart (see window_navigation).
     daemon_page: Mutex<Option<u16>>,
+    /// The port of someone's `orchez serve` that stopped answering the poll (see window_phase).
+    unanswered: Mutex<Option<u16>>,
     quitting: Mutex<bool>,
 }
 
@@ -304,6 +306,7 @@ fn poll_loop(app: AppHandle) {
         match fetch_runs(port) {
             Ok(runs) => {
                 failures = 0;
+                *st.unanswered.lock().unwrap() = None;
                 let summary = status::summarize(&runs);
                 *st.summary.lock().unwrap() = summary;
                 set_tray(&app, summary, None);
@@ -315,6 +318,9 @@ fn poll_loop(app: AppHandle) {
             }
             Err(e) => {
                 failures += 1;
+                if !owned && st.unanswered.lock().unwrap().replace(port).is_none() {
+                    log(&app, &format!("the Orchez on port {port} did not answer: its page stays out of the window until it does"));
+                }
                 if failures == 3 {
                     log(&app, &format!("the daemon on port {port} stopped answering: {e}"));
                     set_tray(&app, Summary::default(), Some("Reconnecting…"));
@@ -887,6 +893,16 @@ fn window_navigation(url: &Url, app: &Url, daemon_page: Option<u16>, phase: &Pha
     }
 }
 
+/// The engine as the window should see it. Someone's `orchez serve` that stopped answering
+/// counts as starting from its first missed poll: the switch to our own engine waits for three,
+/// and meanwhile another program could take its port.
+fn window_phase(phase: Phase, unanswered: Option<u16>) -> Phase {
+    match phase {
+        Phase::Ready { port, owned: false, .. } if unanswered == Some(port) => Phase::Starting,
+        p => p,
+    }
+}
+
 fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let opener = app.clone();
     let nav = app.clone();
@@ -899,7 +915,8 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .on_navigation(move |url| {
             let st = state(&nav);
             let page = *st.daemon_page.lock().unwrap();
-            match window_navigation(url, &local_url(""), page, &st.engine.phase()) {
+            let unanswered = *st.unanswered.lock().unwrap();
+            match window_navigation(url, &local_url(""), page, &window_phase(st.engine.phase(), unanswered)) {
                 Nav::Stay => true,
                 Nav::Browser => {
                     let _ = nav.opener().open_url(url.as_str(), None::<&str>);
@@ -995,6 +1012,7 @@ pub fn run() {
                 summary: Mutex::new(Summary::default()),
                 tray: Mutex::new(None),
                 daemon_page: Mutex::new(None),
+                unanswered: Mutex::new(None),
                 quitting: Mutex::new(false),
             });
             log(&handle, &format!("start: Orchez {} ({} {})", handle.package_info().version, std::env::consts::OS, std::env::consts::ARCH));
@@ -1123,6 +1141,22 @@ mod tests {
         assert_eq!(on_close("main", false, true), Close::Close, "already quitting");
         assert_eq!(on_close("main", true, true), Close::Close);
         assert_eq!(on_close("settings", false, false), Close::Close);
+    }
+
+    #[test]
+    fn a_terminal_engine_that_stopped_answering_loses_the_window_at_once() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let app = u("tauri://localhost/");
+        let page = u("http://127.0.0.1:4317/");
+        let theirs = Phase::Ready { port: 4317, owned: false, version: "0".into(), note: None, ms: 1 };
+        let ours = Phase::Ready { port: 4317, owned: true, version: "0".into(), note: None, ms: 1 };
+        // Answering: it loads.
+        assert_eq!(window_navigation(&page, &app, Some(4317), &window_phase(theirs.clone(), None)), Nav::Stay);
+        // One unanswered poll: the port does nothing until a new engine is up (another program may take it).
+        assert_eq!(window_phase(theirs.clone(), Some(4317)), Phase::Starting);
+        assert_eq!(window_navigation(&page, &app, Some(4317), &window_phase(theirs.clone(), Some(4317))), Nav::Block);
+        assert_eq!(window_phase(theirs.clone(), Some(4318)), theirs, "another port's silence says nothing about this one");
+        assert_eq!(window_phase(ours.clone(), Some(4317)), ours, "our own engine gets the crash check instead");
     }
 
     #[test]
