@@ -530,6 +530,58 @@ test('diffHygiene: imports the change left unused or split, and files still on t
   }
 });
 
+/** A stand-in Python (a POSIX shell script): records its arguments, reads stdin, then runs `body`. */
+function fakePython(dir: string, name: string, body: string): string {
+  const bin = join(dir, name);
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\0' "$@" > "${bin}.args"\ncat > /dev/null\n${body}\n`, { mode: 0o755 });
+  return bin;
+}
+
+test('diffHygiene: Python imports count as checked only when Python really read them', { skip: process.platform === 'win32' && 'the stand-in Pythons are shell scripts' }, async () => {
+  const r = await repoWith({ 'a.py': 'import os\nprint(os.sep)\n', 'b.py': 'x = 1\n' });
+  const bin = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'oz-py-')));
+  try {
+    await r.change({ 'a.py': 'import os\nprint(1)\n', 'b.py': 'x = 2\n' });
+    const run = async (python: string) => {
+      const said: [boolean, string[]][] = [];
+      const found = await diffHygiene(r.dir, r.base, 'HEAD', { python, onImports: (ok, unread) => said.push([ok, unread]) });
+      return { said, found };
+    };
+    // A Python that fails, answers with something else, or can't be started checked nothing.
+    for (const python of [fakePython(bin, 'fails', 'exit 1'), fakePython(bin, 'garbage', 'echo oops'), join(bin, 'missing')]) {
+      const { said, found } = await run(python);
+      assert.deepEqual(said, [[false, []]], python);
+      assert.deepEqual(found, [], python);
+    }
+    // A file it couldn't parse (syntax newer than that Python) is unread, not clean.
+    assert.deepEqual((await run(fakePython(bin, 'old', `echo '{"a.py": null, "b.py": []}'`))).said, [[true, ['a.py']]]);
+    // The script comes on stdin, so no argument has a line break (a .bat or .cmd launcher, such
+    // as pyenv-win's, can't be given one).
+    const args = readFileSync(join(bin, 'old.args'), 'utf8').split('\0').filter(Boolean);
+    assert.ok(args.length > 0 && args.every((a) => !/[\r\n]/.test(a)), JSON.stringify(args));
+    const brief = secondLookBriefing([], 'review', { importsChecked: true, importsUnread: ['a.py'] });
+    assert.match(brief, /couldn’t read the imports in 1 changed Python file \(a\.py\)/);
+    assert.doesNotMatch(brief, /found no unused or doubled imports,/);
+    assert.match(secondLookBriefing([{ kind: 'leftover', file: 'x.py', line: 1, text: 'x' }], 'check', { importsChecked: true, importsUnread: ['a.py', 'b.py'] }), /- x[\s\S]*couldn’t read the imports in 2 changed Python files \(a\.py, b\.py\)/);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+    rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: with a real Python, a changed file it can’t parse is unread, not clean', async (t) => {
+  if (!(await hygienePython())) return t.skip('no working Python 3.8 or newer on this machine');
+  const r = await repoWith({ 'ok.py': 'x = 1\n', 'bad.py': 'x = 1\n' });
+  try {
+    await r.change({ 'ok.py': 'x = 2\n', 'bad.py': 'def (:\n' });
+    const said: [boolean, string[]][] = [];
+    await diffHygiene(r.dir, r.base, 'HEAD', { onImports: (ok, unread) => said.push([ok, unread]) });
+    assert.deepEqual(said, [[true, ['bad.py']]]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 // S0b-Q4-r3: a maker ran Black with BLACK_CACHE_DIR set from an empty variable, Black wrote its
 // grammar and file caches into the worktree, and `add -A` put three .pickle files in the result.
 // The blind review scored it 4/10 for that alone, and no note said so.

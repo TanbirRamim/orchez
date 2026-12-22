@@ -57,8 +57,9 @@ for path, src in json.load(sys.stdin).items():
     res = []
     try:
         tree = ast.parse(src)
-    except SyntaxError:
-        out[path] = res
+    except (SyntaxError, ValueError):
+        # Not Python this interpreter can read (newer syntax): unread, not clean.
+        out[path] = None
         continue
     lines = src.splitlines()
     exported = set()
@@ -190,13 +191,28 @@ export function hygienePython(platform: NodeJS.Platform = process.platform): Pro
   return look;
 }
 
-async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number }[]>> {
-  if (!python || !Object.keys(files).length) return {};
-  const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-c', PY_SCRIPT], stdin: JSON.stringify(files), timeoutMs: 60_000, env: pythonEnv() }).catch(() => null);
+/**
+ * Runs PY_SCRIPT, which comes as stdin's first line, so no argument has a line break: a `.bat` or
+ * `.cmd` launcher (pyenv-win's) goes through cmd.exe, which can't pass one on.
+ */
+const PY_RUN = 'import sys, json; exec(json.loads(sys.stdin.readline()))';
+
+type PyFinding = { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number };
+
+/**
+ * What Python found in each file (null for a file it couldn't parse), or null when the check
+ * didn't run: no Python, a failure, a timeout, or an answer that isn't one.
+ */
+async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<Record<string, PyFinding[] | null> | null> {
+  if (!Object.keys(files).length) return {};
+  if (!python) return null;
+  const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-c', PY_RUN], stdin: `${JSON.stringify(PY_SCRIPT)}\n${JSON.stringify(files)}`, timeoutMs: 60_000, env: pythonEnv() }).catch(() => null);
+  if (r?.code !== 0 || r.aborted) return null;
   try {
-    return r?.code === 0 ? JSON.parse(r.stdout) : {};
+    const out: unknown = JSON.parse(r.stdout);
+    return out && typeof out === 'object' && !Array.isArray(out) ? (out as Record<string, PyFinding[] | null>) : null;
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -210,7 +226,20 @@ async function show(repo: string, ref: string, path: string): Promise<string | n
  * brought in: an import that was already unused before it is not one. `skip` leaves out paths
  * Orchez itself writes (`.team/`).
  */
-export async function diffHygiene(repo: string, base: string, head: string, opts: { python?: string | PythonCmd | null; skip?: string[]; onImports?: (checked: boolean) => void } = {}): Promise<HygieneFinding[]> {
+export async function diffHygiene(
+  repo: string,
+  base: string,
+  head: string,
+  opts: {
+    python?: string | PythonCmd | null;
+    skip?: string[];
+    /**
+     * When the change has Python files: whether Python really read their imports, and the files
+     * it couldn't (syntax newer than that Python, or too large to read).
+     */
+    onImports?: (checked: boolean, unread: string[]) => void;
+  } = {},
+): Promise<HygieneFinding[]> {
   const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
   const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
   if (names.code !== 0) return [];
@@ -255,10 +284,13 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
     if (was !== null) before[c.path] = was;
   }
   const python = opts.python === undefined ? await hygienePython() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
-  if (Object.keys(after).length) opts.onImports?.(python !== null);
   const [nowF, wasF] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
-  for (const [path, list] of Object.entries(nowF)) {
-    const old = new Set((wasF[path] ?? []).map((f) => `${f.kind}:${f.name}`));
+  // Checked only when Python read both sides: without the starting code's findings, old ones would look new.
+  const read = nowF !== null && wasF !== null;
+  if (py.length) opts.onImports?.(read, read ? py.map((c) => c.path).filter((p) => !Array.isArray(nowF[p])) : []);
+  for (const [path, list] of read ? Object.entries(nowF) : []) {
+    if (!Array.isArray(list)) continue;
+    const old = new Set((wasF?.[path] ?? []).map((f) => `${f.kind}:${f.name}`));
     for (const f of list) {
       if (old.has(`${f.kind}:${f.name}`)) continue;
       findings.push({
@@ -337,8 +369,12 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
 }
 
 /** The second look, for a review or a check of code: Orchez's findings, and what only reading can find. */
-export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check', opts: { importsChecked?: boolean } = {}): string {
+export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check', opts: { importsChecked?: boolean; importsUnread?: string[] } = {}): string {
   const lines = ['## A second look at maintainability'];
+  const unread = opts.importsChecked === false ? [] : (opts.importsUnread ?? []);
+  const unreadLine = unread.length
+    ? `Orchez couldn’t read the imports in ${unread.length} changed Python file${unread.length === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${unread.length > 5 ? ` and ${unread.length - 5} more` : ''}): its Python can’t parse ${unread.length === 1 ? 'it' : 'them'}, or ${unread.length === 1 ? 'it is' : 'they are'} too large. Read ${unread.length === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`
+    : null;
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
     lines.push(
@@ -346,13 +382,14 @@ export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 
       // S0-Q4-r1 kept an example on the removed import as "outside rich/"; the blind review counted it.
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
-    if (opts.importsChecked === false) lines.push('Orchez couldn’t check Python imports here (no working Python 3), so read for unused or doubled imports yourself.');
+    if (opts.importsChecked === false) lines.push('Orchez couldn’t check Python imports here (no working Python 3.8 or newer), so read for unused or doubled imports yourself.');
+    if (unreadLine) lines.push(unreadLine);
+  } else if (opts.importsChecked === false) {
+    lines.push('Orchez found no stray cache or binary file and no file still on a pattern the change removed. It couldn’t check Python imports here (no working Python 3.8 or newer), so read for unused or doubled imports yourself.');
+  } else if (unreadLine) {
+    lines.push('Orchez found no stray cache or binary file, no file still on a pattern the change removed, and no unused or doubled imports in the Python files it could read.', unreadLine);
   } else {
-    lines.push(
-      opts.importsChecked === false
-        ? 'Orchez found no stray cache or binary file and no file still on a pattern the change removed. It couldn’t check Python imports here (no working Python 3), so read for unused or doubled imports yourself.'
-        : 'Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.',
-    );
+    lines.push('Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.');
   }
   lines.push(
     'Also read for what a tool can’t find, and treat it like a failing test:',
