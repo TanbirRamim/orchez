@@ -135,11 +135,11 @@ fn open_daemon_page(app: &AppHandle) {
 fn start_options(app: &AppHandle) -> StartOptions {
     let log_ref = state(app).log.clone();
     let web_dir = match app.path().resource_dir() {
-        Ok(res) => res.join("web"),
+        Ok(res) => Some(res.join("web")),
         Err(e) => {
             let exe = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
-            let dir = exe.as_deref().and_then(web_dir_beside_exe).unwrap_or_else(|| PathBuf::from("web"));
-            log_ref.write(&format!("resource folder not found ({e}); using {}", dir.display()));
+            let dir = exe.as_deref().and_then(web_dir_beside_exe);
+            log_ref.write(&format!("resource folder not found ({e}); pages beside the app: {dir:?}"));
             dir
         }
     };
@@ -149,12 +149,24 @@ fn start_options(app: &AppHandle) -> StartOptions {
 }
 
 /// Where the bundled pages are, worked out from the app's own executable. Tauri won't give the
-/// resource folder when the app was started through a symbolic link (`/tmp` on macOS is one);
-/// a bare relative "web" would then be looked up in the folder the app was started from.
+/// resource folder when the app was started through a symbolic link (`/tmp` on macOS is one).
+/// None if they aren't there: the engine then doesn't start (a relative "web" would be looked
+/// up in the folder the app was started from).
 fn web_dir_beside_exe(exe: &std::path::Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
-    let web = if cfg!(target_os = "macos") { dir.parent()?.join("Resources").join("web") } else { dir.join("web") };
-    web.join("index.html").is_file().then_some(web)
+    let candidates = if cfg!(target_os = "macos") {
+        vec![dir.parent()?.join("Resources").join("web")]
+    } else {
+        // Windows and a plain folder: beside the exe. The .deb and the AppImage: usr/bin and usr/lib/Orchez.
+        let mut c = vec![dir.join("web")];
+        if cfg!(target_os = "linux") {
+            if let Some(usr) = dir.parent() {
+                c.push(usr.join("lib").join("Orchez").join("web"));
+            }
+        }
+        c
+    };
+    candidates.into_iter().find(|web| web.join("index.html").is_file())
 }
 
 /// Start (or find) the engine, then show it. A running engine of ours is stopped first; the
@@ -978,6 +990,19 @@ mod tests {
         std::fs::create_dir_all(&web).unwrap();
         std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
         assert_eq!(super::web_dir_beside_exe(&exe), Some(web));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The .deb and the AppImage put the app in usr/bin and its resources in usr/lib/Orchez.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn web_dir_beside_exe_finds_the_linux_package_layout() {
+        let root = std::env::temp_dir().join(format!("oz-webdir-linux-{}", std::process::id()));
+        let (bin, web) = (root.join("usr/bin"), root.join("usr/lib/Orchez/web"));
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&web).unwrap();
+        std::fs::write(web.join("index.html"), "<!doctype html>").unwrap();
+        assert_eq!(super::web_dir_beside_exe(&bin.join("orchez-desktop")), Some(web));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

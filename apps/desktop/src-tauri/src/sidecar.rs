@@ -73,7 +73,8 @@ impl Default for Engine {
 }
 
 pub struct StartOptions {
-    pub web_dir: PathBuf,
+    /// The app's bundled pages; an absolute path, or the start fails (see start_locked).
+    pub web_dir: Option<PathBuf>,
     pub version: String,
     pub env: Vec<(String, String)>,
     pub log: Box<dyn Fn(&str) + Send + Sync>,
@@ -172,9 +173,15 @@ impl Engine {
         if self.closed.load(Ordering::SeqCst) {
             return self.set_phase(Phase::Failed { message: "Orchez is quitting.".into() });
         }
+        // Never a relative folder: the host would look for it wherever the app was started.
+        let Some(web) = opts.web_dir.as_deref().filter(|p| p.is_absolute()).map(|p| p.to_string_lossy().to_string()) else {
+            (opts.log)(&format!("no folder for the app's pages ({:?}): not starting the engine", opts.web_dir));
+            return self.set_phase(Phase::Failed {
+                message: "Orchez could not find its own pages next to the app. Reinstall Orchez, and if it keeps happening, send the log from Help > Show Logs.".into(),
+            });
+        };
         self.set_phase(Phase::Starting);
         let started = Instant::now();
-        let web = opts.web_dir.to_string_lossy().to_string();
         let mut cmd = command_for(&self.bin, &["serve", "--web", &web, "--app-version", &opts.version]);
         cmd.envs(opts.env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .stdin(Stdio::piped())
@@ -347,7 +354,7 @@ mod tests {
     fn a_missing_host_binary_fails_cleanly() {
         let e = Engine::default();
         // In `cargo test` there is no orchez-host next to the test binary.
-        let phase = e.start(|| StartOptions { web_dir: PathBuf::from("/nonexistent"), version: "0".into(), env: vec![], log: Box::new(|_| {}) });
+        let phase = e.start(|| StartOptions { web_dir: Some(PathBuf::from("/nonexistent")), version: "0".into(), env: vec![], log: Box::new(|_| {}) });
         assert!(matches!(phase, Phase::Failed { ref message } if message.contains("Could not start the Orchez engine")), "{phase:?}");
         assert!(!e.owns_child());
         e.stop(&|_| {});
@@ -381,7 +388,7 @@ mod tests {
         }
         fn opts(&self, mode: &str) -> StartOptions {
             StartOptions {
-                web_dir: self.dir.clone(),
+                web_dir: Some(self.dir.clone()),
                 version: "0".into(),
                 env: vec![("FAKE_HOST_PIDS".into(), self.dir.join("pids").to_string_lossy().into()), ("FAKE_HOST_MODE".into(), mode.into())],
                 log: Box::new(|_| {}),
@@ -522,6 +529,21 @@ mod tests {
         assert!(matches!(seen, Some(Phase::Failed { .. })), "options were read before the first start ended: {seen:?}");
         assert!(matches!(second, Phase::Ready { .. }));
         e.stop(&|_| {});
+    }
+
+    /// A relative folder would be looked up wherever the app was started (often the home
+    /// folder), and the daemon would serve whatever index.html it found there.
+    #[cfg(unix)]
+    #[test]
+    fn no_pages_folder_or_a_relative_one_fails_without_running_the_host() {
+        let fake = FakeHost::new("noweb");
+        let e = fake.engine(Duration::from_secs(10));
+        for web_dir in [None, Some(PathBuf::from("web"))] {
+            let phase = e.start(|| StartOptions { web_dir, ..fake.opts("ready") });
+            assert!(matches!(phase, Phase::Failed { ref message } if message.contains("its own pages")), "{phase:?}");
+        }
+        assert!(fake.pids().is_empty(), "no host ran");
+        assert!(!e.owns_child());
     }
 
     #[cfg(unix)]
