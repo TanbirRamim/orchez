@@ -208,7 +208,7 @@ fn after_start(app: &AppHandle, phase: Phase) {
 
 fn restart_engine_blocking(app: &AppHandle) {
     // Say "starting" now: stopping a busy engine can take a while. start() stops it.
-    *state(app).engine.phase.lock().unwrap() = Phase::Starting;
+    state(app).engine.set_phase(Phase::Starting);
     emit_phase(app);
     start_engine(app);
 }
@@ -288,7 +288,7 @@ fn poll_loop(app: AppHandle) {
                 set_tray(&app, Summary::default(), Some("Restarting the engine…"));
                 start_engine_if_stopped(&app);
             } else {
-                *st.engine.phase.lock().unwrap() = Phase::Failed { message: format!("The Orchez engine stopped unexpectedly ({status}) and kept stopping after restarts.") };
+                st.engine.set_phase(Phase::Failed { message: format!("The Orchez engine stopped unexpectedly ({status}) and kept stopping after restarts.") });
                 emit_phase(&app);
                 set_tray(&app, Summary::default(), Some("Engine stopped"));
                 if let Some(w) = main_window(&app) {

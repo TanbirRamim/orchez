@@ -9,8 +9,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// A lock that a panic elsewhere doesn't break: the data behind these is always whole (a child
+/// handle, a phase), and quitting must still be able to stop the engine.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(tag = "phase", rename_all = "camelCase")]
@@ -134,11 +140,11 @@ impl Engine {
     }
 
     pub fn phase(&self) -> Phase {
-        self.phase.lock().unwrap().clone()
+        lock(&self.phase).clone()
     }
 
-    fn set_phase(&self, phase: Phase) -> Phase {
-        *self.phase.lock().unwrap() = phase.clone();
+    pub fn set_phase(&self, phase: Phase) -> Phase {
+        *lock(&self.phase) = phase.clone();
         phase
     }
 
@@ -146,9 +152,9 @@ impl Engine {
     /// `opts` is called once the start before this one is done, so the keys it reads include
     /// any saved while that one ran. Blocking: call off the main thread.
     pub fn start(&self, opts: impl FnOnce() -> StartOptions) -> Phase {
-        let _g = self.lifecycle.lock().unwrap();
+        let _g = lock(&self.lifecycle);
         let opts = opts();
-        if let Some(c) = self.child.lock().unwrap().take() {
+        if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
         self.start_locked(opts)
@@ -157,9 +163,9 @@ impl Engine {
     /// Like `start`, but leaves a running engine of ours alone (someone else already
     /// restarted it): returns None then. For the crash restart.
     pub fn start_if_stopped(&self, opts: impl FnOnce() -> StartOptions) -> Option<Phase> {
-        let _g = self.lifecycle.lock().unwrap();
+        let _g = lock(&self.lifecycle);
         {
-            let mut child = self.child.lock().unwrap();
+            let mut child = lock(&self.child);
             match child.as_mut().map(|c| c.try_wait()) {
                 Some(Ok(None)) => return None,
                 Some(_) => *child = None,
@@ -234,7 +240,7 @@ impl Engine {
         log(&format!("engine first line: {first}"));
         let phase = match parse_line(&first) {
             HostLine::Ready { port, ms, note } => {
-                *self.child.lock().unwrap() = Some(child);
+                *lock(&self.child) = Some(child);
                 Phase::Ready { port, owned: true, version: opts.version.clone(), note, ms: ms.max(started.elapsed().as_millis() as u64) }
             }
             HostLine::Reuse { port, version } => {
@@ -255,8 +261,8 @@ impl Engine {
     /// Close the host's stdin, then wait for its clean shutdown (agents stopped, worktrees and
     /// temp folders released). Kill it only if it hangs.
     pub fn stop(&self, log: &dyn Fn(&str)) {
-        let _g = self.lifecycle.lock().unwrap();
-        if let Some(c) = self.child.lock().unwrap().take() {
+        let _g = lock(&self.lifecycle);
+        if let Some(c) = lock(&self.child).take() {
             stop_child(c, log);
         }
     }
@@ -269,7 +275,7 @@ impl Engine {
 
     /// Our host exited on its own (a crash): returns its status once and forgets it.
     pub fn exited(&self) -> Option<String> {
-        let mut guard = self.child.lock().unwrap();
+        let mut guard = lock(&self.child);
         let status = guard.as_mut().and_then(|c| c.try_wait().ok().flatten());
         if let Some(s) = status {
             *guard = None;
@@ -279,7 +285,7 @@ impl Engine {
     }
 
     pub fn owns_child(&self) -> bool {
-        self.child.lock().unwrap().is_some()
+        lock(&self.child).is_some()
     }
 }
 
@@ -316,7 +322,7 @@ impl Log {
         self.path.parent().map(Path::to_path_buf).unwrap_or_default()
     }
     pub fn write(&self, line: &str) {
-        let _g = self.lock.lock().unwrap();
+        let _g = lock(&self.lock);
         if std::fs::metadata(&self.path).map(|m| m.len() > 5 * 1024 * 1024).unwrap_or(false) {
             let _ = std::fs::rename(&self.path, self.path.with_extension("log.1"));
         }
@@ -554,6 +560,32 @@ mod tests {
         assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
         assert_eq!(e.start_if_stopped(|| panic!("the keychain was read for nothing")), None);
         e.stop(&|_| {});
+    }
+
+    /// A panic while a lock is held must not take every later start, stop and quit with it
+    /// (quitting closes the engine from RunEvent::Exit).
+    #[cfg(unix)]
+    #[test]
+    fn a_panic_holding_the_engines_locks_does_not_break_quitting() {
+        let fake = FakeHost::new("poison");
+        let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
+        let poison = e.clone();
+        let _ = std::thread::spawn(move || {
+            let _l = poison.lifecycle.lock().unwrap();
+            let _c = poison.child.lock().unwrap();
+            let _p = poison.phase.lock().unwrap();
+            panic!("poison the engine's locks");
+        })
+        .join();
+        assert!(e.lifecycle.is_poisoned());
+        assert!(e.owns_child());
+        assert!(matches!(e.phase(), Phase::Ready { .. }));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
+        assert_eq!(e.exited(), None);
+        e.close(&|_| {});
+        assert!(!e.owns_child());
+        assert!(fake.pids().iter().all(|p| wait_dead(*p)));
     }
 
     #[test]
