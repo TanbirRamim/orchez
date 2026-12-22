@@ -158,8 +158,8 @@ test('missing folders, files, empty and bare repositories, and half-done merges 
 test('only folders inside the allowed place, never the place itself or Orchez’s own data', async () => {
   const r = await repo();
   try {
-    // Outside the home folder (the default).
-    await rejects(inspectProject(r.dir), /only opens projects inside your home folder/);
+    // Outside the home folder (the default). On Windows the temp folder is inside it.
+    if (!TMP.toLowerCase().startsWith(realpathSync.native(homedir()).toLowerCase() + sep)) await rejects(inspectProject(r.dir), /only opens projects inside your home folder/);
     await rejects(inspectProject('/', { roots: [homedir()] }), /only opens projects inside your home folder/);
     await rejects(inspectProject(r.dir, { roots: [join(TMP, 'oz-somewhere-else')] }), /only opens projects inside/);
     await rejects(inspectProject(TMP, { roots }), /not .*/);
@@ -684,7 +684,8 @@ test('links the team made: listed with where they point; ones leading outside th
     for (const target of [join(homedir(), '.aws', 'credentials'), '../../etc/passwd', 'src/../../outside', '/etc/hosts']) {
       const run = await runFor(info, (main) => symlinkSync(target, join(main, 'creds')));
       const listed = await projectChanges(join(run.workspace, 'main'), info.head);
-      assert.equal(listed[0].link, target);
+      // As git stores it: Git for Windows writes a link's target with forward slashes.
+      assert.equal(listed[0].link, process.platform === 'win32' ? target.replace(/\\/g, '/') : target);
       const before = (await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout;
       await rejects(handBackProject(run, { roots }), /creds is a link to .* outside the project[\s\S]*The work is still in/);
       assert.equal((await git(r.dir, ['for-each-ref', '--format=%(refname)'])).stdout, before, target);
@@ -808,7 +809,7 @@ test('a huge repository is refused before git looks at its working files', async
   }
 });
 
-test('dependency links that lead to the home folder, above it, around the project or into Orchez’s data are not used', async () => {
+test('dependency links that lead to a whole drive, the home folder, above it, around the project or into Orchez’s data are not used', async () => {
   const r = await repo({ 'README.md': '# x\n' });
   const data = realpathSync.native(mkdtempSync(join(TMP, 'oz-data-')));
   try {
