@@ -289,7 +289,11 @@ test('orchez run --project works in a git repository and hands the work back as 
     assert.equal(r.status, 0, r.stderr);
     assert.match(r.stderr, /Working in .* from [0-9a-f]{7} \(main\), 1 files/);
     assert.match(r.stdout, /Branch {2}orchez\/add-notes-to-the-project \(\d+ changed files?; your checked-out branch wasn't touched\)/);
-    assert.match(r.stdout, /^Review it and merge it yourself\n {2}`cd .*`\n {2}`git diff [0-9a-f]{7} orchez\/add-notes-to-the-project {3}# see every change`/m);
+    // Windows names the folder in each git command (git -C '<path>') instead of a cd line first.
+    const steps = process.platform === 'win32'
+      ? /^Review it and merge it yourself\n {2}`git -C '.+' diff [0-9a-f]{7} orchez\/add-notes-to-the-project {3}# see every change`/m
+      : /^Review it and merge it yourself\n {2}`cd .*`\n {2}`git diff [0-9a-f]{7} orchez\/add-notes-to-the-project {3}# see every change`/m;
+    assert.match(r.stdout, steps);
     assert.match((await git(proj, ['branch', '--list', 'orchez/*'])).stdout, /orchez\/add-notes-to-the-project/);
     assert.equal((await git(proj, ['status', '--porcelain'])).stdout, '');
     const json = JSON.parse(orchez(home, ['status', 'last', '--json']).stdout);
