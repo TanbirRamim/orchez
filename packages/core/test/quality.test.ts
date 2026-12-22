@@ -540,6 +540,30 @@ test('diffHygiene without Python: the import checks are skipped and said to be; 
   }
 });
 
+test('diffHygiene: the pattern check sees every changed file, however many, and never Orchez’s own .team/ files', async () => {
+  const many: Record<string, string> = {};
+  for (let i = 0; i < 520; i++) many[`aa/f${String(i).padStart(3, '0')}.txt`] = 'one\n';
+  const r = await repoWith({
+    ...many,
+    '.team/notes.py': 'from six import moves\n',
+    'pkg/z.py': 'from typing_extensions import Self\n',
+    'pkg/y.py': 'from typing_extensions import Self\n',
+    'other/x.py': 'from six import moves\n',
+  });
+  try {
+    const edited: Record<string, string> = {};
+    for (const f of Object.keys(many)) edited[f] = 'two\n';
+    // z.py sorts after 520 changed files: past the old cap of 500 paths.
+    await r.change({ ...edited, 'pkg/z.py': 'from typing import Self\n', '.team/notes.py': 'x = 1\n' });
+    assert.deepEqual(
+      (await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text),
+      ['pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/z.py.'],
+    );
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 /** A stand-in Python (a POSIX shell script): records its arguments, reads stdin, then runs `body`. */
 function fakePython(dir: string, name: string, body: string): string {
   const bin = join(dir, name);

@@ -358,17 +358,10 @@ export async function diffHygiene(
     }
   }
 
-  // Lines the change removed as an old pattern (imports) that other files still have.
-  // Capped by length, not count: Windows takes at most 32,767 characters on a command line.
-  const paths: string[] = [];
-  let length = 0;
-  for (const c of changed) {
-    if (c.status === 'A') continue;
-    length += c.path.length + 3;
-    if (paths.length >= 500 || length > 20_000) break;
-    paths.push(c.path);
-  }
-  const diff = await git(repo, ['diff', '--no-renames', '-U0', base, head, '--', ...paths], { allowFail: true });
+  // Lines the change removed as an old pattern (imports) that other files still have. No path
+  // list: every changed file but added ones (`a` leaves them out) is read, however many there are,
+  // and the paths Orchez writes are left out here.
+  const diff = await git(repo, ['diff', '--no-renames', '-U0', '--diff-filter=a', base, head], { allowFail: true });
   const removed = new Map<string, Set<string>>();
   const added = new Set<string>();
   let file = '';
@@ -378,6 +371,7 @@ export async function diffHygiene(
       file = line.slice(4).replace(/^b\//, '');
       continue;
     }
+    if (skip(file)) continue;
     if (line.startsWith('+')) added.add(bare(line.slice(1)));
     else if (line.startsWith('-')) {
       const text = bare(line.slice(1));
