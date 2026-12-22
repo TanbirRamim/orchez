@@ -340,9 +340,10 @@ export class Engine {
     const runner = this.suiteRunner;
     if (!runner) return skip('Orchez can run the tests by itself only on macOS so far');
     // A baseline an Orchez that crashed left running (while planning, say): stop it before its
-    // record is replaced by this one's, or nothing would ever stop it.
+    // record is replaced by this one's, or nothing would ever stop it. One whose Orchez is alive
+    // is that Orchez's to stop; it runs in a folder of its own.
     for (const p of this.store.processes(runId)) {
-      if (p.agentId !== BASELINE_PROCESS || p.owner === this.ownerId) continue;
+      if (p.agentId !== BASELINE_PROCESS || p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
       if (isRecordedProcess(p)) killGroupSync(p.pid);
       this.store.clearProcess(runId, p.agentId, p.pid);
     }
@@ -358,8 +359,10 @@ export class Engine {
         // the database is already closed
       }
     };
-    const dir = join(run.workspace, 'baseline');
-    const tmp = join(run.workspace, 'baseline-tmp');
+    // A folder per attempt: a baseline still stopping (or another Orchez's) cleans up only its own.
+    const attempt = randomBytes(4).toString('hex');
+    const dir = join(run.workspace, `baseline-${attempt}`);
+    const tmp = join(run.workspace, `baseline-tmp-${attempt}`);
     const ws = this.ws(run);
     const work = async () => {
       try {
@@ -1017,7 +1020,8 @@ export class Engine {
             // Done says what was really checked: a run where nothing was run or opened is "not tested",
             // and one whose checks left reservations, or whose tests are flaky or newly failing, has notes.
             // Still testing the starting commit: the run doesn't wait for it, and says so.
-            if (this.baselines.has(runId)) {
+            // (Again until none is left: one stopped by a Stop just before may restart as it ends.)
+            while (this.baselines.has(runId)) {
               this.stopBaseline(runId, 'the run finished before it did');
               await this.waitForBaseline(runId);
             }

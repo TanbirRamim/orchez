@@ -711,6 +711,39 @@ test('planning again stops a baseline that a crashed Orchez left, instead of los
   }
 });
 
+test('planning again leaves alone a baseline whose Orchez is still alive, and never shares its folder', async () => {
+  class FailsOnce extends Scripted {
+    failed = false;
+    override async run(req: ProviderRequest): Promise<ProviderResult> {
+      if (req.system.includes(PLANNER_MARKER) && !this.failed) {
+        this.failed = true;
+        throw new Error('the planner is down');
+      }
+      return super.run(req);
+    }
+  }
+  const runner = new FakeRunner();
+  const t = await setupLean(new FailsOnce({ fix: [], review: [] }), runner);
+  const other = orphanProcess();
+  try {
+    await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir }).catch(() => undefined);
+    const run = t.store.listRuns()[0];
+    await t.engine.waitForBaseline(run.id);
+    t.store.db.prepare("DELETE FROM events WHERE run_id = ? AND type = 'suite.baseline'").run(run.id);
+    // Another Orchez, alive (it lost the lease after a sleep, say), still runs its baseline.
+    t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: other.pid, host: hostname(), owner: `${hostname()}:${process.pid}:another`, startedAt: processStartedAt(other.pid)! });
+    await t.engine.replan(run.id);
+    await t.engine.waitForBaseline(run.id);
+    assert.equal(other.alive(), true, 'a live Orchez’s test run is not ours to stop');
+    assert.equal(runner.calls.length, 2);
+    assert.notEqual(runner.calls[1].cwd, runner.calls[0].cwd, 'each baseline has a folder of its own');
+    assert.notEqual(runner.calls[1].tmp, runner.calls[0].tmp);
+  } finally {
+    other.kill();
+    await t.cleanup();
+  }
+});
+
 test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
   const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });
@@ -775,19 +808,52 @@ test('a baseline cut short by a stop says so, and runs again when the run goes o
   }
 });
 
+/** A baseline that runs until it is stopped, and then takes a while to clean up. Later runs are stuck too. */
+class SlowStopRunner implements SuiteRunner {
+  readonly calls: SuiteRunRequest[] = [];
+  async run(req: SuiteRunRequest): Promise<SuiteRunResult> {
+    this.calls.push(req);
+    await new Promise<void>((res) => (req.signal?.aborted ? res() : req.signal?.addEventListener('abort', () => res())));
+    await new Promise((r) => setTimeout(r, 300));
+    return { ok: false, output: '', timedOut: false, ms: 5 };
+  }
+}
+const until = async (cond: () => boolean, ms = 5000) => {
+  for (const end = Date.now() + ms; !cond() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+};
+
 test('Stop then a quick Resume: the baseline that was still stopping runs again', async () => {
   const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
-  const runner = new StuckRunner();
+  const runner = new SlowStopRunner();
   const t = await setupLean(p, runner);
   try {
     const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    await until(() => runner.calls.length === 1);
     t.engine.stop(run.id);
-    // Resumed before the stopped baseline has cleaned up after itself.
+    // Resumed while the stopped baseline is still cleaning up.
+    await t.engine.start(run.id);
+    await until(() => runner.calls.length === 2);
+    assert.equal(runner.calls.length, 2, 'the baseline ran again');
+    await t.engine.waitForLoop(run.id);
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('Stop then Resume just as the run ends: no baseline is left running after it is done', async () => {
+  const runner = new SlowStopRunner();
+  const t = await setupLean(new Scripted({ fix: [], review: [] }), runner);
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    await until(() => runner.calls.length === 1);
+    // Every task is done already: resuming only finishes the run.
+    for (const task of t.store.getTasks(run.id)) t.store.updateTask(run.id, task.id, { status: 'done' });
+    t.engine.stop(run.id);
     await t.engine.start(run.id);
     await t.engine.waitForLoop(run.id);
-    await t.engine.waitForBaseline(run.id);
-    // (Whether it finished before the run did depends on timing; that it started again doesn't.)
-    assert.equal(runner.calls.length, 2, 'the baseline ran again');
+    assert.equal(t.store.getRun(run.id)?.status, 'done');
+    await until(() => runner.calls.length > 1, 1500);
+    assert.ok(runner.calls.every((c) => c.signal?.aborted), 'every baseline was stopped');
   } finally {
     await t.cleanup();
   }
