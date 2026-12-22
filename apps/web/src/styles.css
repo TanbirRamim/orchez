@@ -2633,11 +2633,17 @@ details[open] > summary .chev {
 .checks-head:focus-visible {
   outline-offset: -2px;
 }
-.asks-group {
+.asks-group,
+.remarks-group {
   border-top: 1px solid var(--line);
 }
-.checks > .asks-group:first-child {
+.checks > .asks-group:first-child,
+.checks > .remarks-group:first-child {
   border-top: 0;
+}
+/* A remark is information, not a request: quieter than what the team asks. */
+.remarks p {
+  color: var(--text-2);
 }
 .checks-head strong {
   font-weight: var(--fw-semibold);
@@ -3903,4 +3909,142 @@ details[open] > summary .chev {
 }
 .files.changes {
   grid-template-columns: 300px minmax(0, 1fr);
+}
+
+/* A try on the page: the steps Orchez clicked, typed or pressed, each with its screenshot. */
+.try,
+.check-body > div.try {
+  display: block;
+  margin-top: var(--s-2);
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface-2);
+}
+.checks-group > .try + .try {
+  margin-top: var(--s-2);
+}
+.try-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-2);
+  padding: 6px var(--s-3);
+  color: var(--text-2);
+  font-size: var(--fs-small);
+  font-weight: var(--fw-medium);
+}
+.try-head {
+  list-style: none;
+  cursor: pointer;
+}
+.try-head::-webkit-details-marker {
+  display: none;
+}
+.try-head .chev {
+  flex-shrink: 0;
+  align-self: center;
+  margin-left: auto;
+  color: var(--text-3);
+  transition: transform var(--t-fast) var(--ease);
+}
+.try-note + .chev {
+  margin-left: 0;
+}
+.try[open] > .try-head .chev {
+  transform: rotate(180deg);
+}
+.try-head:focus-visible {
+  outline-offset: -2px;
+}
+.try.failed .try-head > span:not(.check-id):not(.try-note) {
+  color: var(--text);
+}
+.try-note {
+  margin-left: auto;
+  color: var(--red);
+  font-size: var(--fs-micro);
+  font-weight: var(--fw-regular);
+}
+.try-steps {
+  display: grid;
+  border-top: 1px solid var(--line);
+}
+.try-steps li {
+  display: grid;
+  grid-template-columns: 14px 18px minmax(0, 1fr) 72px;
+  align-items: center;
+  gap: var(--s-2);
+  min-height: 53px;
+  padding: 4px var(--s-3);
+}
+.try-steps li + li {
+  border-top: 1px solid var(--line);
+}
+.try-icon {
+  color: var(--green);
+}
+.try-steps li.fail .try-icon {
+  color: var(--red);
+}
+.try-n {
+  font-family: var(--mono);
+  font-size: var(--fs-micro);
+  color: var(--text-3);
+  text-align: right;
+}
+.try-label {
+  font-size: var(--fs-small);
+  overflow-wrap: anywhere;
+}
+.try-steps li.fail .try-label {
+  font-weight: var(--fw-medium);
+}
+.try-error {
+  margin-top: 2px;
+  color: var(--red);
+  font-size: var(--fs-small);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.try-shot {
+  display: block;
+  width: 72px;
+  height: 45px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-xs);
+  overflow: hidden;
+  background: var(--surface);
+}
+.try-shot img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top left;
+}
+.try-shot:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.try-shot.none {
+  border-style: dashed;
+}
+.try-steps li.try-skipped {
+  display: block;
+  min-height: 0;
+  padding: 6px var(--s-3);
+  color: var(--text-3);
+  font-size: var(--fs-small);
+}
+@media (max-width: 600px) {
+  .try-steps li {
+    grid-template-columns: 14px 18px minmax(0, 1fr) 56px;
+  }
+  .try-shot {
+    width: 56px;
+    height: 35px;
+  }
+}
+/* The card's own open state must not turn a folded try's chevron. */
+.checks-details[open] .try:not([open]) > .try-head .chev {
+  transform: none;
 }

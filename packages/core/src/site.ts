@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { closeSync, existsSync, fstatSync, readSync } from 'node:fs';
-import { extname, join } from 'node:path';
+import { closeSync, existsSync, fstatSync, readSync, realpathSync } from 'node:fs';
+import { extname, join, relative, sep } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { READ_CHECK, UnsafePathError, openNoFollow, resolveInside } from './safe-path.ts';
 
@@ -63,6 +63,104 @@ export function findEntryPage(root: string, files: string[]): string | null {
   return nested[0] ?? (existsSync(join(root, 'index.html')) ? 'index.html' : null);
 }
 
+/**
+ * Would Chrome show this file of the folder, rather than download it? By the type the site
+ * server sends for it: pages, text, JSON, images and media show; anything else downloads.
+ */
+export function opensAsPage(path: string): boolean {
+  let name = path.replace(/[?#].*$/, '');
+  if (name === '' || name.endsWith('/')) name += 'index.html';
+  const type = TYPES[extname(name).toLowerCase()];
+  return !!type && /^(?:text\/(?:html|plain|css|javascript)|application\/json|image\/|audio\/|video\/|application\/pdf)/.test(type);
+}
+
+/**
+ * The page and the files it loads by itself, read from its markup: scripts, stylesheets, and the
+ * images, frames, audio and video it shows, as paths in the folder. Missing ones count too (git
+ * still knows who deleted or renamed them). Not the pages it links to, its icon or canonical
+ * link, and not modules a script imports: the files a try really loaded (`PageTry.served`) say
+ * more, when there is one.
+ */
+export function pageFiles(root: string, entry: string): string[] {
+  const { code, media } = pageFilesByKind(root, entry);
+  return [...code, ...media];
+}
+
+/** `pageFiles`, as code and data (the page, scripts, styles, frames) and media (images, audio, video). */
+export function pageFilesByKind(root: string, entry: string): { code: string[]; media: string[] } {
+  const code = new Set([entry]);
+  const media = new Set<string>();
+  for (const { tag, ref } of markupRefs(root, entry)) {
+    if (tag === 'link' || tag === 'script' || tag === 'iframe') code.add(ref);
+    else media.add(ref);
+    if (code.size + media.size >= 50) break;
+  }
+  return { code: [...code], media: [...media] };
+}
+
+/** The icons the page names (`<link rel="icon">`, apple-touch-icon): Chrome fetches them by itself. */
+export function pageIcons(root: string, entry: string): string[] {
+  return markupRefs(root, entry, true).map((r) => r.ref);
+}
+
+/** Paths in the folder the entry page's markup loads, with the tag that loads each; with `icons`, only its icons. */
+function markupRefs(root: string, entry: string, icons = false): { tag: string; ref: string }[] {
+  const abs = sitePath(root, `/${encodeURI(entry)}`);
+  const bytes = abs ? readBytesNoFollow(abs) : null;
+  if (!bytes || bytes === 'too-large') return [];
+  const base = new URL(`http://page.invalid/${encodeURI(entry)}`);
+  const html = bytes.toString('utf8');
+  const out: { tag: string; ref: string }[] = [];
+  for (const m of html.matchAll(/<(script|img|iframe|source|video|audio|link)\b([^>]*)>/gi)) {
+    const tag = m[1].toLowerCase();
+    const attr = (a: string) => new RegExp(`(?:^|\\s)${a}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(m[2]);
+    const value = (x: RegExpExecArray | null) => (x ? (x[1] ?? x[2] ?? x[3] ?? '') : '');
+    let ref: string;
+    if (tag === 'link') {
+      const rel = value(attr('rel'));
+      const icon = /(?:^|\s)(?:icon|apple-touch-icon(?:-precomposed)?|mask-icon)(?:\s|$)/i.test(rel);
+      if (icons ? !icon : !/(?:^|\s)stylesheet(?:\s|$)/i.test(rel)) continue;
+      ref = value(attr('href'));
+    } else if (icons) continue;
+    else ref = value(attr('src'));
+    const path = folderPath(root, ref, base);
+    if (path && !out.some((o) => o.ref === path)) out.push({ tag, ref: path });
+  }
+  return out;
+}
+
+/**
+ * The path in the folder a reference names, if it could be served from it: one that exists, or
+ * one that is missing (a file deleted or renamed). Not other origins, hidden names, or links.
+ */
+function folderPath(root: string, ref: string, base: URL): string | null {
+  if (!ref) return null;
+  let u: URL;
+  try {
+    u = new URL(ref, base);
+  } catch {
+    return null;
+  }
+  if (u.origin !== base.origin) return null;
+  return servedName(root, u.pathname);
+}
+
+/** The name in the folder of a request's path: one the server sends, or a missing one it would have. Null for anything it refuses. */
+function servedName(root: string, pathname: string): string | null {
+  let rel: string;
+  try {
+    // sitePath decodes the path once; the name in the folder is that decoded path.
+    rel = decodeURIComponent(pathname).replace(/^\/+/, '');
+  } catch {
+    return null;
+  }
+  if (!rel || rel.endsWith('/') || rel.includes('\\') || rel.includes('\0')) return null;
+  if (rel.split('/').some((seg) => seg === '' || seg === '.' || seg === '..' || seg.startsWith('.'))) return null;
+  if (sitePath(root, pathname)) return rel;
+  // Refused for being a link, a folder or outside: not missing. Missing: nothing at that name.
+  return existsSync(join(root, rel)) ? null : rel;
+}
+
 /** Map a URL path to a file inside the root, or null when it must not be served. */
 export function sitePath(root: string, urlPath: string): string | null {
   let decoded: string;
@@ -108,8 +206,36 @@ export const ISOLATE_CSP =
  * its workers may only connect back to this server: no WebSocket, fetch or service worker can
  * reach another local port, such as the Orchez app or another run.
  */
-export async function startSiteServer(root: string, opts: { port?: number; isolate?: boolean } = {}): Promise<SiteServer> {
+export async function startSiteServer(
+  root: string,
+  opts: {
+    port?: number;
+    isolate?: boolean;
+    /**
+     * Each file of the folder asked for, by its path in the folder: sent, or missing (404). `dest`
+     * is what Chrome said it is for (its Sec-Fetch-Dest: document, script, style, image, empty for
+     * fetch, ...), or '' when it didn't say.
+     */
+    onServe?: (path: string, info: { dest: string; missing: boolean }) => void;
+  } = {},
+): Promise<SiteServer> {
   let port = 0;
+  let real: string | null = null;
+  const dest = (req: IncomingMessage) => String(req.headers['sec-fetch-dest'] ?? '').toLowerCase();
+  const served = (req: IncomingMessage, abs: string) => {
+    if (!opts.onServe) return;
+    try {
+      real ??= realpathSync(root);
+      const rel = relative(real, abs).split(sep).join('/');
+      if (rel && !rel.startsWith('..')) opts.onServe(rel, { dest: dest(req), missing: false });
+    } catch {
+      // not worth failing a page over
+    }
+  };
+  const missing = (req: IncomingMessage, pathname: string) => {
+    const rel = opts.onServe ? servedName(root, pathname) : null;
+    if (rel) opts.onServe!(rel, { dest: dest(req), missing: true });
+  };
   const handle = (req: IncomingMessage, res: ServerResponse) => {
     const send = (status: number, body: string, type = 'text/plain; charset=utf-8') => {
       res.writeHead(status, { 'content-type': type, 'x-content-type-options': 'nosniff', 'cache-control': 'no-store' });
@@ -121,16 +247,23 @@ export async function startSiteServer(root: string, opts: { port?: number; isola
       res.setHeader('allow', 'GET, HEAD');
       return send(405, 'Read-only.');
     }
-    const abs = sitePath(root, new URL(req.url ?? '/', 'http://x').pathname);
-    if (!abs) return send(404, 'Not found.');
+    const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+    const abs = sitePath(root, pathname);
+    if (!abs) {
+      missing(req, pathname);
+      return send(404, 'Not found.');
+    }
     let bytes: Buffer | 'too-large' | null;
     try {
       bytes = readBytesNoFollow(abs);
     } catch {
-      return send(404, 'Not found.');
+      bytes = null;
     }
     if (bytes === 'too-large') return send(413, 'Too large.');
-    if (!bytes) return send(404, 'Not found.');
+    if (!bytes) {
+      missing(req, pathname);
+      return send(404, 'Not found.');
+    }
     res.writeHead(200, {
       'content-type': TYPES[extname(abs).toLowerCase()] ?? 'application/octet-stream',
       'content-length': bytes.length,
@@ -143,6 +276,7 @@ export async function startSiteServer(root: string, opts: { port?: number; isola
       'content-security-policy': opts.isolate ? ISOLATE_CSP : "frame-ancestors 'self'",
     });
     res.end(req.method === 'HEAD' ? undefined : bytes);
+    served(req, abs);
   };
   const server = createServer(handle);
   await new Promise<void>((res, rej) => {

@@ -110,6 +110,33 @@ test('the result preview reads the file it checked: a symbolic link put there af
   }
 });
 
+test('the task that last changed a file reads file names literally, not as patterns', async () => {
+  const { ws, done } = await fresh();
+  try {
+    await ws.commitToMain([{ path: '[id].js', content: 'x' }], 'T1: the page script');
+    await ws.commitToMain([{ path: 'i.js', content: 'y' }], 'T2: another script');
+    assert.equal(await ws.lastTaskToChange(['T1', 'T2'], ['[id].js']), 'T1');
+    assert.equal(await ws.lastTaskToChange(['T1', 'T2'], '*.js'), null);
+  } finally {
+    done();
+  }
+});
+
+test('the task that last changed a file sees deletions, and can read a branch other than main', async () => {
+  const { ws, done } = await fresh();
+  try {
+    await ws.commitToMain([{ path: 'app.js', content: 'x' }], 'T1: the page script');
+    await ws.commitToMain([{ path: 'app.js', content: null }], 'T2: tidy up');
+    assert.equal(await ws.lastTaskToChange(['T1', 'T2'], ['app.js']), 'T2');
+    await git(ws.repo, ['branch', 'before', 'HEAD~1']);
+    await ws.commitToMain([{ path: 'app.js', content: 'z' }], 'T3: put it back');
+    assert.equal(await ws.lastTaskToChange(['T1', 'T2', 'T3'], ['app.js']), 'T3');
+    assert.equal(await ws.lastTaskToChange(['T1', 'T2', 'T3'], ['app.js'], 'before'), 'T1');
+  } finally {
+    done();
+  }
+});
+
 test('a commit or merge through Orchez starts no background git upkeep, which could lock files in a folder being deleted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'pg-upkeep-'));
   try {

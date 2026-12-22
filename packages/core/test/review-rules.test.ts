@@ -28,10 +28,12 @@ test('a review with no verdict is not approval: the reviewer is asked again, the
     const t1 = t.store.getTask(run.id, 'T1')!;
     assert.notEqual(t1.status, 'done', 'never approved without a verdict');
     assert.equal(t1.status, 'blocked');
-    assert.match(t1.note ?? '', /without a verdict/);
+    assert.match(t1.note ?? '', /review was unclear twice \(there was no verdict\)/);
+    // what it said is kept for the person, whole
+    assert.match(t1.note ?? '', /summary "I found three serious bugs; the board is broken\."/);
     const reviews = p.calls.filter((c) => /Your turn: REVIEW T1/.test(c.prompt));
     assert.equal(reviews.length, 2, 'asked once more, then stopped asking');
-    assert.match(reviews[1].prompt, /had no verdict/);
+    assert.match(reviews[1].prompt, /Orchez couldn't tell what your review found: there was no verdict/);
     assert.equal(t.store.getRun(run.id)!.status, 'paused');
   } finally {
     await t.cleanup();
@@ -54,11 +56,13 @@ test('a garbled review whose report only says "done" is not approval either', as
   }
 });
 
-test('an empty or missing verdict reads as no verdict; any other word that is not approval reads as changes', () => {
-  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"notes":"great"}}</report>').review, null);
-  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":"","notes":"x"}}</report>').review, null);
+test('a missing verdict with notes is unclear, not approval; an empty review is none; the verdict words read as themselves', () => {
+  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"notes":"great"}}</report>').review?.verdict, 'unclear');
+  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":"","notes":"x"}}</report>').review?.verdict, 'unclear');
+  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":""}}</report>').review, null);
   assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":"approve"}}</report>').review?.verdict, 'approve');
   assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":"needs work"}}</report>').review?.verdict, 'changes');
+  assert.equal(parseReport('<report>{"status":"done","summary":"s","review":{"verdict":"looks fine"}}</report>').review?.verdict, 'unclear');
 });
 
 test('removing a reviewer hands its reviews to another teammate instead of approving them', async () => {

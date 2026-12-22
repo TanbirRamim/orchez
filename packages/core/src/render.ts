@@ -1,7 +1,8 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { findChrome, launchChrome } from './chrome.ts';
+import { CdpPage, findChrome, launchChrome } from './chrome.ts';
 import { startSiteServer } from './site.ts';
+import { tryPage, type PageTry, type Step } from './interact.ts';
 
 /**
  * Orchez looks at a web page for a reviewer: it serves the folder on 127.0.0.1, opens the
@@ -47,7 +48,9 @@ export interface PageCheck {
 }
 
 export interface PageRenderer {
-  check(dir: string, entry: string, opts?: { shotsDir?: string; shotsPrefix?: string; signal?: AbortSignal; onSpawn?: (pid: number) => void }): Promise<PageCheck>;
+  check(dir: string, entry: string, opts?: { shotsDir?: string; shotsPrefix?: string; signal?: AbortSignal; onSpawn?: (pid: number, profile?: string) => void }): Promise<PageCheck>;
+  /** Try steps on the page (interact.ts). Missing: this renderer can only look. */
+  tryPage?(dir: string, entry: string, steps: Step[], opts?: { shotsDir?: string; signal?: AbortSignal; onSpawn?: (pid: number, profile?: string) => void }): Promise<PageTry>;
 }
 
 const VIEWS = [
@@ -106,16 +109,61 @@ export function chromeRenderer(opts: { bin?: string; timeoutMs?: number } = {}):
   if (!bin) return null;
   return {
     check: (dir, entry, o = {}) => checkPage(dir, entry, { ...o, bin, timeoutMs: opts.timeoutMs }),
+    tryPage: (dir, entry, steps, o = {}) => tryPage(dir, entry, steps, { ...o, bin }),
   };
 }
 
-export async function checkPage(
+/**
+ * One headless Chrome on one folder, with every guard the page check relies on: the folder is
+ * served on its own port with the isolating CSP, every request that isn't for that server is
+ * failed before it is sent, dialogs are answered, and errors are collected. Used by the page
+ * check (look) and by interaction checks (interact.ts).
+ */
+export interface PageSession {
+  page: CdpPage;
+  /** http://127.0.0.1:<port>, without the trailing slash. */
+  origin: string;
+  /** console.error, uncaught exceptions, failed loads, dialogs. */
+  errors: string[];
+  /** Requests to anywhere but the page's own server, failed before they were sent. */
+  blocked: string[];
+  /**
+   * The folder's files the page asked for, by path, first time each, missing ones too: its code
+   * and data (pages, scripts, styles, fetched data, workers). Not what Chrome asks for by
+   * itself (favicon.ico, a manifest).
+   */
+  served: string[];
+  /** The images, fonts, audio and video the page asked for, the same way. */
+  media: string[];
+  /** Why Chrome was closed early (the overall time ran out, Stopped, a hung page), or null. */
+  ended(): string | null;
+  /** Close Chrome now and remember why: pending calls fail, and the error says this instead. */
+  end(why: string): void;
+  /** Resolves with a reason if the page's renderer crashes. */
+  crashed: Promise<string>;
+  close(): Promise<void>;
+}
+
+/** Requests Chrome makes for itself, not for the page (its Sec-Fetch-Dest). The favicon is an "image" like any other, so it goes by name. */
+const CHROMES_OWN = new Set(['manifest', 'report', 'webidentity']);
+/** What a page shows rather than runs. */
+const PAGE_MEDIA = new Set(['image', 'font', 'audio', 'video', 'track']);
+
+export async function openPageSession(
   dir: string,
-  entry: string,
-  opts: { bin?: string; timeoutMs?: number; shotsDir?: string; shotsPrefix?: string; signal?: AbortSignal; onSpawn?: (pid: number) => void } = {},
-): Promise<PageCheck> {
+  opts: { bin?: string; limitMs: number; limitMessage: string; signal?: AbortSignal; onSpawn?: (pid: number, profile?: string) => void },
+): Promise<PageSession> {
   if (opts.signal?.aborted) throw new Error('Stopped');
-  const site = await startSiteServer(dir, { isolate: true });
+  const served: string[] = [];
+  const media: string[] = [];
+  const site = await startSiteServer(dir, {
+    isolate: true,
+    onServe: (f, { dest }) => {
+      if (CHROMES_OWN.has(dest) || /(?:^|\/)favicon\.ico$/i.test(f)) return;
+      const list = PAGE_MEDIA.has(dest) ? media : served;
+      if (!list.includes(f) && list.length < 200) list.push(f);
+    },
+  });
   // Starting Chrome has its own, longer allowance: a cold start on a busy machine is slow, and
   // that is not the page's fault.
   const chrome = await launchChrome({ bin: opts.bin, onSpawn: opts.onSpawn, signal: opts.signal }).catch(async (err) => {
@@ -130,17 +178,28 @@ export async function checkPage(
     if (t && !list.includes(t) && list.length < 30) list.push(t);
   };
   const origin = site.origin.replace(/\/$/, '');
-  const limit = opts.timeoutMs ?? 45_000;
-  // Why Chrome was closed early, so the error says that rather than "connection closed".
   let ended: string | null = null;
   const end = (why: string) => {
     ended ??= why;
     void chrome.close();
   };
-  const overall = setTimeout(() => end(`the page did not finish within ${Math.round(limit / 1000)}s`), limit);
+  const overall = setTimeout(() => end(opts.limitMessage), opts.limitMs);
   const onAbort = () => end('Stopped');
   opts.signal?.addEventListener('abort', onAbort, { once: true });
   if (opts.signal?.aborted) onAbort(); // stopped while Chrome was starting
+  let crashedWith: (why: string) => void = () => undefined;
+  const crashed = new Promise<string>((res) => (crashedWith = res));
+  let closed = false;
+  let browser: CdpPage | null = null;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    browser?.close();
+    clearTimeout(overall);
+    opts.signal?.removeEventListener('abort', onAbort);
+    await chrome.close();
+    await site.close();
+  };
   try {
     // alert(), confirm() and prompt() would hold the page until someone answers: answer them.
     page.on('Page.javascriptDialogOpening', (p) => {
@@ -165,6 +224,7 @@ export async function checkPage(
       if (e.url && /\/favicon\.ico$/.test(e.url)) return; // the browser asks for it on its own
       note(errors, `${e.text}${e.url ? ` (${e.url.replace(origin, '')})` : ''}`);
     });
+    page.on('Inspector.targetCrashed', () => crashedWith('the page crashed'));
     // Every request passes through here: the page's own files go on, anything else is failed.
     page.on('Fetch.requestPaused', (p) => {
       const url: string = p.request?.url ?? '';
@@ -179,7 +239,42 @@ export async function checkPage(
     await page.send('Runtime.enable');
     await page.send('Log.enable');
     await page.send('Page.enable');
+    await page.send('Inspector.enable').catch(() => undefined);
+    // Nothing a page downloads may land on the computer (the default is the person's Downloads).
+    await page.send('Page.setDownloadBehavior', { behavior: 'deny' });
+    // A popup or new tab (window.open, target=_blank) is a new page the request filter above
+    // never sees. Every new target is held before it loads anything and closed, unless it is
+    // the page itself. Without the browser session there is no safe check: stop. Over the pipe
+    // the browser session is a view on the page's own connection; closing it leaves the page's.
+    const mainTarget = (await page.send<{ targetInfo: { targetId: string } }>('Target.getTargetInfo')).targetInfo.targetId;
+    browser = await chrome.browser();
+    browser.on('Target.attachedToTarget', (p) => {
+      const id = p.targetInfo?.targetId;
+      if (id && id !== mainTarget) void browser!.send('Target.closeTarget', { targetId: id }).catch(() => undefined);
+    });
+    await browser.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+  } catch (err) {
+    await close();
+    throw ended ? new Error(ended) : err;
+  }
+  return { page, origin, errors, blocked, served, media, ended: () => ended, end, crashed, close };
+}
 
+export async function checkPage(
+  dir: string,
+  entry: string,
+  opts: { bin?: string; timeoutMs?: number; shotsDir?: string; shotsPrefix?: string; signal?: AbortSignal; onSpawn?: (pid: number, profile?: string) => void } = {},
+): Promise<PageCheck> {
+  const limit = opts.timeoutMs ?? 45_000;
+  const session = await openPageSession(dir, {
+    bin: opts.bin,
+    limitMs: limit,
+    limitMessage: `the page did not finish within ${Math.round(limit / 1000)}s`,
+    signal: opts.signal,
+    onSpawn: opts.onSpawn,
+  });
+  const { page, origin, errors, blocked } = session;
+  try {
     const views: PageView[] = [];
     let survey: any = null;
     for (const v of VIEWS) {
@@ -214,12 +309,10 @@ export async function checkPage(
       views,
     };
   } catch (err) {
-    throw ended ? new Error(ended) : err;
+    const why = session.ended();
+    throw why ? new Error(why) : err;
   } finally {
-    clearTimeout(overall);
-    opts.signal?.removeEventListener('abort', onAbort);
-    await chrome.close();
-    await site.close();
+    await session.close();
   }
 }
 
@@ -227,7 +320,7 @@ export async function checkPage(
 export function formatPageCheck(c: PageCheck): string {
   const out: string[] = [
     `## Orchez opened ${c.entry} for you`,
-    'Orchez served the project folder on this computer and opened the page in its own headless Chrome, at a desktop size (1280x800) and a phone size (390x844). It loaded the page and clicked nothing. The internet was blocked.',
+    'Orchez served the project folder on this computer and opened the page in its own headless Chrome, at a desktop size (1280x800) and a phone size (390x844). It loaded the page and clicked nothing yet (see "interact" to have it try the page). The internet was blocked.',
     '',
     `Title: ${c.title || '(none)'}`,
   ];

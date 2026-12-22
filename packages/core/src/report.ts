@@ -4,6 +4,18 @@ import { parseConcerns, type NoteLevel, type VerifyMethod } from './protocol.ts'
 import { countsText, flakyTests, judgeSuite, type SuiteRecord, type SuiteVerdict } from './suite.ts';
 import type { Toolchain } from './toolchains.ts';
 import { proofState, type TestProof } from './proof.ts';
+import type { TriedStep } from './interact.ts';
+
+/** An interaction check as the report shows it: the steps Orchez tried, with a screenshot each. */
+export interface TaskTry {
+  /** The screenshots' folder (GET /api/runs/:id/checks/:id/:shot), or null when nothing ran. */
+  id: string | null;
+  entry: string;
+  outcome: 'passed' | 'failed' | 'error' | 'invalid';
+  error: string | null;
+  steps: TriedStep[];
+  skipped: number;
+}
 
 /**
  * The finish: what the team checked and how, what nobody checked, and what it asks of the
@@ -24,8 +36,12 @@ export interface CheckedTask {
   downgraded: string | null;
   /** The check relied on a recorded run of the test suite on exactly this code instead of running it again. */
   reused?: { by: string; command: string; commit: string; counts: string };
+  /** The steps Orchez tried on the page for this check, if it was asked to. */
+  interaction?: TaskTry | null;
   /** A final check that didn't need a turn: this task's review already ran the work on the same code. */
   coveredBy?: string;
+  /** Nobody reviewed this task (or its review only read it): the final check that covers it (it waited for it). */
+  inFinalCheck?: string | null;
 }
 
 /**
@@ -89,9 +105,22 @@ export interface RunReport {
   acceptance: AcceptanceItem[];
   /** The Python versions and checkers Orchez prepared for the team, and what it couldn't. Null when it prepared none. */
   toolchain: Toolchain | null;
+  /** Every try on the page, oldest first: also the failed ones that sent work back. */
+  tries: (TaskTry & { taskId: string; by: string | null; at: number })[];
+  /**
+   * What reviewers and checkers wrote beside a clean approval, oldest first: for the person to
+   * read. Orchez never reads meaning into them, so they never send work back.
+   */
+  remarks: { taskId: string; by: string | null; text: string; at: number }[];
 }
 
-const STRONG = new Set<VerifyMethod>(['executed', 'rendered']);
+const STRONG = new Set<VerifyMethod>(['executed', 'interacted', 'rendered']);
+
+function tryOf(data: Record<string, unknown>): TaskTry | null {
+  const i = data.interaction as (TaskTry & { request?: unknown }) | undefined;
+  if (!i || typeof i !== 'object') return null;
+  return { id: i.id ?? null, entry: i.entry, outcome: i.outcome, error: i.error ?? null, steps: i.steps ?? [], skipped: i.skipped ?? 0 };
+}
 
 
 /** The check that counts for a task: the review that approved it, or a check task's own report. */
@@ -100,10 +129,36 @@ function checkOf(task: Task, events: RunEvent[]): RunEvent | null {
     const e = events[i];
     if (e.taskId !== task.id) continue;
     if (e.data.kind === 'review' && e.data.verdict === 'approve') return e;
-    if (task.kind === 'check' && e.data.kind !== 'review' && e.data.status === 'done') return e;
+    // A check turn that found something wrong (a failed try, or work it sent back) never
+    // vouches for anything, even if the task was later marked done by hand.
+    if (task.kind === 'check' && e.data.kind !== 'review' && e.data.status === 'done') {
+      if (e.data.found || e.data.sentBack || e.data.vouches === false || (e.data.interaction as { outcome?: string } | undefined)?.outcome === 'failed') return null;
+      return e;
+    }
   }
   return null;
 }
+
+/**
+ * A done work task without an approving review of its own (nobody reviewed it), or whose review
+ * only read it, is covered by a
+ * finished check task that waited for it (`dependsOn`), as long as that check's vouching turn came
+ * after the task's last turn, reviews included: a check can't vouch for work changed after it
+ * looked. A task with no turn at all was marked done by hand, and nobody's work is covered.
+ */
+function coverOf(task: Task, tasks: Task[], events: RunEvent[]): { taskId: string; event: RunEvent } | null {
+  if (task.kind !== 'work') return null;
+  const lastTurn = events.reduce((n, e) => (e.taskId === task.id ? Math.max(n, e.seq) : n), -1);
+  if (lastTurn < 0) return null;
+  for (const c of tasks) {
+    if (c.kind !== 'check' || c.status !== 'done' || !c.dependsOn.includes(task.id)) continue;
+    const e = checkOf(c, events);
+    if (e && e.seq > lastTurn) return { taskId: c.id, event: e };
+  }
+  return null;
+}
+
+const methodOf = (e: RunEvent) => (e.data.verified as { method?: VerifyMethod } | undefined)?.method;
 
 export function runReport(store: Store, runId: string, opts: { finalTree?: string } = {}): RunReport {
   const tasks = store.getTasks(runId);
@@ -115,22 +170,39 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   const covered = coveredChecks(store, runId);
   for (const t of tasks) {
     if (t.status !== 'done') continue;
-    const e = checkOf(t, events);
-    const cover = !e ? covered.get(t.id) : undefined;
-    if (cover) {
-      const review = verified.find((v) => v.taskId === cover.taskId);
+    const own = checkOf(t, events);
+    // A final check Orchez marked done without a turn: its review's run of the same code stands in.
+    const skipped = !own ? covered.get(t.id) : undefined;
+    if (skipped) {
+      const review = verified.find((v) => v.taskId === skipped.taskId);
       if (review) {
-        verified.push({ ...review, taskId: t.id, title: t.title, coveredBy: cover.taskId, how: `Skipped: ${cover.taskId}'s review already ran the work on this exact code.` });
+        verified.push({ ...review, taskId: t.id, title: t.title, coveredBy: skipped.taskId, how: `Skipped: ${skipped.taskId}'s review already ran the work on this exact code.` });
         continue;
       }
     }
+    // Work nobody reviewed, or a review that only read it, is covered by a final check that did
+    // better after it (ran the work, tried or opened the page).
+    const found = own && STRONG.has(methodOf(own)!) ? null : coverOf(t, tasks, events);
+    const cover = found && (!own || STRONG.has(methodOf(found.event)!)) ? found : null;
+    const e = cover?.event ?? own;
     const v = (e?.data.verified ?? null) as { method?: VerifyMethod; how?: string; stated?: boolean; downgraded?: string; reused?: CheckedTask['reused'] } | null;
-    const base = { taskId: t.id, title: t.title, by: e?.agentId ?? null, how: v?.how ?? '', stated: !!v?.stated, downgraded: v?.downgraded ?? null, ...(v?.reused ? { reused: v.reused } : {}) };
+    const base = {
+      taskId: t.id,
+      title: t.title,
+      by: e?.agentId ?? null,
+      how: v?.how ?? '',
+      stated: !!v?.stated,
+      downgraded: v?.downgraded ?? null,
+      interaction: e ? tryOf(e.data) : null,
+      ...(cover ? { inFinalCheck: cover.taskId } : {}),
+      ...(v?.reused ? { reused: v.reused } : {}),
+    };
     if (v?.method && STRONG.has(v.method)) verified.push({ ...base, method: v.method });
     // Approved before 0.2.0 recorded methods, or marked done by hand: nobody said how.
     else notVerified.push({ ...base, method: e ? (v?.method ?? 'read') : 'none' });
     // Stored as {text, level} since levels came in; older runs stored plain strings (worth a look).
-    for (const c of parseConcerns(e?.data.concerns)) notes.push({ kind: 'concern', level: c.level, taskId: t.id, by: e!.agentId ?? undefined, text: c.text });
+    // The task's own check's concerns: a covering final check's are listed under that check.
+    for (const c of parseConcerns(own?.data.concerns)) notes.push({ kind: 'concern', level: c.level, taskId: t.id, by: own!.agentId ?? undefined, text: c.text });
   }
   const suite = suiteSummary(store, runId, opts.finalTree);
   // Flaky tests are worth a look: Orchez can't tell whether the change made them so.
@@ -201,7 +273,20 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     if (n.kind === 'concern' && n.level === 'info' && unmet.some((id) => new RegExp(`\\b${id}\\b`).test(n.text))) n.level = 'worth-a-look';
   }
   const requests = openQuestions(tasks);
-  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance, toolchain: toolchainOf(store, runId) };
+  const tries = events.flatMap((e) => {
+    const x = tryOf(e.data);
+    return x && e.taskId ? [{ ...x, taskId: e.taskId, by: e.agentId ?? null, at: e.createdAt }] : [];
+  });
+  const remarks: RunReport['remarks'] = [];
+  for (const e of events) {
+    if (typeof e.data.remark !== 'string' || !e.taskId) continue;
+    const text = e.data.remark;
+    // The latest remark of each agent on each task: a later approval's replaces an earlier one's.
+    const same = remarks.findIndex((r) => r.taskId === e.taskId && r.by === (e.agentId ?? null));
+    if (same >= 0) remarks.splice(same, 1);
+    remarks.push({ taskId: e.taskId, by: e.agentId ?? null, text, at: e.createdAt });
+  }
+  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance, toolchain: toolchainOf(store, runId), tries, remarks };
 }
 
 /** Each criterion with the latest tick a review or check gave it. */

@@ -127,7 +127,7 @@ export class MockProvider implements Provider {
       const report = {
         status: 'done',
         summary: approve ? `${taskId} looks good.` : `${taskId} needs one more pass.`,
-        review: approve ? { verdict: 'approve', notes: 'Looks complete.' } : { verdict: 'changes', notes: 'Add a short summary line at the end.' },
+        review: approve ? { verdict: 'approve', notes: '' } : { verdict: 'changes', notes: 'Add a short summary line at the end.' },
         verified: { method: 'read', how: `Read ${path}.` },
       };
       return `Reviewed ${path}.\n<report>\n${JSON.stringify(report)}\n</report>`;
@@ -145,6 +145,8 @@ export class MockProvider implements Provider {
       status: 'done',
       summary: kind === 'fix' ? `Applied the review notes on ${taskId}.` : `Wrote a first draft in ${path}.`,
       messages: kind === 'work' ? [{ to: 'all', body: `${taskId} is ready for review.` }] : [],
+      // a check task says what it found: here, always that it passed
+      ...(/This is a check task/.test(req.prompt) ? { review: { verdict: 'approve', notes: '' } } : {}),
     };
     req.onActivity?.({ kind: 'tool', summary: `Wrote ${path}` });
     return `Done.\n<file path="${path}">\n${body}</file>\n<report>\n${JSON.stringify(report)}\n</report>`;

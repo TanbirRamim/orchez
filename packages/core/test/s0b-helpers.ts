@@ -84,7 +84,7 @@ export class Team implements Provider {
       };
     }
     if (/## Your turn: T2/.test(req.prompt)) {
-      return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Checked.', verified: { method: 'executed', how: 'ran it' }, acceptance: [{ id: 'A1', met: true, evidence: 'printed hello' }] })}</report>`, commandsRun: 1 };
+      return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Checked.', review: { verdict: 'approve' }, verified: { method: 'executed', how: 'ran it' }, acceptance: [{ id: 'A1', met: true, evidence: 'printed hello' }] })}</report>`, commandsRun: 1 };
     }
     writeFileSync(join(req.cwd!, 'src', 'app.py'), 'print("hello")\n');
     return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Done.', approach: { picked: 'a print call', alternatives: ['logging'], probe: 'ran it, saw hello', why: 'simplest, no side effect' } })}</report>`, commandsRun: 1 };

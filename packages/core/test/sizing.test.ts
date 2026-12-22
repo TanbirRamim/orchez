@@ -218,3 +218,45 @@ test("a draft's budget note stays true when tasks or the team change, not only t
     await t.cleanup();
   }
 });
+
+test('the final check waits for every task, and covers the ones with no reviewer', () => {
+  const { plan } = normalizePlan(
+    {
+      agents: [
+        { id: 'maker', name: 'Maker', role: 'r' },
+        { id: 'writer', name: 'Writer', role: 'r' },
+        { id: 'checker', name: 'Checker', role: 'r' },
+      ],
+      tasks: [
+        { title: 'Build the game', assignee: 'maker', reviewer: 'checker' },
+        { title: 'Write how to play', assignee: 'writer', reviewer: null },
+        { title: 'Add sounds', assignee: 'maker', reviewer: null, dependsOn: [1] },
+        { title: 'Final check', assignee: 'checker', check: true, dependsOn: [1] },
+      ],
+    },
+    'a game',
+  );
+  // every task, reviewed or not, is now explicitly in the final check
+  assert.deepEqual(plan.tasks[3].dependsOn, [1, 2, 3]);
+  // a final check the model said waits for nothing still waits for all the work, reviewed too:
+  // otherwise it can try the page while the build is still in review
+  const empty = normalizePlan(
+    {
+      agents: [
+        { id: 'maker', name: 'Maker', role: 'r' },
+        { id: 'writer', name: 'Writer', role: 'r' },
+        { id: 'checker', name: 'Checker', role: 'r' },
+      ],
+      tasks: [
+        { title: 'Build the game', assignee: 'maker', reviewer: 'checker' },
+        { title: 'Write the readme', assignee: 'writer', reviewer: 'checker' },
+        { title: 'Final check', assignee: 'checker', check: true, dependsOn: [] },
+      ],
+    },
+    'a game',
+  );
+  assert.deepEqual(empty.plan.tasks[2].dependsOn, [1, 2]);
+  // a plan without a final check is left alone
+  const none = normalizePlan({ agents: [{ id: 'a', name: 'A', role: 'r' }, { id: 'b', name: 'B', role: 'r' }], tasks: [{ title: 'Do it', assignee: 'a' }, { title: 'Write it up', assignee: 'b' }] }, 'x');
+  assert.deepEqual(none.plan.tasks.map((t) => t.dependsOn ?? []), [[], []]);
+});

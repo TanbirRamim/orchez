@@ -363,3 +363,32 @@ test('a database from before questions were recorded opens with none', () => {
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('a reviewer that takes over a review is asked once too, before the task waits for the person', () => {
+  const { s, run, task, done } = store();
+  try {
+    s.addAgent({ runId: run.id, id: 'c', name: 'C', role: '', prompt: '' } as never);
+    s.updateTask(run.id, task.id, { status: 'review' });
+    // B was asked about its unclear review, then left; C reviews now
+    s.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: null, unclear: 'asked', ask: 'Orchez couldn’t tell...' }, { agentId: 'b', taskId: task.id });
+    const unclear = parseReport('<report>{"status":"done","summary":"Hmm.","review":{"verdict":"mostly fine"}}</report>');
+    const out = applyOutcome(s, run, s.getAgent(run.id, 'c')!, s.getTask(run.id, task.id)!, 'review', unclear, noMerge);
+    assert.equal(out.asked, true, 'C is asked');
+    assert.equal(s.getTask(run.id, task.id)!.status, 'review');
+  } finally {
+    done();
+  }
+});
+
+test('the run report keeps each agent’s latest remark on a task', () => {
+  const { s, run, task, done } = store();
+  try {
+    s.updateTask(run.id, task.id, { status: 'done' });
+    s.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', remark: 'Footer tight.' }, { agentId: 'b', taskId: task.id });
+    s.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', remark: 'Footer fine now.' }, { agentId: 'b', taskId: task.id });
+    s.addEvent(run.id, 'turn.end', { kind: 'work', status: 'done', remark: 'Mine.' }, { agentId: 'a', taskId: task.id });
+    assert.deepEqual(runReport(s, run.id).remarks.map((r) => [r.by, r.text]), [['b', 'Footer fine now.'], ['a', 'Mine.']]);
+  } finally {
+    done();
+  }
+});

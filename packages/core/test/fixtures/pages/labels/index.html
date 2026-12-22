@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Labels</title></head>
+<body>
+  <!-- "Play" is a plain div with a listener; "Play again" is a button. A click on "Play" means the div. -->
+  <div id="play" style="display:inline-block;padding:8px;cursor:pointer">Play</div>
+  <button id="again" type="button">Play again</button>
+  <p id="out"></p>
+  <div id="tip" hidden>Tip</div>
+  <script>
+    const out = document.getElementById('out');
+    document.getElementById('play').addEventListener('click', () => { out.textContent = 'Playing'; });
+    document.getElementById('again').addEventListener('click', () => { out.textContent = 'Again'; });
+  </script>
+</body>
+</html>

@@ -552,6 +552,19 @@ export class Store {
     return (this.db.prepare('SELECT * FROM tasks WHERE run_id = ? ORDER BY position').all(runId) as Row[]).map(rowToTask);
   }
 
+  /** Several writes that must land together, or not at all (a crash between them leaves neither). */
+  transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const out = fn();
+      this.db.exec('COMMIT');
+      return out;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
   updateTask(
     runId: string,
     id: string,

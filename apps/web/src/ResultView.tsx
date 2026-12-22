@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint } from 'lucide-react';
+import { Check, ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint, X } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
-import { api, type AcceptanceItem, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunNote, type RunUsage, type SuiteRecord, type SuiteSummary, type Toolchain } from './api.ts';
+import { api, type AcceptanceItem, type CheckedTask, type PageTry, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunNote, type RunUsage, type SuiteRecord, type SuiteSummary, type Toolchain } from './api.ts';
 import type { Toast } from './hooks.ts';
 import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
 import { ProjectResult, UsageLine } from './ProjectResult.tsx';
@@ -20,6 +20,7 @@ function FileIcon({ path }: { path: string }) {
 
 const METHOD: Record<CheckedTask['method'], string> = {
   executed: 'Ran it',
+  interacted: 'Tried the page',
   rendered: 'Looked at the page',
   read: 'Read only',
   none: 'Nobody checked it',
@@ -246,7 +247,11 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
   // An unmet criterion shows in the checklist; it still makes the result amber.
   const notes = acceptance.length ? amber.filter((n) => n.kind !== 'acceptance') : amber;
   const info = all.filter((n) => n.level === 'info');
-  if (!done && !report.verified.length && !report.requests.length && !notes.length && !info.length) return null;
+  const tries = report.tries ?? [];
+  // While the team works, a try that sent work back is worth showing on its own.
+  const failing = done ? [] : latestFailed(tries, report.verified);
+  if (!done && !report.verified.length && !report.requests.length && !notes.length && !info.length && !failing.length && !report.remarks?.length) return null;
+  const triesOf = (taskId: string) => tries.filter((t) => t.taskId === taskId);
   const agent = (id: string | null | undefined) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
   const notTested = done && !report.tested;
   const withNotes = done && !notTested && amber.length > 0;
@@ -270,7 +275,7 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
                   ? `The checks passed, with ${amber.length === 1 ? 'a note' : `${amber.length} notes`} to read before you rely on it.`
                   : partly
                     ? 'Some work was run or opened; the rest was only read.'
-                    : 'Every task was run or opened by a check.'}
+                    : 'Every task was run, tried or opened by a check.'}
             </span>
             <span className="checks-count">
               {tasks} task{tasks === 1 ? '' : 's'}
@@ -278,14 +283,22 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
             <ChevronDown size={14} className="chev" aria-hidden />
           </summary>
           <div className="checks-body">
-            {report.verified.length > 0 && <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />}
-            {report.notVerified.length > 0 && <CheckList title="Not run or opened" tone="" items={report.notVerified} agent={agent} />}
+            {report.verified.length > 0 && <CheckList title="Checked" tone="green" items={report.verified} agent={agent} runId={run.id} triesOf={triesOf} />}
+            {report.notVerified.length > 0 && <CheckList title="Not run or opened" tone="" items={report.notVerified} agent={agent} runId={run.id} triesOf={triesOf} />}
           </div>
         </details>
       ) : (
-        report.verified.length > 0 && (
+        (report.verified.length > 0 || failing.length > 0) && (
           <div className="checks-body">
-            <CheckList title="Checked" tone="green" items={report.verified} agent={agent} />
+            {report.verified.length > 0 && <CheckList title="Checked" tone="green" items={report.verified} agent={agent} runId={run.id} triesOf={triesOf} />}
+            {failing.length > 0 && (
+              <div className="checks-group">
+                <h3 className="checks-title">Sent back after a try on the page</h3>
+                {failing.map((t) => (
+                  <TryView key={`${t.taskId}-${t.id}`} runId={run.id} t={t} task={t.taskId} />
+                ))}
+              </div>
+            )}
           </div>
         )
       )}
@@ -303,6 +316,24 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
           </summary>
           <NoteList notes={info} agent={agent} />
         </details>
+      )}
+      {(report.remarks ?? []).length > 0 && (
+        // What reviewers and checkers wrote beside an approval: for the person to read, never sent back.
+        <div className="checks-group remarks-group">
+          <h3 className="checks-title">Remarks</h3>
+          <ul className="asks remarks">
+            {report.remarks!.map((r, i) => (
+              <li key={i}>
+                <Avatar agent={agent(r.by) ?? { id: r.by ?? 'team', name: r.by ?? 'team' }} size="sm" />
+                <div>
+                  <span className="asks-who">{agent(r.by)?.name ?? r.by ?? 'team'}</span>
+                  <span className="asks-task">{r.taskId}</span>
+                  <p>{r.text}</p>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       {report.suite && <SuiteLine suite={report.suite} agent={agent} />}
       {report.toolchain && <ToolsLine toolchain={report.toolchain} />}
@@ -475,7 +506,73 @@ function SuiteLine({ suite, agent }: { suite: SuiteSummary; agent: (id: string |
   );
 }
 
-function CheckList({ title, tone, items, agent }: { title: string; tone: string; items: CheckedTask[]; agent: (id: string | null) => Agent | null }) {
+/** Tasks whose latest try on the page failed and that no check has passed since. */
+function latestFailed(tries: NonNullable<RunCheckReport['tries']>, verified: CheckedTask[]) {
+  const last = new Map<string, (typeof tries)[number]>();
+  for (const t of tries) last.set(t.taskId, t);
+  return [...last.values()].filter((t) => t.outcome === 'failed' && !verified.some((v) => v.taskId === t.taskId));
+}
+
+/** One try on the page: each step with pass or fail, what went wrong, and its screenshot. */
+function TryView({ runId, t, task }: { runId: string; t: PageTry; task?: string }) {
+  const total = t.steps.filter((s) => s.n > 0).length + t.skipped;
+  const failed = t.steps.find((s) => !s.ok);
+  const head =
+    t.outcome === 'passed'
+      ? `Tried the page: ${total} step${total === 1 ? '' : 's'} passed`
+      : t.outcome === 'failed' && failed
+        ? `Step ${failed.n} of ${total} failed`
+        : `Could not try the page: ${t.error ?? 'unknown error'}`;
+  return (
+    // A long passing try folds into one line; a failed one stays open on its failing step.
+    <details className={`try ${t.outcome}`} open={t.outcome !== 'passed' || total <= 3}>
+      <summary className="try-head">
+        {task && <span className="check-id">{task}</span>}
+        <span>{head}</span>
+        {t.outcome === 'failed' && <span className="try-note">sent back</span>}
+        {t.steps.length > 0 && <ChevronDown size={13} className="chev" aria-hidden />}
+      </summary>
+      {t.steps.length > 0 && (
+        <ol className="try-steps">
+          {t.steps.map((s) => (
+            <li key={s.n} className={s.ok ? 'ok' : 'fail'}>
+              {s.ok ? <Check size={13} className="try-icon" aria-label="Passed" /> : <X size={13} className="try-icon" aria-label="Failed" />}
+              <span className="try-n">{s.n === 0 ? '' : s.n}</span>
+              <div className="try-text">
+                <span className="try-label">{s.label}</span>
+                {s.error && <p className="try-error">{s.error}</p>}
+              </div>
+              {s.shot && t.id ? (
+                <a className="try-shot" href={api.shotUrl(runId, t.id, s.shot)} target="_blank" rel="noopener noreferrer" title="Open the screenshot">
+                  <img src={api.shotUrl(runId, t.id, s.shot)} alt={`The page after ${s.n === 0 ? 'it opened' : `step ${s.n}`}`} width={72} height={45} />
+                </a>
+              ) : (
+                <span className="try-shot none" aria-hidden />
+              )}
+            </li>
+          ))}
+          {t.skipped > 0 && <li className="try-skipped">{t.skipped} more step{t.skipped === 1 ? ' was' : 's were'} not tried after the failure.</li>}
+        </ol>
+      )}
+    </details>
+  );
+}
+
+function CheckList({
+  title,
+  tone,
+  items,
+  agent,
+  runId,
+  triesOf,
+}: {
+  title: string;
+  tone: string;
+  items: CheckedTask[];
+  agent: (id: string | null) => Agent | null;
+  runId: string;
+  triesOf: (taskId: string) => PageTry[];
+}) {
   return (
     <div className="checks-group">
       <h3 className="checks-title">{title}</h3>
@@ -490,6 +587,7 @@ function CheckList({ title, tone, items, agent }: { title: string; tone: string;
                 <span className="check-how">
                   {t.coveredBy ? `Covered by ${t.coveredBy}` : METHOD[t.method]}
                   {!t.coveredBy && agent(t.by) ? `, by ${agent(t.by)!.name}` : ''}
+                  {t.inFinalCheck ? `, in the final check (${t.inFinalCheck})` : ''}
                 </span>
               </div>
               {(t.downgraded || t.how) && <p>{t.downgraded ? `Not counted: ${t.downgraded}.` : t.how}</p>}
@@ -498,6 +596,9 @@ function CheckList({ title, tone, items, agent }: { title: string; tone: string;
                   Used {agent(t.reused.by)?.name ?? t.reused.by}’s run of <code>{t.reused.command}</code> on {t.reused.commit.slice(0, 7)} ({t.reused.counts}), the same code, instead of running it again.
                 </p>
               )}
+              {triesOf(t.taskId).map((x, i) => (
+                <TryView key={`${x.id ?? 'none'}-${i}`} runId={runId} t={x} />
+              ))}
             </div>
           </li>
         ))}
