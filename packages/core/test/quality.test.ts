@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCliProvider, Engine, Workspace, envExcludes, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
-import { diffHygiene, hygienePython, secondLookBriefing } from '../src/hygiene.ts';
+import { diffHygiene, findPython, hygienePython, pythonEnv, pythonLookup, secondLookBriefing } from '../src/hygiene.ts';
+import { runProcess } from '../src/providers/util.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
 import { installedVersions, lockDir, pathVenv } from '../src/toolchains.ts';
 import type { SuiteRunner } from '../src/suite.ts';
@@ -869,10 +870,67 @@ test('secondLookBriefing: when Python imports couldn’t be read, the briefing s
   assert.match(secondLookBriefing([{ kind: 'leftover', file: 'a.py', line: 1, text: 'x' }], 'check', { importsChecked: false }), /- x[\s\S]*couldn’t check Python imports here/);
 });
 
-test('hygienePython: a real Python 3 with its arguments, found once; Windows tries the py launcher and python before python3', async (t) => {
+test('hygienePython: a real Python 3.8 or newer that runs, found once', async (t) => {
   const py = await hygienePython();
-  if (!py) return t.skip('no working Python 3 on this machine');
-  assert.ok(py.cmd.length > 0);
+  if (!py) return t.skip('no working Python 3.8 or newer on this machine');
   assert.equal(await hygienePython(), await hygienePython(), 'cached');
-  if (process.platform === 'win32') assert.ok(!/WindowsApps/i.test(py.cmd), `the Store placeholder was picked: ${py.cmd}`);
+  // What it found really runs (a Store placeholder under WindowsApps prints nothing; a real Python there is fine).
+  const r = await runProcess({ cmd: py.cmd, args: [...py.args, '-I', '-S', '-c', 'import sys; print("%d.%d" % sys.version_info[:2])'], timeoutMs: 15_000 });
+  const v = /^3\.(\d+)$/.exec(r.stdout.trim());
+  assert.ok(r.code === 0 && v && Number(v[1]) >= 8, `${py.cmd}: ${r.stdout}${r.stderr}`);
+});
+
+test('findPython: the newest Python 3.8 or newer; Windows tries the py launcher and python before python3', async () => {
+  const versions: Record<string, string> = {};
+  const ran: string[] = [];
+  const deps = {
+    which: (cmd: string) => (cmd in versions ? `/bin/${cmd}` : null),
+    run: async (o: { cmd: string; args: string[] }) => {
+      ran.push([o.cmd, ...o.args.slice(0, o.args.indexOf('-I'))].join(' '));
+      const v = versions[o.cmd.slice(5)];
+      return { code: v ? 0 : 1, stdout: v ? `${v}\n` : '', stderr: '', aborted: false, ended: false };
+    },
+  };
+  // POSIX: a python3.13 next to an older python3 (macOS's Command Line Tools have 3.9) wins.
+  Object.assign(versions, { python3: '3.9', 'python3.13': '3.13' });
+  assert.deepEqual(await findPython('darwin', deps), { cmd: '/bin/python3.13', args: [] });
+  assert.deepEqual(ran, ['/bin/python3.13']);
+  // A Python 3.7 or older can't run the check right (string constants were ast.Str): not used.
+  for (const k of Object.keys(versions)) delete versions[k];
+  Object.assign(versions, { python3: '3.7' });
+  assert.equal(await findPython('linux', deps), null);
+  // Windows: the py launcher first, then python; a 3.7 launcher is passed over.
+  for (const k of Object.keys(versions)) delete versions[k];
+  ran.length = 0;
+  Object.assign(versions, { py: '3.7', python: '3.12', python3: '3.13' });
+  assert.deepEqual(await findPython('win32', deps), { cmd: '/bin/python', args: [] });
+  assert.deepEqual(ran, ['/bin/py -3', '/bin/python']);
+});
+
+test('pythonLookup: only a Python that was found is kept, and one that stopped working is looked for again', async () => {
+  let calls = 0;
+  let answer: { cmd: string; args: string[] } | null = null;
+  const lookup = pythonLookup(async () => {
+    calls++;
+    return answer;
+  });
+  assert.equal(await lookup.get(), null);
+  answer = { cmd: 'python3', args: [] };
+  assert.deepEqual(await lookup.get(), answer, 'a miss is not kept: Python installed later is found');
+  assert.equal(calls, 2);
+  await Promise.all([lookup.get(), lookup.get()]);
+  assert.equal(calls, 2, 'a hit is kept');
+  lookup.forget();
+  await lookup.get();
+  assert.equal(calls, 3, 'forgotten when it stopped working');
+});
+
+test('pythonEnv: Windows keeps what its launchers and shims need, under the names they have', () => {
+  const env = pythonEnv('win32', { Path: 'C:\\py', SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\cmd.exe', PATHEXT: '.EXE;.BAT', LOCALAPPDATA: 'L', APPDATA: 'A', USERPROFILE: 'U', TEMP: 'T', TMP: 'T', PYENV: 'P', SECRET_TOKEN: 'x' });
+  for (const k of ['SystemRoot', 'ComSpec', 'PATHEXT', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'TEMP', 'TMP', 'PYENV']) assert.ok(env[k], k);
+  assert.equal(env.PATH ?? env.Path, 'C:\\py');
+  assert.equal(env.SECRET_TOKEN, undefined);
+  assert.equal(Object.keys(env).filter((k) => k.toUpperCase() === 'SYSTEMROOT').length, 1, 'one SystemRoot, not two spellings');
+  const posix = pythonEnv('linux', { PATH: '/usr/bin', HOME: '/home/a', PYENV_ROOT: '/home/a/.pyenv', SECRET_TOKEN: 'x', LOCALAPPDATA: 'L' });
+  assert.deepEqual([posix.PATH, posix.HOME, posix.PYENV_ROOT, posix.SECRET_TOKEN, posix.LOCALAPPDATA], ['/usr/bin', '/home/a', '/home/a/.pyenv', undefined, undefined]);
 });

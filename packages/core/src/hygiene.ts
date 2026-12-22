@@ -1,5 +1,5 @@
 import { git } from './git.ts';
-import { runProcess, which } from './providers/util.ts';
+import { type ProcessResult, runProcess, which } from './providers/util.ts';
 
 /**
  * A maintainability look at a change, done by Orchez itself, so a review can't wave it through:
@@ -163,32 +163,79 @@ export interface PythonCmd {
   args: string[];
 }
 
-/** Only what Python needs to start (Windows' Python can't without SYSTEMROOT). */
-function pythonEnv(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' };
-  for (const k of ['SYSTEMROOT', 'SystemRoot', 'WINDIR']) if (process.env[k]) env[k] = process.env[k];
+/** What Python and its launchers need to start, and nothing else (no tokens or keys). */
+const PY_ENV_POSIX = ['PATH', 'HOME', 'PYENV_ROOT'];
+/**
+ * On Windows Python needs SYSTEMROOT, cmd.exe (for a `.bat` shim) ComSpec and PATHEXT, and the py
+ * launcher, the Python install manager and pyenv-win's shims look in the user's folders.
+ */
+const PY_ENV_WIN32 = ['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LOCALAPPDATA', 'APPDATA', 'USERPROFILE', 'TEMP', 'TMP', 'PYENV', 'PYENV_ROOT', 'PYENV_HOME'];
+
+/** The environment Python runs in for the second look. Windows' names are matched in any case, and kept as spelled. */
+export function pythonEnv(platform: NodeJS.Platform = process.platform, from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PYTHONDONTWRITEBYTECODE: '1' };
+  if (platform === 'win32') {
+    for (const [k, v] of Object.entries(from)) if (v && PY_ENV_WIN32.includes(k.toUpperCase()) && !Object.keys(env).some((e) => e.toUpperCase() === k.toUpperCase())) env[k] = v;
+  } else {
+    for (const k of PY_ENV_POSIX) if (from[k]) env[k] = from[k];
+  }
+  if (!Object.keys(env).some((k) => k.toUpperCase() === 'PATH')) env.PATH = '';
   return env;
 }
 
-let found: Promise<PythonCmd | null> | undefined;
+/** Prints the version as "3.12". */
+const PY_PROBE = 'import sys; print("%d.%d" % sys.version_info[:2])';
+
 /**
- * The first Python 3 that really runs, found once per process. On Windows `python3` is often the
- * Microsoft Store's placeholder, so the `py` launcher and `python` come first there.
+ * The newest Python 3.8 or newer that really runs (the script reads string constants as
+ * ast.Constant, which 3.7 and older don't give). On POSIX a versioned python3.x comes before
+ * python3, which on macOS is the Command Line Tools' 3.9 and can't parse newer syntax. On Windows
+ * `python3` is often the Microsoft Store's placeholder, so the py launcher (which picks the newest)
+ * and `python` come first. `which` and `run` are for tests.
  */
-export function hygienePython(platform: NodeJS.Platform = process.platform): Promise<PythonCmd | null> {
-  if (platform === process.platform && found) return found;
-  const candidates: PythonCmd[] = platform === 'win32' ? [{ cmd: 'py', args: ['-3'] }, { cmd: 'python', args: [] }, { cmd: 'python3', args: [] }] : [{ cmd: 'python3', args: [] }];
-  const look = (async () => {
-    for (const c of candidates) {
-      const bin = which(c.cmd);
-      if (!bin) continue;
-      const r = await runProcess({ cmd: bin, args: [...c.args, '-I', '-S', '-c', 'import sys; print(sys.version_info[0])'], timeoutMs: 15_000, env: pythonEnv() }).catch(() => null);
-      if (r?.code === 0 && r.stdout.trim() === '3') return { cmd: bin, args: c.args };
-    }
-    return null;
-  })();
-  if (platform === process.platform) found = look;
-  return look;
+export async function findPython(platform: NodeJS.Platform = process.platform, deps: { which: (cmd: string) => string | null; run: (o: { cmd: string; args: string[]; timeoutMs: number; env: NodeJS.ProcessEnv }) => Promise<ProcessResult> } = { which, run: runProcess }): Promise<PythonCmd | null> {
+  const candidates: PythonCmd[] =
+    platform === 'win32'
+      ? [{ cmd: 'py', args: ['-3'] }, { cmd: 'python', args: [] }, { cmd: 'python3', args: [] }]
+      : [...[15, 14, 13, 12, 11, 10].map((m) => ({ cmd: `python3.${m}`, args: [] })), { cmd: 'python3', args: [] }];
+  for (const c of candidates) {
+    const bin = deps.which(c.cmd);
+    if (!bin) continue;
+    const r = await deps.run({ cmd: bin, args: [...c.args, '-I', '-S', '-c', PY_PROBE], timeoutMs: 15_000, env: pythonEnv(platform) }).catch(() => null);
+    const minor = r?.code === 0 ? /^3\.(\d+)$/.exec(r.stdout.trim())?.[1] : undefined;
+    if (minor !== undefined && Number(minor) >= 8) return { cmd: bin, args: c.args };
+  }
+  return null;
+}
+
+/**
+ * A Python lookup that keeps only a hit: a daemon that started before Python was installed, or
+ * whose first probe was too slow, looks again next time. `forget` drops a Python that stopped
+ * working (uninstalled or upgraded away). Concurrent callers share one probe.
+ */
+export function pythonLookup(find: () => Promise<PythonCmd | null>): { get(): Promise<PythonCmd | null>; forget(): void } {
+  let found: Promise<PythonCmd | null> | undefined;
+  return {
+    get() {
+      if (found) return found;
+      const look = find().catch(() => null);
+      found = look;
+      void look.then((py) => {
+        if (!py && found === look) found = undefined;
+      });
+      return look;
+    },
+    forget() {
+      found = undefined;
+    },
+  };
+}
+
+const pythons = pythonLookup(() => findPython());
+
+/** The Python the second look reads imports with, found once per process (see findPython). */
+export function hygienePython(): Promise<PythonCmd | null> {
+  return pythons.get();
 }
 
 /**
@@ -285,6 +332,8 @@ export async function diffHygiene(
   }
   const python = opts.python === undefined ? await hygienePython() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
   const [nowF, wasF] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
+  // The Python found earlier failed: it may be gone, so the next look finds one again.
+  if (opts.python === undefined && python && (nowF === null || wasF === null)) pythons.forget();
   // Checked only when Python read both sides: without the starting code's findings, old ones would look new.
   const read = nowF !== null && wasF !== null;
   if (py.length) opts.onImports?.(read, read ? py.map((c) => c.path).filter((p) => !Array.isArray(nowF[p])) : []);
