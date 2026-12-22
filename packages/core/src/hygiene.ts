@@ -156,11 +156,45 @@ for path, src in json.load(sys.stdin).items():
 json.dump(out, sys.stdout)
 `;
 
-async function pythonFindings(files: Record<string, string>, python: string | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number }[]>> {
+/** A Python 3 to read imports with: the command and the arguments that come before the script's. */
+export interface PythonCmd {
+  cmd: string;
+  args: string[];
+}
+
+/** Only what Python needs to start (Windows' Python can't without SYSTEMROOT). */
+function pythonEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' };
+  for (const k of ['SYSTEMROOT', 'SystemRoot', 'WINDIR']) if (process.env[k]) env[k] = process.env[k];
+  return env;
+}
+
+let found: Promise<PythonCmd | null> | undefined;
+/**
+ * The first Python 3 that really runs, found once per process. On Windows `python3` is often the
+ * Microsoft Store's placeholder, so the `py` launcher and `python` come first there.
+ */
+export function hygienePython(platform: NodeJS.Platform = process.platform): Promise<PythonCmd | null> {
+  if (platform === process.platform && found) return found;
+  const candidates: PythonCmd[] = platform === 'win32' ? [{ cmd: 'py', args: ['-3'] }, { cmd: 'python', args: [] }, { cmd: 'python3', args: [] }] : [{ cmd: 'python3', args: [] }];
+  const look = (async () => {
+    for (const c of candidates) {
+      const bin = which(c.cmd);
+      if (!bin) continue;
+      const r = await runProcess({ cmd: bin, args: [...c.args, '-I', '-S', '-c', 'import sys; print(sys.version_info[0])'], timeoutMs: 15_000, env: pythonEnv() }).catch(() => null);
+      if (r?.code === 0 && r.stdout.trim() === '3') return { cmd: bin, args: c.args };
+    }
+    return null;
+  })();
+  if (platform === process.platform) found = look;
+  return look;
+}
+
+async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<Record<string, { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number }[]>> {
   if (!python || !Object.keys(files).length) return {};
-  const r = await runProcess({ cmd: python, args: ['-I', '-S', '-c', PY_SCRIPT], stdin: JSON.stringify(files), timeoutMs: 60_000, env: { PATH: process.env.PATH ?? '', PYTHONDONTWRITEBYTECODE: '1' } });
+  const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-c', PY_SCRIPT], stdin: JSON.stringify(files), timeoutMs: 60_000, env: pythonEnv() }).catch(() => null);
   try {
-    return r.code === 0 ? JSON.parse(r.stdout) : {};
+    return r?.code === 0 ? JSON.parse(r.stdout) : {};
   } catch {
     return {};
   }
@@ -176,7 +210,7 @@ async function show(repo: string, ref: string, path: string): Promise<string | n
  * brought in: an import that was already unused before it is not one. `skip` leaves out paths
  * Orchez itself writes (`.team/`).
  */
-export async function diffHygiene(repo: string, base: string, head: string, opts: { python?: string | null; skip?: string[] } = {}): Promise<HygieneFinding[]> {
+export async function diffHygiene(repo: string, base: string, head: string, opts: { python?: string | PythonCmd | null; skip?: string[]; onImports?: (checked: boolean) => void } = {}): Promise<HygieneFinding[]> {
   const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
   const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
   if (names.code !== 0) return [];
@@ -220,7 +254,8 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
     const was = c.status === 'A' ? null : await show(repo, base, c.path);
     if (was !== null) before[c.path] = was;
   }
-  const python = opts.python === undefined ? which('python3') : opts.python;
+  const python = opts.python === undefined ? await hygienePython() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
+  if (Object.keys(after).length) opts.onImports?.(python !== null);
   const [nowF, wasF] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
   for (const [path, list] of Object.entries(nowF)) {
     const old = new Set((wasF[path] ?? []).map((f) => `${f.kind}:${f.name}`));
@@ -243,7 +278,16 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
   }
 
   // Lines the change removed as an old pattern (imports) that other files still have.
-  const diff = await git(repo, ['diff', '--no-renames', '-U0', base, head, '--', ...changed.filter((c) => c.status !== 'A').map((c) => c.path).slice(0, 500)], { allowFail: true });
+  // Capped by length, not count: Windows takes at most 32,767 characters on a command line.
+  const paths: string[] = [];
+  let length = 0;
+  for (const c of changed) {
+    if (c.status === 'A') continue;
+    length += c.path.length + 3;
+    if (paths.length >= 500 || length > 20_000) break;
+    paths.push(c.path);
+  }
+  const diff = await git(repo, ['diff', '--no-renames', '-U0', base, head, '--', ...paths], { allowFail: true });
   const removed = new Map<string, Set<string>>();
   const added = new Set<string>();
   let file = '';
@@ -293,7 +337,7 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
 }
 
 /** The second look, for a review or a check of code: Orchez's findings, and what only reading can find. */
-export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check'): string {
+export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check', opts: { importsChecked?: boolean } = {}): string {
   const lines = ['## A second look at maintainability'];
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
@@ -302,8 +346,13 @@ export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 
       // S0-Q4-r1 kept an example on the removed import as "outside rich/"; the blind review counted it.
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
+    if (opts.importsChecked === false) lines.push('Orchez couldn’t check Python imports here (no working Python 3), so read for unused or doubled imports yourself.');
   } else {
-    lines.push('Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.');
+    lines.push(
+      opts.importsChecked === false
+        ? 'Orchez found no stray cache or binary file and no file still on a pattern the change removed. It couldn’t check Python imports here (no working Python 3), so read for unused or doubled imports yourself.'
+        : 'Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.',
+    );
   }
   lines.push(
     'Also read for what a tool can’t find, and treat it like a failing test:',

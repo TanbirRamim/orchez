@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCliProvider, Engine, Workspace, envExcludes, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
-import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
+import { diffHygiene, hygienePython, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
 import { installedVersions, lockDir, pathVenv } from '../src/toolchains.ts';
 import type { SuiteRunner } from '../src/suite.ts';
@@ -347,7 +347,7 @@ esac
   return { bin, calls: () => readFileSync(log, 'utf8').trim().split('\n') };
 }
 
-test('provisionToolchain: each version gets an environment with wheels only, launchers on one PATH folder, and a second run reuses them', async () => {
+test('provisionToolchain: each version gets an environment with wheels only, launchers on one PATH folder, and a second run reuses them', { skip: process.platform === 'win32' && 'toolchains are off on Windows, and the fake uv is a shell script' }, async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-tc-')));
   try {
     const uv = fakeUv(dir);
@@ -378,7 +378,7 @@ test('provisionToolchain: each version gets an environment with wheels only, lau
   }
 });
 
-test('provisionToolchain: no wheel for the test packages falls back to the minimum; without uv it says so', async () => {
+test('provisionToolchain: no wheel for the test packages falls back to the minimum; without uv it says so', { skip: process.platform === 'win32' && 'toolchains are off on Windows, and the fake uv is a shell script' }, async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-tc-')));
   try {
     const uv = fakeUv(dir, { failPip: 'asv' });
@@ -479,7 +479,8 @@ async function repoWith(files: Record<string, string>) {
   };
 }
 
-test('diffHygiene: imports the change left unused or split, and files still on the pattern it removed; nothing that was there before', async () => {
+test('diffHygiene: imports the change left unused or split, and files still on the pattern it removed; nothing that was there before', async (t) => {
+  if (!(await hygienePython())) return t.skip('no working Python 3 on this machine');
   const old = 'import sys\nfrom typing import Optional\nif sys.version_info >= (3, 8):\n    from typing import Literal\nelse:\n    from typing_extensions import Literal\n\nx: Optional[Literal["a"]] = None\n';
   const r = await repoWith({
     'pkg/a.py': old,
@@ -517,8 +518,13 @@ test('diffHygiene: imports the change left unused or split, and files still on t
     } finally {
       rmSync(m.dir, { recursive: true, force: true });
     }
-    // Without Python, the import checks are skipped; the pattern check still runs.
-    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.kind), ['leftover']);
+    // Without Python, the import checks are skipped and said to be; the pattern check still runs.
+    const said: boolean[] = [];
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onImports: (ok) => said.push(ok) })).map((f) => f.kind), ['leftover']);
+    assert.deepEqual(said, [false]);
+    const ran: boolean[] = [];
+    await diffHygiene(r.dir, r.base, 'HEAD', { onImports: (ok) => ran.push(ok) });
+    assert.deepEqual(ran, [true]);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
@@ -801,4 +807,20 @@ test('proven tests: a test that only fails on an older Python is tried on the ol
     rmSync(home, { recursive: true, force: true });
     p.done();
   }
+});
+
+test('secondLookBriefing: when Python imports couldn’t be read, the briefing says so instead of "none found"', () => {
+  const none = secondLookBriefing([], 'review', { importsChecked: false });
+  assert.match(none, /couldn’t check Python imports here/);
+  assert.doesNotMatch(none, /found no unused or doubled imports/);
+  assert.match(secondLookBriefing([], 'review'), /found no unused or doubled imports/);
+  assert.match(secondLookBriefing([{ kind: 'leftover', file: 'a.py', line: 1, text: 'x' }], 'check', { importsChecked: false }), /- x[\s\S]*couldn’t check Python imports here/);
+});
+
+test('hygienePython: a real Python 3 with its arguments, found once; Windows tries the py launcher and python before python3', async (t) => {
+  const py = await hygienePython();
+  if (!py) return t.skip('no working Python 3 on this machine');
+  assert.ok(py.cmd.length > 0);
+  assert.equal(await hygienePython(), await hygienePython(), 'cached');
+  if (process.platform === 'win32') assert.ok(!/WindowsApps/i.test(py.cmd), `the Store placeholder was picked: ${py.cmd}`);
 });
