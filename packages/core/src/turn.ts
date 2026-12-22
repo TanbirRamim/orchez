@@ -162,8 +162,9 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const { conflicts, startTree } = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
       const synced = await ws.syncFromMain(agent.id);
-      // The code this turn starts from, by content: a recorded test run counts for it only if it ran on the same tree.
-      return { ...synced, startTree: synced.conflicts.length ? null : await ws.head(`${ws.branch(agent.id)}^{tree}`) };
+      // The code this turn starts from, by content: a recorded test run counts for it only if it ran
+      // on the same tree. Only a project with a test command has runs to match (and git is slow on Windows).
+      return { ...synced, startTree: synced.conflicts.length || !run.project?.testCommand ? null : await ws.head(`${ws.branch(agent.id)}^{tree}`) };
     });
     const wt = ws.worktree(agent.id);
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
@@ -310,7 +311,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       if (!owns()) throw new LeaseLost();
       const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
       await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
-      endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
+      if (startTree) endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
       // The run saw the folder, not the commit: files git ignores there (a build, generated code,
       // a .env.test) could have decided it. Then it says nothing for sure about the commit.
       if (suiteStep && testCommand && run.project) ignoredBySuite = await ws.ignoredExtras(agent.id, [...passiveLeftovers(run.project), ...TEST_LEFTOVERS]);

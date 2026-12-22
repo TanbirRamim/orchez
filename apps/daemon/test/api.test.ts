@@ -27,8 +27,9 @@ function make(opts: Parameters<typeof createApp>[1] = {}) {
   return { home, store, engine, req, done: async () => { await engine.shutdown(); store.close(); rmSync(home, { recursive: true, force: true }); } };
 }
 
-// Generous: git is several times slower on the Windows runners. Only a failure waits this long.
-const until = async (fn: () => boolean, ms = 20_000) => {
+// Generous: git is several times slower on the Windows runners (a mock run there takes 12 to 19 s,
+// and has taken 23). Only a failure waits this long.
+const until = async (fn: () => boolean, ms = process.platform === 'win32' ? 60_000 : 20_000) => {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error('timed out');
@@ -70,7 +71,7 @@ test('the finish over the API: what was checked, the page, and a read-only serve
     // no page yet
     assert.equal((await t.req(`/api/runs/${run.id}/site`, { method: 'POST' })).status, 404);
     await t.req(`/api/runs/${run.id}/start`, { method: 'POST' });
-    await until(() => t.store.getRun(run.id)!.status === 'done', 15_000);
+    await until(() => t.store.getRun(run.id)!.status === 'done');
     const report = await (await t.req(`/api/runs/${run.id}/report`)).json();
     assert.equal(report.tested, false);
     assert.equal(report.page, null);
