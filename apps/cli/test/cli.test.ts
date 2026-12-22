@@ -19,7 +19,7 @@ test('orchez run with the mock provider plans, runs and reports the result', () 
     assert.match(r.stdout, /› Open the result folder: `(open|xdg-open|start|explorer) .*[\\/]main`/);
     assert.match(r.stdout, /Tasks {2}3 of 3 done/);
     assert.match(r.stdout, /Turns {2}\d+ of 24/);
-    assert.match(r.stdout, /Result {2}.*\/main/);
+    assert.match(r.stdout, /Result {2}.*[\\/]main/);
     assert.match(r.stderr, /Planning a team with Demo \(no AI\)/);
     assert.doesNotMatch(r.stdout + r.stderr, ESC, 'no escape codes when nothing is a terminal');
     const runs = orchez(home, ['runs']);
@@ -304,8 +304,10 @@ test('orchez run --project works in a git repository and hands the work back as 
     const dirty = orchez(home, ['run', 'job', '--project', proj, '--provider', 'mock', '-y'], env);
     assert.equal(dirty.status, 1);
     assert.match(dirty.stderr, /uncommitted changes \(README\.md\)/);
-    // Outside the allowed folders (no ORCHEZ_PROJECT_ROOTS): refused too.
-    const outside = orchez(home, ['plan', 'job', '--project', proj, '--provider', 'mock']);
+    assert.doesNotMatch(dirty.stderr, /looks like a bug/, 'a project Orchez refuses is not a bug');
+    // Outside the allowed folders (no ORCHEZ_PROJECT_ROOTS): refused too. The home folder is
+    // another temp folder here, since the temp folder is inside the real one on Windows.
+    const outside = orchez(home, ['plan', 'job', '--project', proj, '--provider', 'mock'], { HOME: home, USERPROFILE: home });
     assert.equal(outside.status, 1);
     assert.match(outside.stderr, /only opens projects inside your home folder/);
     // A run without a project has nothing to hand back.
