@@ -567,6 +567,7 @@ fn restart_for_key_change(phase: &Phase, active: usize) -> bool {
 /// Apply changed keys: restart our engine if no job is running; otherwise say so.
 fn after_key_change(app: &AppHandle) -> KeyChange {
     let st = state(app);
+    st.engine.keys_changed();
     let active = st.summary.lock().unwrap().active;
     let phase = st.engine.phase();
     let external = matches!(phase, Phase::Ready { owned: false, .. });

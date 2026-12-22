@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -68,6 +68,8 @@ pub struct Engine {
     closed: AtomicBool,
     pub phase: Mutex<Phase>,
     pub restarts: Mutex<u32>,
+    /// Counts key changes (saved or deleted): a start knows whether the keys it read are current.
+    keys_gen: AtomicU64,
     bin: PathBuf,
     start_timeout: Duration,
 }
@@ -134,9 +136,15 @@ impl Engine {
             closed: AtomicBool::new(false),
             phase: Mutex::new(Phase::Starting),
             restarts: Mutex::new(0),
+            keys_gen: AtomicU64::new(0),
             bin,
             start_timeout,
         }
+    }
+
+    /// A key was saved or deleted (call it once the keychain has the change). Returns the change's number.
+    pub fn keys_changed(&self) -> u64 {
+        self.keys_gen.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     pub fn phase(&self) -> Phase {
@@ -148,12 +156,35 @@ impl Engine {
         phase
     }
 
+    /// The options (the keys among them), with the key change they are current to. That
+    /// number is taken first: a change is in the keychain before it is counted.
+    fn read_opts(&self, opts: &impl Fn() -> StartOptions) -> (u64, StartOptions) {
+        let gen = self.keys_gen.load(Ordering::SeqCst);
+        (gen, opts())
+    }
+
+    /// Under the lifecycle lock: the options read before it, or read again if a key changed
+    /// while this start waited for the lock (rare; quitting may wait for that one read).
+    fn current_opts(&self, read: (u64, StartOptions), opts: &impl Fn() -> StartOptions) -> (u64, StartOptions) {
+        if self.keys_gen.load(Ordering::SeqCst) == read.0 {
+            read
+        } else {
+            self.read_opts(opts)
+        }
+    }
+
+    fn running(&self) -> bool {
+        lock(&self.child).as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+    }
+
     /// Stops our engine if one runs, then starts the host and waits for its first line.
-    /// `opts` is called once the start before this one is done, so the keys it reads include
-    /// any saved while that one ran. Blocking: call off the main thread.
-    pub fn start(&self, opts: impl FnOnce() -> StartOptions) -> Phase {
+    /// `opts` is read before waiting for the lock (the keychain may ask the person first, and
+    /// quitting waits for this lock) and again if a key changed meanwhile, so a key saved
+    /// while an earlier start ran is never lost. Blocking: call off the main thread.
+    pub fn start(&self, opts: impl Fn() -> StartOptions) -> Phase {
+        let read = self.read_opts(&opts);
         let _g = lock(&self.lifecycle);
-        let opts = opts();
+        let (_, opts) = self.current_opts(read, &opts);
         if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
@@ -162,7 +193,11 @@ impl Engine {
 
     /// Like `start`, but leaves a running engine of ours alone (someone else already
     /// restarted it): returns None then. For the crash restart.
-    pub fn start_if_stopped(&self, opts: impl FnOnce() -> StartOptions) -> Option<Phase> {
+    pub fn start_if_stopped(&self, opts: impl Fn() -> StartOptions) -> Option<Phase> {
+        if self.running() {
+            return None; // without reading the keys
+        }
+        let read = self.read_opts(&opts);
         let _g = lock(&self.lifecycle);
         {
             let mut child = lock(&self.child);
@@ -172,7 +207,7 @@ impl Engine {
                 None => {}
             }
         }
-        Some(self.start_locked(opts()))
+        Some(self.start_locked(self.current_opts(read, &opts).1))
     }
 
     fn start_locked(&self, opts: StartOptions) -> Phase {
@@ -450,17 +485,17 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn starts_and_stops_from_many_threads_leave_at_most_one_engine() {
-        let fake = FakeHost::new("threads");
+        let fake = std::sync::Arc::new(FakeHost::new("threads"));
         let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
         let threads: Vec<_> = (0..6)
             .map(|i| {
                 let e = e.clone();
-                let opts = fake.opts("ready");
+                let fake = fake.clone();
                 std::thread::spawn(move || {
                     if i % 3 == 2 {
                         e.stop(&|_| {});
                     } else {
-                        e.start(move || opts);
+                        e.start(|| fake.opts("ready"));
                     }
                 })
             })
@@ -513,11 +548,11 @@ mod tests {
         assert!(!e.owns_child());
     }
 
-    /// A key saved while a restart is under way must reach the engine: the next start reads
-    /// the keys (its options) only once the start before it is done, never while it waits.
+    /// A key saved while a start waited for the one before must reach the engine: the start
+    /// reads the keys again, under the lock, when they changed after it first read them.
     #[cfg(unix)]
     #[test]
-    fn a_start_reads_its_options_only_after_the_start_before_it() {
+    fn a_start_reads_the_keys_again_if_they_changed_while_it_waited() {
         let fake = std::sync::Arc::new(FakeHost::new("order"));
         let e = std::sync::Arc::new(fake.engine(Duration::from_millis(600)));
         let first = {
@@ -526,15 +561,47 @@ mod tests {
         };
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(e.phase(), Phase::Starting, "the first start is still waiting for its host");
-        let mut seen = None;
+        let reads = std::sync::atomic::AtomicUsize::new(0);
         let second = e.start(|| {
-            seen = Some(e.phase());
+            if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                e.keys_changed(); // a key saved just after this start read them
+            }
             fake.opts("ready")
         });
         assert!(matches!(first.join().unwrap(), Phase::Failed { .. }));
-        assert!(matches!(seen, Some(Phase::Failed { .. })), "options were read before the first start ended: {seen:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "read again after the key change");
         assert!(matches!(second, Phase::Ready { .. }));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        e.start(|| {
+            reads.fetch_add(1, Ordering::SeqCst);
+            fake.opts("ready")
+        });
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "no change, no second read");
         e.stop(&|_| {});
+    }
+
+    /// Reading the keys can wait on the person (a keychain prompt). Quitting must not wait
+    /// for that: the keys are read before the start takes the engine's lock.
+    #[cfg(unix)]
+    #[test]
+    fn quitting_does_not_wait_for_a_start_that_is_still_reading_the_keys() {
+        let fake = std::sync::Arc::new(FakeHost::new("slowkeys"));
+        let e = std::sync::Arc::new(fake.engine(Duration::from_secs(10)));
+        let start = {
+            let (e, fake) = (e.clone(), fake.clone());
+            std::thread::spawn(move || {
+                e.start(|| {
+                    std::thread::sleep(Duration::from_millis(800));
+                    fake.opts("ready")
+                })
+            })
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        let t = Instant::now();
+        e.close(&|_| {});
+        assert!(t.elapsed() < Duration::from_millis(400), "quit waited {:?} for the keychain", t.elapsed());
+        assert!(matches!(start.join().unwrap(), Phase::Failed { .. }));
+        assert!(fake.pids().is_empty(), "no host started after quitting");
     }
 
     /// A relative folder would be looked up wherever the app was started (often the home
@@ -545,7 +612,7 @@ mod tests {
         let fake = FakeHost::new("noweb");
         let e = fake.engine(Duration::from_secs(10));
         for web_dir in [None, Some(PathBuf::from("web"))] {
-            let phase = e.start(|| StartOptions { web_dir, ..fake.opts("ready") });
+            let phase = e.start(|| StartOptions { web_dir: web_dir.clone(), ..fake.opts("ready") });
             assert!(matches!(phase, Phase::Failed { ref message } if message.contains("its own pages")), "{phase:?}");
         }
         assert!(fake.pids().is_empty(), "no host ran");
