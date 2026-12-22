@@ -179,12 +179,19 @@ impl Engine {
         (gen, opts())
     }
 
-    /// Under the lifecycle lock: the options read before it, or read again if a key changed
-    /// while this start waited for the lock (rare; quitting may wait for that one read).
-    fn current_opts(&self, read: (u64, StartOptions), opts: &impl Fn() -> StartOptions) -> (u64, StartOptions) {
-        let current = if self.keys_gen.load(Ordering::SeqCst) == read.0 { read } else { self.read_opts(opts) };
-        self.keys_read.store(current.0, Ordering::SeqCst);
-        current
+    /// Takes the lifecycle lock with options current to the latest key change. When a key
+    /// changed while it waited, it lets go, reads again and retakes the lock: reading the keys
+    /// can wait on a keychain prompt, and quitting waits for this lock, so no read runs under it.
+    fn lock_current(&self, opts: &impl Fn() -> StartOptions) -> (MutexGuard<'_, ()>, u64, StartOptions) {
+        let (mut gen, mut current) = self.read_opts(opts);
+        loop {
+            let g = lock(&self.lifecycle);
+            if self.keys_gen.load(Ordering::SeqCst) == gen {
+                return (g, gen, current);
+            }
+            drop(g);
+            (gen, current) = self.read_opts(opts);
+        }
     }
 
     fn running(&self) -> bool {
@@ -196,9 +203,8 @@ impl Engine {
     /// quitting waits for this lock) and again if a key changed meanwhile, so a key saved
     /// while an earlier start ran is never lost. Blocking: call off the main thread.
     pub fn start(&self, opts: impl Fn() -> StartOptions) -> Phase {
-        let read = self.read_opts(&opts);
-        let _g = lock(&self.lifecycle);
-        let (_, opts) = self.current_opts(read, &opts);
+        let (_g, gen, opts) = self.lock_current(&opts);
+        self.keys_read.store(gen, Ordering::SeqCst);
         if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
@@ -211,8 +217,10 @@ impl Engine {
     /// `active_jobs(port)` says the engine is busy: it resumes interrupted jobs as it starts,
     /// and a key is no reason to pause them.
     pub fn restart_for_keys(&self, change: u64, opts: impl Fn() -> StartOptions, active_jobs: impl FnOnce(u16) -> usize) -> KeyRestart {
-        let read = self.read_opts(&opts);
-        let _g = lock(&self.lifecycle);
+        let (_g, gen, opts) = self.lock_current(&opts);
+        if self.closed.load(Ordering::SeqCst) {
+            return KeyRestart::NotRunning(self.phase()); // quitting: close() stops the engine
+        }
         if self.keys_read.load(Ordering::SeqCst) >= change {
             return KeyRestart::Covered(self.phase());
         }
@@ -226,7 +234,7 @@ impl Engine {
                 return KeyRestart::Busy(n);
             }
         }
-        let (_, opts) = self.current_opts(read, &opts);
+        self.keys_read.store(gen, Ordering::SeqCst);
         if let Some(c) = lock(&self.child).take() {
             stop_child(c, &*opts.log);
         }
@@ -239,8 +247,7 @@ impl Engine {
         if self.running() {
             return None; // without reading the keys
         }
-        let read = self.read_opts(&opts);
-        let _g = lock(&self.lifecycle);
+        let (_g, gen, opts) = self.lock_current(&opts);
         {
             let mut child = lock(&self.child);
             match child.as_mut().map(|c| c.try_wait()) {
@@ -249,7 +256,8 @@ impl Engine {
                 None => {}
             }
         }
-        Some(self.start_locked(self.current_opts(read, &opts).1))
+        self.keys_read.store(gen, Ordering::SeqCst);
+        Some(self.start_locked(opts))
     }
 
     fn start_locked(&self, opts: StartOptions) -> Phase {
@@ -604,14 +612,18 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         assert_eq!(e.phase(), Phase::Starting, "the first start is still waiting for its host");
         let reads = std::sync::atomic::AtomicUsize::new(0);
+        let unlocked = std::sync::atomic::AtomicBool::new(true);
         let second = e.start(|| {
             if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                 e.keys_changed(); // a key saved just after this start read them
+            } else if e.lifecycle.try_lock().is_err() {
+                unlocked.store(false, Ordering::SeqCst);
             }
             fake.opts("ready")
         });
         assert!(matches!(first.join().unwrap(), Phase::Failed { .. }));
         assert_eq!(reads.load(Ordering::SeqCst), 2, "read again after the key change");
+        assert!(unlocked.load(Ordering::SeqCst), "the second read ran under the engine's lock (a keychain prompt there holds up Quit)");
         assert!(matches!(second, Phase::Ready { .. }));
         let reads = std::sync::atomic::AtomicUsize::new(0);
         e.start(|| {
@@ -669,10 +681,14 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         let change = e.keys_changed();
         let mut asked = None;
-        let outcome = e.restart_for_keys(change, || fake.opts("ready"), |port| {
-            asked = Some(port);
-            2
-        });
+        let outcome = e.restart_for_keys(
+            change,
+            || fake.opts("ready"),
+            |port| {
+                asked = Some(port);
+                2
+            },
+        );
         assert!(matches!(first.join().unwrap(), Phase::Ready { .. }));
         assert_eq!(outcome, KeyRestart::Busy(2));
         assert_eq!(asked, Some(4999), "asked the engine that had just started");
@@ -694,6 +710,52 @@ mod tests {
         let change = e.keys_changed();
         assert_eq!(e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("no engine to ask")), KeyRestart::NotRunning(Phase::Failed { message: "x".into() }));
         assert!(fake.pids().is_empty());
+    }
+
+    /// A key restart that waited for the lock while the app quit does nothing: no question
+    /// to the engine, no stop, no keychain read again.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_restart_after_quitting_began_does_nothing() {
+        let fake = FakeHost::new("closedkeys");
+        let e = fake.engine(Duration::from_secs(10));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
+        e.closed.store(true, Ordering::SeqCst); // close() has begun and waits for the lock
+        let change = e.keys_changed();
+        let outcome = e.restart_for_keys(change, || fake.opts("ready"), |_| panic!("asked a quitting engine about its jobs"));
+        assert!(matches!(outcome, KeyRestart::NotRunning(_)), "{outcome:?}");
+        assert!(e.owns_child(), "left for close() to stop");
+        e.close(&|_| {});
+        assert!(fake.pids().iter().all(|p| wait_dead(*p)));
+    }
+
+    /// The same for a key restart: when a key changed while it waited, it reads the keys
+    /// again with the lock let go.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_restart_reads_changed_keys_again_without_the_lock() {
+        let fake = FakeHost::new("restartread");
+        let e = fake.engine(Duration::from_secs(10));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
+        let change = e.keys_changed();
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let unlocked = std::sync::atomic::AtomicBool::new(true);
+        let outcome = e.restart_for_keys(
+            change,
+            || {
+                if reads.fetch_add(1, Ordering::SeqCst) == 0 {
+                    e.keys_changed();
+                } else if e.lifecycle.try_lock().is_err() {
+                    unlocked.store(false, Ordering::SeqCst);
+                }
+                fake.opts("ready")
+            },
+            |_| 0,
+        );
+        assert!(matches!(outcome, KeyRestart::Restarted(Phase::Ready { .. })), "{outcome:?}");
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+        assert!(unlocked.load(Ordering::SeqCst), "the second read ran under the engine's lock");
+        e.stop(&|_| {});
     }
 
     /// Reading the keys can wait on the person (a keychain prompt). Quitting must not wait
