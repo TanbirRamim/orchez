@@ -587,6 +587,8 @@ test('many open run pages add no listener per stream to one shared signal (no Ma
       await d.close();
     }
     rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('a run in the person’s project over the API: inspect, create, changes, a diff, the branch and the cost', async () => {
   const t = make();
