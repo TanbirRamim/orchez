@@ -519,13 +519,22 @@ test('diffHygiene: imports the change left unused or split, and files still on t
     } finally {
       rmSync(m.dir, { recursive: true, force: true });
     }
-    // Without Python, the import checks are skipped and said to be; the pattern check still runs.
-    const said: boolean[] = [];
-    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onImports: (ok) => said.push(ok) })).map((f) => f.kind), ['leftover']);
-    assert.deepEqual(said, [false]);
     const ran: boolean[] = [];
     await diffHygiene(r.dir, r.base, 'HEAD', { onImports: (ok) => ran.push(ok) });
     assert.deepEqual(ran, [true]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene without Python: the import checks are skipped and said to be; the pattern check still runs', async () => {
+  const old = 'import sys\nif sys.version_info >= (3, 8):\n    from typing import Literal\nelse:\n    from typing_extensions import Literal\n';
+  const r = await repoWith({ 'pkg/a.py': old, 'examples/demo.py': 'try:\n    from typing import Literal\nexcept ImportError:\n    from typing_extensions import Literal\n' });
+  try {
+    await r.change({ 'pkg/a.py': 'import os\nfrom typing import Literal\n' });
+    const said: boolean[] = [];
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onImports: (ok) => said.push(ok) })).map((f) => f.text), ['examples/demo.py:4 still has `from typing_extensions import Literal`, which this change removed from pkg/a.py.']);
+    assert.deepEqual(said, [false]);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }
