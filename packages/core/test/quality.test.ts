@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -529,7 +529,7 @@ test('diffHygiene: imports the change left unused or split, and files still on t
     assert.match(brief, /Ask for each of these to be fixed, unless changing it would break something or the job rules it out/);
     assert.match(brief, /A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes\./);
     assert.match(brief, /a sentence in the docs, README, docstrings or comments that the change makes false/);
-    assert.match(secondLookBriefing([], 'check'), /found no unused or doubled imports/);
+    assert.match(secondLookBriefing([], 'check', { importsChecked: true }), /found no unused or doubled imports/);
     // An import a later one replaces before any use is dead too (the change removed its only use).
     const m = await repoWith({ 'm.py': 'import sys\n\nif sys.version_info >= (3, 8):\n    X = 1\n\nif __name__ == "__main__":\n    import sys\n\n    print(sys.argv)\n', 'f.py': 'import os\n\ndef f():\n    return os.sep\n\nif __name__ == "__main__":\n    import os\n' });
     try {
@@ -587,10 +587,76 @@ test('diffHygiene: the pattern check sees every changed file, however many, and 
   }
 });
 
+test('diffHygiene: the pattern check reads a plain diff whatever the person’s git config says', async () => {
+  const r = await repoWith({ 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/y.py': 'from typing_extensions import Self\n', '.team/notes.py': 'from six import moves\n', 'other/x.py': 'from six import moves\n' });
+  try {
+    // Repository config stands in for ~/.gitconfig: an external diff tool, colour, other prefixes.
+    for (const [k, v] of [['diff.external', 'sh -c "echo not a diff"'], ['color.ui', 'always'], ['color.diff', 'always'], ['color.grep', 'always'], ['diff.srcPrefix', 'old/'], ['diff.dstPrefix', 'new/'], ['diff.noprefix', 'false']]) await git(r.dir, ['config', k, v]);
+    await r.change({ 'pkg/z.py': 'from typing import Self\n', '.team/notes.py': 'x = 1\n' });
+    const said: boolean[] = [];
+    assert.deepEqual(
+      (await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onPatterns: (ok) => said.push(ok) })).map((f) => f.text),
+      ['pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/z.py.'],
+    );
+    assert.deepEqual(said, [true]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: an import moved into a new file is not a leftover; deleted and renamed files remove no pattern', async () => {
+  const r = await repoWith({
+    'pkg/old.py': 'from helpers import thing\n\ndef f():\n    return thing()\n',
+    'bin/tool': 'from six import moves\n',
+    '.team/notes': 'from six import moves\n',
+    'bin/other': 'from six import moves\n',
+  });
+  try {
+    await r.change({ 'pkg/old.py': 'x = 1\n', 'pkg/new.py': 'from helpers import thing\n\ndef f():\n    return thing()\n', 'bin/tool': null, 'bin/tool2': 'from six import moves\n', '.team/notes': null });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), []);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: file names with spaces or accents, and an added line that looks like a header, are read right', async () => {
+  const body = 'x = 1\n'.repeat(5);
+  const r = await repoWith({ 'pkg/café.py': 'from typing_extensions import Self\n', 'pkg/my mod.py': 'from typing_extensions import Self\n', 'pkg/a.py': `${body}from typing_extensions import Self\n`, 'pkg/y.py': 'from typing_extensions import Self\n' });
+  try {
+    // In a.py, a new first line "++ x" shows in the diff as "+++ x"; the removal comes in a later hunk.
+    await r.change({ 'pkg/café.py': 'from typing import Self\n', 'pkg/my mod.py': 'from typing import Self\n', 'pkg/a.py': `++ x\n${body}from typing import Self\n` });
+    const found = await diffHygiene(r.dir, r.base, 'HEAD', { python: null });
+    assert.deepEqual(found.map((f) => f.text), ['pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/a.py, pkg/café.py and 1 more.']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: a pattern check that couldn’t run is said to be, not "none found"', async () => {
+  // A modified file whose -U0 diff is bigger than what git() reads (32 MB): the diff is cut short.
+  const line = (p: string) => Array.from({ length: 300_000 }, (_, i) => `${p} ${String(i).padStart(100, '0')}`).join('\n');
+  const r = await repoWith({ 'big.txt': line('a'), 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/y.py': 'from typing_extensions import Self\n' });
+  try {
+    await r.change({ 'big.txt': line('b'), 'pkg/z.py': 'from typing import Self\n' });
+    const said: boolean[] = [];
+    await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onPatterns: (ok) => said.push(ok) });
+    assert.deepEqual(said, [false]);
+    const brief = secondLookBriefing([], 'review', { importsChecked: true, patternsChecked: false });
+    assert.match(brief, /couldn’t look for files still on a pattern the change removed/);
+    assert.doesNotMatch(brief, /no file still on a pattern/);
+    // A change with no Python files: imports weren't looked at, so nothing is claimed about them.
+    const noPy = secondLookBriefing([], 'check');
+    assert.doesNotMatch(noPy, /no unused or doubled imports/);
+    assert.match(noPy, /reads imports in Python files only/);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
 /** A stand-in Python (a POSIX shell script): records its arguments, reads stdin, then runs `body`. */
 function fakePython(dir: string, name: string, body: string): string {
   const bin = join(dir, name);
-  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\0' "$@" > "${bin}.args"\ncat > /dev/null\n${body}\n`, { mode: 0o755 });
+  writeFileSync(bin, `#!/bin/sh\nprintf '%s\\0' "$@" > "${bin}.args"\ncat > "${bin}.stdin.$$"\n${body}\n`, { mode: 0o755 });
   return bin;
 }
 
@@ -612,10 +678,21 @@ test('diffHygiene: Python imports count as checked only when Python really read 
     }
     // A file it couldn't parse (syntax newer than that Python) is unread, not clean.
     assert.deepEqual((await run(fakePython(bin, 'old', `echo '{"a.py": null, "b.py": []}'`))).said, [[true, ['a.py']]]);
+    // Python gets only ASCII on stdin: Windows decodes a pipe with its ANSI code page, not UTF-8.
+    await r.change({ 'b.py': 'x = "café あ 😀"\n' });
+    await run(fakePython(bin, 'ascii', `echo '{}'`));
+    // The new and the starting code go to two Pythons at once, each with its own stdin.
+    const stdins = readdirSync(bin).filter((f) => f.startsWith('ascii.stdin.')).map((f) => readFileSync(join(bin, f)));
+    assert.equal(stdins.length, 2);
+    assert.ok(stdins.every((b) => b.length > 0 && b.every((x) => x < 0x80)), 'stdin is ASCII');
+    assert.ok(stdins.some((b) => /caf\\u00e9 \\u3042 \\ud83d\\ude00/.test(b.toString())));
     // The script comes on stdin, so no argument has a line break (a .bat or .cmd launcher, such
     // as pyenv-win's, can't be given one).
     const args = readFileSync(join(bin, 'old.args'), 'utf8').split('\0').filter(Boolean);
     assert.ok(args.length > 0 && args.every((a) => !/[\r\n]/.test(a)), JSON.stringify(args));
+    // -B, not PYTHONDONTWRITEBYTECODE: -I makes Python ignore PYTHON* variables.
+    assert.ok(args.includes('-B') && args.includes('-I'), JSON.stringify(args));
+    assert.match(secondLookBriefing([], 'review', { importsChecked: false }), /Python 3\.8 or newer is missing here, or it failed/);
     const brief = secondLookBriefing([], 'review', { importsChecked: true, importsUnread: ['a.py'] });
     assert.match(brief, /couldn’t read the imports in 1 changed Python file \(a\.py\)/);
     assert.doesNotMatch(brief, /found no unused or doubled imports,/);
@@ -623,6 +700,22 @@ test('diffHygiene: Python imports count as checked only when Python really read 
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
     rmSync(bin, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: with a real Python, one file the script can’t handle is unread and the rest are still checked; a starting file it can’t parse hides no old findings', async (t) => {
+  if (!(await hygienePython())) return t.skip('no working Python 3.8 or newer on this machine');
+  const deep = `x = ${Array.from({ length: 3000 }, (_, i) => `a${i}`).join(' + ')}\n`;
+  const r = await repoWith({ 'deep.py': 'x = 1\n', 'ok.py': 'x = 1\n', 'm.py': 'import os\nimport sys\ndef (:\n' });
+  try {
+    await r.change({ 'deep.py': deep, 'ok.py': 'import json\nx = 2\n', 'm.py': 'import os\nimport sys\n' });
+    const said: [boolean, string[]][] = [];
+    const found = await diffHygiene(r.dir, r.base, 'HEAD', { onImports: (ok, unread) => said.push([ok, unread]) });
+    // m.py's starting version doesn't parse, so its two unused imports may be old: not the change's.
+    assert.deepEqual(said, [[true, ['deep.py', 'm.py']]]);
+    assert.deepEqual(found.map((f) => f.text), ['ok.py:1 imports `json` but never uses it.']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
   }
 });
 
@@ -718,8 +811,9 @@ test('the second look: reviews of code in a project get it, and what the final c
     const checked = t.store.eventsAfter(run.id, 0, 999).filter((e) => e.type === 'hygiene.checked').at(-1);
     assert.ok(checked);
     // The change touched app.py, so the end says whether its imports were checked.
-    assert.equal(typeof checked.data.importsChecked, 'boolean');
-    assert.ok(Array.isArray(checked.data.importsUnread));
+    assert.equal(checked.data.importsChecked, (await hygienePython()) !== null);
+    assert.deepEqual(checked.data.importsUnread, []);
+    assert.equal(checked.data.patternsChecked, true);
   } finally {
     await t.cleanup();
     p.done();
@@ -926,7 +1020,7 @@ test('secondLookBriefing: when Python imports couldn’t be read, the briefing s
   const none = secondLookBriefing([], 'review', { importsChecked: false });
   assert.match(none, /couldn’t check Python imports here/);
   assert.doesNotMatch(none, /found no unused or doubled imports/);
-  assert.match(secondLookBriefing([], 'review'), /found no unused or doubled imports/);
+  assert.match(secondLookBriefing([], 'review', { importsChecked: true }), /found no unused or doubled imports/);
   assert.match(secondLookBriefing([{ kind: 'leftover', file: 'a.py', line: 1, text: 'x' }], 'check', { importsChecked: false }), /- x[\s\S]*couldn’t check Python imports here/);
 });
 
@@ -951,6 +1045,11 @@ test('findPython: the newest Python 3.8 or newer; Windows tries the py launcher 
       return { code: v ? 0 : 1, stdout: v ? `${v}\n` : '', stderr: '', aborted: false, ended: false };
     },
   };
+  // POSIX: a versioned python3.9 comes before a plain python3 (which may be 3.7).
+  Object.assign(versions, { python3: '3.7', 'python3.9': '3.9' });
+  assert.deepEqual(await findPython('linux', deps), { cmd: '/bin/python3.9', args: [] });
+  for (const k of Object.keys(versions)) delete versions[k];
+  ran.length = 0;
   // POSIX: a python3.13 next to an older python3 (macOS's Command Line Tools have 3.9) wins.
   Object.assign(versions, { python3: '3.9', 'python3.13': '3.13' });
   assert.deepEqual(await findPython('darwin', deps), { cmd: '/bin/python3.13', args: [] });
@@ -967,22 +1066,35 @@ test('findPython: the newest Python 3.8 or newer; Windows tries the py launcher 
   assert.deepEqual(ran, ['/bin/py -3', '/bin/python']);
 });
 
-test('pythonLookup: only a Python that was found is kept, and one that stopped working is looked for again', async () => {
+test('pythonLookup: a hit is kept; a miss for five minutes or until PATH changes; one that stopped working is looked for again', async () => {
   let calls = 0;
   let answer: { cmd: string; args: string[] } | null = null;
-  const lookup = pythonLookup(async () => {
-    calls++;
-    return answer;
-  });
+  let now = 0;
+  let path = 'A';
+  const lookup = pythonLookup(
+    async () => {
+      calls++;
+      return answer;
+    },
+    { now: () => now, key: () => path },
+  );
   assert.equal(await lookup.get(), null);
+  assert.equal(await lookup.get(), null);
+  assert.equal(calls, 1, 'a miss is kept for a while: no probing on every turn');
+  now = 5 * 60_000 + 1;
   answer = { cmd: 'python3', args: [] };
-  assert.deepEqual(await lookup.get(), answer, 'a miss is not kept: Python installed later is found');
+  assert.deepEqual(await lookup.get(), answer, 'after five minutes, Python installed since is found');
   assert.equal(calls, 2);
   await Promise.all([lookup.get(), lookup.get()]);
   assert.equal(calls, 2, 'a hit is kept');
   lookup.forget();
-  await lookup.get();
+  answer = null;
+  assert.equal(await lookup.get(), null);
   assert.equal(calls, 3, 'forgotten when it stopped working');
+  path = 'B';
+  answer = { cmd: 'python3', args: [] };
+  assert.deepEqual(await lookup.get(), answer, 'a new PATH is looked at again at once');
+  assert.equal(calls, 4);
 });
 
 test('pythonEnv: Windows keeps what its launchers and shims need, under the names they have', () => {

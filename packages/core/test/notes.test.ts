@@ -146,11 +146,13 @@ test('the second look at the end: Python imports it couldn’t check or read are
     const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
     const hygieneNotes = () => runReport(t.store, run.id, { finalTree: 't' }).notes.filter((n) => n.kind === 'hygiene');
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: false, importsUnread: [] });
-    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t check Python imports in the final code (no working Python 3.8 or newer).']]);
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t check Python imports in the final code (Python 3.8 or newer is missing here, or it failed).']]);
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: true, importsUnread: ['a.py', 'b.py'] });
     assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t read the imports in 2 Python files of the final code (a.py, b.py).']]);
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: true, importsUnread: [] });
     assert.deepEqual(hygieneNotes(), []);
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], patternsChecked: false });
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git’s diff failed or was too large).']]);
     // Older events say nothing about imports.
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [] });
     assert.deepEqual(hygieneNotes(), []);

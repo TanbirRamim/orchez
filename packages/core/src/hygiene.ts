@@ -52,15 +52,9 @@ const IMPORT_LINE = /^(?:from\s+[\w.]+\s+import\s+.+|import\s+[\w.]+(?:\s+as\s+\
 /** Finds imports bound but never used, and names imported twice, in each file given (Python's own parser; no code runs). */
 const PY_SCRIPT = String.raw`
 import ast, json, re, sys
-out = {}
-for path, src in json.load(sys.stdin).items():
+def analyse(path, src):
     res = []
-    try:
-        tree = ast.parse(src)
-    except (SyntaxError, ValueError):
-        # Not Python this interpreter can read (newer syntax): unread, not clean.
-        out[path] = None
-        continue
+    tree = ast.parse(src)
     lines = src.splitlines()
     exported = set()
     for node in ast.walk(tree):
@@ -153,7 +147,15 @@ for path, src in json.load(sys.stdin).items():
                 res.append({"kind": "duplicate-import", "line": node.lineno, "name": "from " + node.module, "first": first[node.module]})
             else:
                 first[node.module] = node.lineno
-    out[path] = res
+    return res
+out = {}
+for path, src in json.load(sys.stdin).items():
+    try:
+        out[path] = analyse(path, src)
+    except Exception:
+        # Not Python this interpreter can read (newer syntax), or too deep for it (a generated
+        # 3000-term sum): this file is unread, not clean, and the others are still read.
+        out[path] = None
 json.dump(out, sys.stdout)
 `;
 
@@ -173,7 +175,8 @@ const PY_ENV_WIN32 = ['PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'LOC
 
 /** The environment Python runs in for the second look. Windows' names are matched in any case, and kept as spelled. */
 export function pythonEnv(platform: NodeJS.Platform = process.platform, from: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { PYTHONDONTWRITEBYTECODE: '1' };
+  // No PYTHONDONTWRITEBYTECODE: -I ignores PYTHON* variables, so the script runs with -B.
+  const env: NodeJS.ProcessEnv = {};
   if (platform === 'win32') {
     for (const [k, v] of Object.entries(from)) if (v && PY_ENV_WIN32.includes(k.toUpperCase()) && !Object.keys(env).some((e) => e.toUpperCase() === k.toUpperCase())) env[k] = v;
   } else {
@@ -187,17 +190,17 @@ export function pythonEnv(platform: NodeJS.Platform = process.platform, from: No
 const PY_PROBE = 'import sys; print("%d.%d" % sys.version_info[:2])';
 
 /**
- * The newest Python 3.8 or newer that really runs (the script reads string constants as
- * ast.Constant, which 3.7 and older don't give). On POSIX a versioned python3.x comes before
- * python3, which on macOS is the Command Line Tools' 3.9 and can't parse newer syntax. On Windows
- * `python3` is often the Microsoft Store's placeholder, so the py launcher (which picks the newest)
- * and `python` come first. `which` and `run` are for tests.
+ * A recent Python 3.8 or newer that really runs (the script reads string constants as
+ * ast.Constant, which 3.7 and older don't give). On POSIX the versioned python3.20 to python3.8
+ * come first, newest first, then python3, which on macOS is the Command Line Tools' 3.9 and can't
+ * parse newer syntax. On Windows `python3` is often the Microsoft Store's placeholder, so the py
+ * launcher (which picks the newest) and `python` come first. `which` and `run` are for tests.
  */
 export async function findPython(platform: NodeJS.Platform = process.platform, deps: { which: (cmd: string) => string | null; run: (o: { cmd: string; args: string[]; timeoutMs: number; env: NodeJS.ProcessEnv }) => Promise<ProcessResult> } = { which, run: runProcess }): Promise<PythonCmd | null> {
   const candidates: PythonCmd[] =
     platform === 'win32'
       ? [{ cmd: 'py', args: ['-3'] }, { cmd: 'python', args: [] }, { cmd: 'python3', args: [] }]
-      : [...[15, 14, 13, 12, 11, 10].map((m) => ({ cmd: `python3.${m}`, args: [] })), { cmd: 'python3', args: [] }];
+      : [...Array.from({ length: 13 }, (_, i) => ({ cmd: `python3.${20 - i}`, args: [] })), { cmd: 'python3', args: [] }];
   for (const c of candidates) {
     const bin = deps.which(c.cmd);
     if (!bin) continue;
@@ -209,21 +212,31 @@ export async function findPython(platform: NodeJS.Platform = process.platform, d
 }
 
 /**
- * A Python lookup that keeps only a hit: a daemon that started before Python was installed, or
- * whose first probe was too slow, looks again next time. `forget` drops a Python that stopped
- * working (uninstalled or upgraded away). Concurrent callers share one probe.
+ * A Python lookup. A hit is kept. A miss is kept for `missMs` (five minutes) while PATH stays the
+ * same, so a machine without Python isn't probed on every turn, but a daemon that started before
+ * Python was installed, or whose first probe was too slow, finds it later. `forget` drops a Python
+ * that stopped working (uninstalled or upgraded away). Concurrent callers share one probe.
  */
-export function pythonLookup(find: () => Promise<PythonCmd | null>): { get(): Promise<PythonCmd | null>; forget(): void } {
-  let found: Promise<PythonCmd | null> | undefined;
+export function pythonLookup(
+  find: () => Promise<PythonCmd | null>,
+  opts: { missMs?: number; now?: () => number; key?: () => string } = {},
+): { get(): Promise<PythonCmd | null>; forget(): void } {
+  const missMs = opts.missMs ?? 5 * 60_000;
+  const now = opts.now ?? Date.now;
+  const key = opts.key ?? (() => process.env.PATH ?? '');
+  let found: { look: Promise<PythonCmd | null>; at: number; key: string; miss: boolean } | undefined;
   return {
     get() {
-      if (found) return found;
-      const look = find().catch(() => null);
-      found = look;
-      void look.then((py) => {
-        if (!py && found === look) found = undefined;
+      if (found && !(found.miss && (now() - found.at > missMs || found.key !== key()))) return found.look;
+      const entry = { look: find().catch(() => null), at: now(), key: key(), miss: false };
+      found = entry;
+      void entry.look.then((py) => {
+        if (!py) {
+          entry.miss = true;
+          entry.at = now();
+        }
       });
-      return look;
+      return entry.look;
     },
     forget() {
       found = undefined;
@@ -246,21 +259,56 @@ const PY_RUN = 'import sys, json; exec(json.loads(sys.stdin.readline()))';
 
 type PyFinding = { kind: 'unused-import' | 'duplicate-import'; line: number; name: string; first?: number; replacedAt?: number };
 
+/** JSON with every character past ASCII escaped: Windows decodes a pipe with its ANSI code page (-I ignores PYTHONIOENCODING). */
+const asciiJson = (v: unknown) => JSON.stringify(v).replace(/[\u007f-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+
 /**
- * What Python found in each file (null for a file it couldn't parse), or null when the check
- * didn't run: no Python, a failure, a timeout, or an answer that isn't one.
+ * What Python found in each file (null for a file it couldn't read), or `files: null` when the
+ * check didn't run: no Python, a failure, a timeout, or an answer that isn't one. `startFailed`:
+ * the Python couldn't be started at all (it may be gone).
  */
-async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<Record<string, PyFinding[] | null> | null> {
-  if (!Object.keys(files).length) return {};
-  if (!python) return null;
-  const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-c', PY_RUN], stdin: `${JSON.stringify(PY_SCRIPT)}\n${JSON.stringify(files)}`, timeoutMs: 60_000, env: pythonEnv() }).catch(() => null);
-  if (r?.code !== 0 || r.aborted) return null;
+async function pythonFindings(files: Record<string, string>, python: PythonCmd | null): Promise<{ files: Record<string, PyFinding[] | null> | null; startFailed: boolean }> {
+  if (!Object.keys(files).length) return { files: {}, startFailed: false };
+  if (!python) return { files: null, startFailed: false };
+  let startFailed = false;
+  const r = await runProcess({ cmd: python.cmd, args: [...python.args, '-I', '-S', '-B', '-c', PY_RUN], stdin: `${asciiJson(PY_SCRIPT)}\n${asciiJson(files)}`, timeoutMs: 60_000, env: pythonEnv() }).catch(() => {
+    startFailed = true;
+    return null;
+  });
+  if (r?.code !== 0 || r.aborted) return { files: null, startFailed };
   try {
     const out: unknown = JSON.parse(r.stdout);
-    return out && typeof out === 'object' && !Array.isArray(out) ? (out as Record<string, PyFinding[] | null>) : null;
+    return { files: out && typeof out === 'object' && !Array.isArray(out) ? (out as Record<string, PyFinding[] | null>) : null, startFailed };
   } catch {
-    return null;
+    return { files: null, startFailed };
   }
+}
+
+/** A path from a diff's `+++ b/...` line: git quotes unusual names C-style and ends one with a space with a tab. */
+function diffPath(raw: string): string {
+  let p = raw.replace(/\t$/, '');
+  if (p.startsWith('"') && p.endsWith('"')) {
+    const bytes: number[] = [];
+    const body = p.slice(1, -1);
+    const esc: Record<string, number> = { a: 7, b: 8, t: 9, n: 10, v: 11, f: 12, r: 13, '"': 34, '\\': 92 };
+    for (let i = 0; i < body.length; i++) {
+      const c = body[i];
+      if (c !== '\\') {
+        bytes.push(...Buffer.from(c, 'utf8'));
+        continue;
+      }
+      const oct = /^[0-7]{3}/.exec(body.slice(i + 1))?.[0];
+      if (oct) {
+        bytes.push(parseInt(oct, 8));
+        i += 3;
+      } else {
+        bytes.push(esc[body[i + 1]] ?? body.charCodeAt(i + 1));
+        i += 1;
+      }
+    }
+    p = Buffer.from(bytes).toString('utf8');
+  }
+  return p.replace(/^b\//, '');
 }
 
 async function show(repo: string, ref: string, path: string): Promise<string | null> {
@@ -285,11 +333,16 @@ export async function diffHygiene(
      * it couldn't (syntax newer than that Python, or too large to read).
      */
     onImports?: (checked: boolean, unread: string[]) => void;
+    /** Whether the look for files still on a pattern the change removed really ran (git's diff can fail or be too large). */
+    onPatterns?: (checked: boolean) => void;
   } = {},
 ): Promise<HygieneFinding[]> {
   const skip = (p: string) => (opts.skip ?? ['.team/']).some((s) => p.startsWith(s));
   const names = await git(repo, ['diff', '--no-renames', '--name-status', '-z', base, head], { allowFail: true });
-  if (names.code !== 0) return [];
+  if (names.code !== 0) {
+    opts.onPatterns?.(false);
+    return [];
+  }
   const parts = names.stdout.split('\0').filter(Boolean);
   const changed: { status: string; path: string }[] = [];
   for (let i = 0; i + 1 < parts.length; i += 2) if (!skip(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] });
@@ -297,7 +350,7 @@ export async function diffHygiene(
 
   // Files the change adds that a tool made, or that are binary: the text diff a review reads shows
   // them as one line, if at all.
-  const numstat = await git(repo, ['diff', '--no-renames', '--numstat', '-z', '--diff-filter=A', base, head], { allowFail: true });
+  const numstat = await git(repo, ['diff', '--no-ext-diff', '--no-textconv', '--no-renames', '--numstat', '-z', '--diff-filter=A', base, head], { allowFail: true });
   const binary = new Set(
     numstat.stdout
       .split('\0')
@@ -331,14 +384,20 @@ export async function diffHygiene(
     if (was !== null) before[c.path] = was;
   }
   const python = opts.python === undefined ? await hygienePython() : typeof opts.python === 'string' ? { cmd: opts.python, args: [] } : opts.python;
-  const [nowF, wasF] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
-  // The Python found earlier failed: it may be gone, so the next look finds one again.
-  if (opts.python === undefined && python && (nowF === null || wasF === null)) pythons.forget();
-  // Checked only when Python read both sides: without the starting code's findings, old ones would look new.
+  const [now, was] = await Promise.all([pythonFindings(after, python), pythonFindings(before, python)]);
+  // The Python found earlier couldn't start: it may be gone, so the next look finds one again.
+  if (opts.python === undefined && (now.startFailed || was.startFailed)) pythons.forget();
+  // Checked only when Python read both sides. A file is unread when its new version wasn't read,
+  // or its starting version wasn't (then old findings would look new): past the first 200 files,
+  // too large, or Python couldn't parse it.
+  const nowF = now.files;
+  const wasF = was.files;
   const read = nowF !== null && wasF !== null;
-  if (py.length) opts.onImports?.(read, read ? py.map((c) => c.path).filter((p) => !Array.isArray(nowF[p])) : []);
+  const status = new Map(py.map((c) => [c.path, c.status]));
+  const readable = (p: string) => !!nowF && Array.isArray(nowF[p]) && (status.get(p) === 'A' || (!!wasF && Array.isArray(wasF[p])));
+  if (py.length) opts.onImports?.(read, read ? py.map((c) => c.path).filter((p) => !readable(p)) : []);
   for (const [path, list] of read ? Object.entries(nowF) : []) {
-    if (!Array.isArray(list)) continue;
+    if (!Array.isArray(list) || !readable(path)) continue;
     const old = new Set((wasF?.[path] ?? []).map((f) => `${f.kind}:${f.name}`));
     for (const f of list) {
       if (old.has(`${f.kind}:${f.name}`)) continue;
@@ -359,19 +418,31 @@ export async function diffHygiene(
   }
 
   // Lines the change removed as an old pattern (imports) that other files still have. No path
-  // list: every changed file but added ones (`a` leaves them out) is read, however many there are,
-  // and the paths Orchez writes are left out here.
-  const diff = await git(repo, ['diff', '--no-renames', '-U0', '--diff-filter=a', base, head], { allowFail: true });
+  // list: every modified file is read, however many there are (`MT`: added and deleted files have
+  // no pattern to compare, and a deleted vendored file could make the diff huge). The person's diff
+  // settings (an external tool, colour, other prefixes, textconv) are turned off, and the paths
+  // Orchez writes are left out here.
+  const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '--no-renames', '-U0', '--diff-filter=MT', base, head], { allowFail: true });
+  // A failed diff, or one cut short at git()'s buffer, didn't look: say so instead of "none found".
+  const patternsChecked = diff.code === 0;
+  opts.onPatterns?.(patternsChecked);
   const removed = new Map<string, Set<string>>();
   const added = new Set<string>();
   let file = '';
-  for (const line of diff.stdout.split('\n')) {
-    if (line.startsWith('--- ')) continue;
-    if (line.startsWith('+++ ')) {
-      file = line.slice(4).replace(/^b\//, '');
+  let header = false;
+  for (const line of patternsChecked ? diff.stdout.split('\n') : []) {
+    // `---`/`+++` are headers only between `diff --git` and the first hunk: an added line "++ x" shows as "+++ x".
+    if (line.startsWith('diff --git ')) {
+      header = true;
+      file = '';
       continue;
     }
-    if (skip(file)) continue;
+    if (header) {
+      if (line.startsWith('+++ ')) file = diffPath(line.slice(4));
+      else if (line.startsWith('@@')) header = false;
+      continue;
+    }
+    if (line.startsWith('@@') || !file || skip(file)) continue;
     if (line.startsWith('+')) added.add(bare(line.slice(1)));
     else if (line.startsWith('-')) {
       const text = bare(line.slice(1));
@@ -387,6 +458,7 @@ export async function diffHygiene(
     if (!heads.has(f)) heads.set(f, (await show(repo, head, f)) ?? '');
     return heads.get(f)!;
   };
+  const addedFiles = new Set(changed.filter((c) => c.status === 'A').map((c) => c.path));
   for (const [text, from] of removed) {
     // Moved, not removed: the change wrote it again somewhere.
     if (added.has(text)) continue;
@@ -396,13 +468,15 @@ export async function diffHygiene(
     const gone: string[] = [];
     for (const f of from) if (!mod || !importsModule(await headOf(f), mod)) gone.push(f);
     if (!gone.length) continue;
-    const grep = await git(repo, ['grep', '-n', '-F', '-I', '-e', text, head], { allowFail: true });
-    const hits = grep.stdout
+    const grep = await git(repo, ['-c', 'core.quotePath=false', 'grep', '--no-color', '-n', '-F', '-I', '-e', text, head], { allowFail: true });
+    const all = grep.stdout
       .split('\n')
       .map((l) => /^[^:]+:([^:]+):(\d+):(.*)$/.exec(l))
-      .filter((m): m is RegExpExecArray => !!m && bare(m[3]) === text && !skip(m[1]))
-      // Code in the same language; a README showing an example is not code on the old pattern.
-      .filter((m) => gone.some((f) => extOf(f) === extOf(m[1])));
+      .filter((m): m is RegExpExecArray => !!m && bare(m[3]) === text && !skip(m[1]));
+    // Moved into a file the change adds (a refactor that splits a module): the new file needs it.
+    if (all.some((m) => addedFiles.has(m[1]))) continue;
+    // Code in the same language; a README showing an example is not code on the old pattern.
+    const hits = all.filter((m) => gone.some((f) => extOf(f) === extOf(m[1])));
     for (const m of hits.slice(0, 3)) {
       const where = gone.slice(0, 2).join(', ');
       findings.push({ kind: 'leftover', file: m[1], line: Number(m[2]), text: `${m[1]}:${m[2]} still has \`${text}\`, which this change removed from ${where}${gone.length > 2 ? ` and ${gone.length - 2} more` : ''}.` });
@@ -412,12 +486,26 @@ export async function diffHygiene(
 }
 
 /** The second look, for a review or a check of code: Orchez's findings, and what only reading can find. */
-export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 'check', opts: { importsChecked?: boolean; importsUnread?: string[] } = {}): string {
+export function secondLookBriefing(
+  findings: HygieneFinding[],
+  role: 'review' | 'check',
+  opts: {
+    /** Python imports: true when read, false when Python was missing or failed, undefined when the change has no Python files. */
+    importsChecked?: boolean;
+    importsUnread?: string[];
+    /** False when the look for files still on a removed pattern couldn't run. */
+    patternsChecked?: boolean;
+  } = {},
+): string {
   const lines = ['## A second look at maintainability'];
-  const unread = opts.importsChecked === false ? [] : (opts.importsUnread ?? []);
-  const unreadLine = unread.length
-    ? `Orchez couldn’t read the imports in ${unread.length} changed Python file${unread.length === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${unread.length > 5 ? ` and ${unread.length - 5} more` : ''}): its Python can’t parse ${unread.length === 1 ? 'it' : 'them'}, or ${unread.length === 1 ? 'it is' : 'they are'} too large. Read ${unread.length === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`
-    : null;
+  const unread = opts.importsChecked === true ? (opts.importsUnread ?? []) : [];
+  const n = unread.length;
+  // What Orchez couldn't look at, so a quiet second look never reads as "all clear".
+  const gaps: string[] = [];
+  if (opts.importsChecked === false) gaps.push('Orchez couldn’t check Python imports here (Python 3.8 or newer is missing here, or it failed), so read for unused or doubled imports yourself.');
+  else if (opts.importsChecked === undefined) gaps.push('Orchez reads imports in Python files only, so check the imports in the files this change touches yourself.');
+  if (n) gaps.push(`Orchez couldn’t read the imports in ${n} changed Python file${n === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${n > 5 ? ` and ${n - 5} more` : ''}), so read ${n === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`);
+  if (opts.patternsChecked === false) gaps.push('Orchez couldn’t look for files still on a pattern the change removed (git’s diff failed or was too large), so look for them yourself.');
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
     lines.push(
@@ -425,15 +513,17 @@ export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 
       // S0-Q4-r1 kept an example on the removed import as "outside rich/"; the blind review counted it.
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
-    if (opts.importsChecked === false) lines.push('Orchez couldn’t check Python imports here (no working Python 3.8 or newer), so read for unused or doubled imports yourself.');
-    if (unreadLine) lines.push(unreadLine);
-  } else if (opts.importsChecked === false) {
-    lines.push('Orchez found no stray cache or binary file and no file still on a pattern the change removed. It couldn’t check Python imports here (no working Python 3.8 or newer), so read for unused or doubled imports yourself.');
-  } else if (unreadLine) {
-    lines.push('Orchez found no stray cache or binary file, no file still on a pattern the change removed, and no unused or doubled imports in the Python files it could read.', unreadLine);
   } else {
-    lines.push('Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.');
+    // Only what was really looked at is "none found".
+    const none = [
+      ...(opts.importsChecked === true && !n ? ['no unused or doubled imports'] : []),
+      'no stray cache or binary file',
+      ...(opts.patternsChecked === false ? [] : ['no file still on a pattern the change removed']),
+      ...(opts.importsChecked === true && n ? ['no unused or doubled imports in the Python files it could read'] : []),
+    ];
+    lines.push(`Orchez found ${none.length === 1 ? none[0] : `${none.slice(0, -1).join(', ')}${none.length > 2 ? ',' : ''} and ${none.at(-1)}`}.`);
   }
+  lines.push(...gaps);
   lines.push(
     'Also read for what a tool can’t find, and treat it like a failing test:',
     '- a sentence in the docs, README, docstrings or comments that the change makes false (search them for the names it touches);',

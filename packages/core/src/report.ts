@@ -168,8 +168,9 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     for (const f of hygiene.data.findings as { kind?: string; text: string }[]) notes.push({ kind: 'hygiene', level: f.kind === 'binary-file' ? 'info' : 'worth-a-look', text: f.text });
     // Imports Orchez couldn't look at are about this computer's Python, not the work: for information.
     const unread = Array.isArray(hygiene.data.importsUnread) ? (hygiene.data.importsUnread as string[]) : [];
-    if (hygiene.data.importsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t check Python imports in the final code (no working Python 3.8 or newer).' });
+    if (hygiene.data.importsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t check Python imports in the final code (Python 3.8 or newer is missing here, or it failed).' });
     else if (unread.length) notes.push({ kind: 'hygiene', level: 'info', text: `Orchez couldn’t read the imports in ${unread.length} Python file${unread.length === 1 ? '' : 's'} of the final code (${listOf(unread)}).` });
+    if (hygiene.data.patternsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git’s diff failed or was too large).' });
   }
   // New tests that pass on the starting code too can't tell the change from no change.
   const proofs = new Map(store.eventsOfType(runId, 'tests.proof').map((e) => [e.taskId, e.data as unknown as TestProof]));

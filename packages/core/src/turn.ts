@@ -282,13 +282,18 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       const project = run.project;
       let importsChecked: boolean | undefined;
       let importsUnread: string[] = [];
+      let patternsChecked: boolean | undefined;
       const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id), {
         onImports: (ok, unread) => {
           importsChecked = ok;
           importsUnread = unread;
         },
-      }).catch(() => []);
-      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked, importsUnread });
+        onPatterns: (ok) => (patternsChecked = ok),
+      }).catch(() => {
+        patternsChecked = false;
+        return [];
+      });
+      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked, importsUnread, patternsChecked });
     }
     // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
     if (verifying && secondLook !== null) {
