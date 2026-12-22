@@ -144,6 +144,13 @@ test('only commands that just look count as not changing anything', () => {
     assert.ok(!readOnlyCommand(c), c);
   for (const c of ['sort a.txt', 'uniq -c a.txt', 'tree src', "sed -n '/word/p' x.py", "sed -n '/hello world/,/end/p' x.py", 'rg -n foo src'])
     assert.ok(readOnlyCommand(c), c);
+  // A single & runs the next command too; process substitution runs one; git grep -O opens a program.
+  for (const c of ['ls & rm -rf src', 'ls&rm x', 'cat <(rm src/app.py)', 'git grep --open-files-in-pager=rm foo', 'git grep -Orm foo', 'git grep -nO foo', 'git grep --open-files-in-pager foo'])
+    assert.ok(!readOnlyCommand(c), c);
+  for (const c of ['ls 2>&1', 'ls &>/dev/null', 'git grep -n foo', 'git grep -o foo'])
+    assert.ok(readOnlyCommand(c), c);
+  const steps = [{ tool: 'Edit' }, { tool: 'Bash', command: 'python -m pytest', output: '3 passed in 0.1s' }, { tool: 'Bash', command: 'ls & sed -i s/a/b/ app.py' }];
+  assert.equal(finalSuiteStep(steps, 'python -m pytest', '/w'), null);
 });
 
 test('the suite step that tells about the final code is the last one with no change after it', () => {

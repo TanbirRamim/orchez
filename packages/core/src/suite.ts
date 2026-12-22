@@ -396,15 +396,19 @@ const GIT_READ_ONLY = new Set(['diff', 'status', 'log', 'show', 'rev-parse', 'bl
  */
 export function readOnlyCommand(cmd: string): boolean {
   // Redirects other than into /dev/null or stderr-to-stdout could write a file.
-  const noRedirects = cmd.replace(/\d?>&\d/g, '').replace(/\d?>\s*\/dev\/null/g, '');
-  if (/[>`]|\$\(/.test(noRedirects)) return false;
-  for (const part of noRedirects.split(/&&|\|\||[|;\n]/)) {
+  const noRedirects = cmd.replace(/\d?>&\d/g, '').replace(/&?\d?>\s*\/dev\/null/g, '');
+  // Command or process substitution runs a command of its own.
+  if (/[>`]|\$\(|<\(/.test(noRedirects)) return false;
+  // A single & ends a command (running it in the background) just as ; does.
+  for (const part of noRedirects.split(/&&|\|\||[|;&\n]/)) {
     const words = part.trim().split(/\s+/).filter(Boolean);
     if (!words.length) continue;
     const [w, ...rest] = words;
     if (w === 'git') {
       if (!GIT_READ_ONLY.has(rest.find((x) => !x.startsWith('-')) ?? '')) return false;
       if (rest.some((x) => /^--output/.test(x))) return false;
+      // git grep -O / --open-files-in-pager runs the program it names.
+      if (rest.some((x) => /^-[a-zA-Z]*O|^--open-files-in-pager/.test(x))) return false;
       continue;
     }
     if (w === 'sed') {
