@@ -61,81 +61,166 @@ const n = (s: string | undefined) => (s ? Number(s) : 0);
 // eslint-disable-next-line no-control-regex
 const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
 
-/** Counts and failing tests from the output of pytest, vitest, jest, node --test, cargo test or go test. Null when it shows no summary. */
+/**
+ * Counts and failing tests from the output of pytest, vitest, jest, node --test, cargo test or go
+ * test. Null when it shows no summary. When more than one runner's summary shows (a `make test` that
+ * runs pytest and vitest, `pnpm -r test` across packages), they are added up, but the failures
+ * aren't complete: one runner's names can't stand for another's.
+ */
 export function parseTestOutput(raw: string): ParsedSuite | null {
-  const text = stripAnsi(raw);
-  const lines = text.split('\n');
-  const ids = (re: RegExp) => [...new Set(lines.map((l) => re.exec(l)?.[1]?.trim()).filter((x): x is string => !!x))];
+  const lines = stripAnsi(raw).split('\n');
+  const found = [pytest(lines), vitest(lines), jest(lines), nodeTest(lines), cargo(lines), goTest(lines)].filter((x): x is ParsedSuite & { sections: number } => !!x);
+  if (!found.length) return null;
+  // A runner that stopped at the first failure (pytest -x, jest --bail, cargo's fail-fast across
+  // test targets, pnpm -r, a make recipe) never ran the tests after it: an old failure there hides
+  // anything new behind it.
+  const stoppedEarly = lines.some(
+    (l) =>
+      /^!+ stopping after \d+ failures? !+$/.test(l.trim()) ||
+      /^Test Suites:.*\b\d+ of \d+ total/.test(l) ||
+      /^error: test failed, to rerun pass /.test(l) ||
+      /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL/.test(l) ||
+      /^make(?:\[\d+\])?: \*\*\* .*Error \d+/.test(l),
+  );
+  if (found.length === 1) {
+    const { sections, ...one } = found[0];
+    return { ...one, complete: one.complete && sections === 1 && !stoppedEarly };
+  }
+  const sum = (k: 'failed' | 'errors' | 'skipped') => found.reduce((a, f) => a + f.counts[k], 0);
+  const passed = found.some((f) => f.counts.passed !== null) ? found.reduce((a, f) => a + (f.counts.passed ?? 0), 0) : null;
+  return { counts: { passed, failed: sum('failed'), errors: sum('errors'), skipped: sum('skipped') }, failing: [...new Set(found.flatMap((f) => f.failing))], complete: false };
+}
 
-  // pytest: "7 failed, 926 passed, 25 skipped, 1 warning in 4.28s", with or without the === rule.
-  const py = [...lines].reverse().find((l) => /^=*\s*(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|deselected|warnings?|rerun)(?:, )?)+ in [\d.]+s/.test(l.trim()) || /^=*\s*no tests ran in [\d.]+s/.test(l.trim()));
-  if (py) {
-    const get = (w: string) => n(new RegExp(`(\\d+) ${w}\\b`).exec(py)?.[1]);
-    const counts = { passed: get('passed'), failed: get('failed'), errors: get('errors?'), skipped: get('skipped') };
-    // "FAILED tests/x.py::test_y - AssertionError" (the message after " - " isn't part of the id).
-    // A bare "ERROR  - …" is a collection error, not a test.
-    const failing = ids(/^(?:FAILED|ERROR) ([^\s-].*?)(?: - .*)?$/);
-    return { counts, failing, complete: failing.length >= counts.failed + counts.errors };
-  }
-  // vitest: "Tests  2 failed | 10 passed (12)". Each failing test is listed twice, as "× name" under
-  // its file and as "FAIL  file > name" in the summary; only the summary has the file, so only it counts.
-  const vi = lines.find((l) => /^\s*Tests\s+(?:\d+ \w+(?: \| )?)+\s*\(\d+\)/.test(l));
-  if (vi) {
-    const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(vi)?.[1]);
-    const errLine = lines.find((l) => /^\s*Errors\s+\d+ errors?/.test(l));
-    const counts = { passed: get('passed'), failed: get('failed'), errors: n(/\d+/.exec(errLine ?? '')?.[0]), skipped: get('skipped') };
-    const failing = ids(/^\s*FAIL\s+(.+? > .+?)(?:\s+\d+ms)?$/);
-    // "FAIL  file [ file ]": a test file that didn't load; its tests are in no count.
-    const brokenFile = lines.some((l) => /^\s*FAIL\s+\S.*\[ .+ \]\s*$/.test(l));
-    return { counts, failing, complete: !brokenFile && !counts.errors && failing.length === counts.failed };
-  }
-  // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total". "● name" heads each failure, under
-  // the "FAIL file" it is in; "● Console" heads what a file logged, and isn't a test.
-  const je = lines.find((l) => /^Tests:\s+.*\d+ total/.test(l));
-  if (je) {
-    const get = (w: string) => n(new RegExp(`(\\d+) ${w}`).exec(je)?.[1]);
-    const counts = { passed: get('passed'), failed: get('failed'), errors: 0, skipped: get('skipped') };
-    const found = new Set<string>();
-    let file = '';
-    let brokenFile = false;
-    for (const l of lines) {
-      const head = /^(?:FAIL|PASS)\s+(\S+)/.exec(l);
-      if (head) file = head[1].replace(/^\.\//, '');
-      const m = /^\s*● (.+)$/.exec(l);
-      if (!m) continue;
-      const name = m[1].trim();
-      if (name === 'Console') continue;
-      // A test file that didn't even load has no test names: its failures can't be told apart.
-      if (name === 'Test suite failed to run') brokenFile = true;
-      else found.add(file ? `${file} › ${name}` : name);
+type Parsed = (ParsedSuite & { sections: number }) | null;
+const uniq = (xs: string[]) => [...new Set(xs)];
+const ids = (lines: string[], re: RegExp) => uniq(lines.map((l) => re.exec(l)?.[1]?.trim()).filter((x): x is string => !!x));
+const sumOf = (rows: string[], w: string) => rows.reduce((a, l) => a + n(new RegExp(`(\\d+) ${w}\\b`).exec(l)?.[1]), 0);
+
+/**
+ * A pytest node id at the start of `rest` ("tests/x.py::test_y[a - b] - AssertionError"): the path
+ * and name, and a parametrized case's whole [...] (which may hold " - " and brackets of its own).
+ * Null when it can't be told where the id ends.
+ */
+function pytestId(rest: string): string | null {
+  const head = /^[^\s[]+/.exec(rest);
+  if (!head) return null;
+  let i = head[0].length;
+  if (rest[i] === '[') {
+    let depth = 0;
+    for (; i < rest.length; i++) {
+      if (rest[i] === '[') depth++;
+      else if (rest[i] === ']' && --depth === 0) break;
     }
-    const failing = [...found];
-    return { counts, failing, complete: !brokenFile && failing.length === counts.failed };
+    if (depth) return null;
+    i++;
   }
-  // node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
-  const nodePass = lines.find((l) => /^[#ℹ] pass \d+/.test(l));
-  const nodeFail = lines.find((l) => /^[#ℹ] fail \d+/.test(l));
-  if (nodePass && nodeFail) {
-    const counts = { passed: n(/\d+/.exec(nodePass)?.[0]), failed: n(/\d+/.exec(nodeFail)?.[0]), errors: 0, skipped: n(/\d+/.exec(lines.find((l) => /^[#ℹ] skipped \d+/.test(l)) ?? '')?.[0]) };
-    const failing = ids(/^not ok \d+ - (.+)$/);
-    return { counts, failing, complete: failing.length >= counts.failed };
+  const after = rest.slice(i);
+  return !after.trim() || after.startsWith(' - ') ? rest.slice(0, i) : null;
+}
+
+// pytest: "7 failed, 926 passed, 25 skipped, 1 warning in 4.28s", with or without the === rule.
+function pytest(lines: string[]): Parsed {
+  const rows = lines.filter((l) => /^=*\s*(?:\d+ (?:failed|passed|skipped|errors?|xfailed|xpassed|deselected|warnings?|rerun)(?:, )?)+ in [\d.]+s/.test(l.trim()) || /^=*\s*no tests ran in [\d.]+s/.test(l.trim()));
+  if (!rows.length) return null;
+  const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: sumOf(rows, 'errors?'), skipped: sumOf(rows, 'skipped') };
+  // "FAILED tests/x.py::test_y - AssertionError" (the message after " - " isn't part of the id).
+  // Only an id with "::" is a test: "ERROR tests/x.py" is a module that didn't load, and a bare
+  // "ERROR  - …" a conftest that didn't; neither names the tests it held.
+  const failing: string[] = [];
+  let unnamed = 0;
+  for (const l of lines) {
+    const m = /^(?:FAILED|ERROR) (.*)$/.exec(l);
+    if (!m) continue;
+    const id = pytestId(m[1]);
+    if (id?.includes('::')) failing.push(id);
+    else unnamed++;
   }
-  // cargo: one "test result:" line per test binary
-  const cargo = lines.filter((l) => /^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed/.test(l));
-  if (cargo.length) {
-    const sum = (w: string) => cargo.reduce((a, l) => a + n(new RegExp(`(\\d+) ${w}`).exec(l)?.[1]), 0);
-    const counts = { passed: sum('passed'), failed: sum('failed'), errors: 0, skipped: sum('ignored') };
-    const failing = ids(/^test (\S+) \.\.\. FAILED$/);
-    return { counts, failing, complete: failing.length >= counts.failed };
+  const named = uniq(failing);
+  return { counts, failing: named, complete: !unnamed && named.length >= counts.failed + counts.errors, sections: rows.length };
+}
+
+// vitest: "Tests  2 failed | 10 passed (12)". Each failing test is listed twice, as "× name" under
+// its file and as "FAIL  file > name" in the summary; only the summary has the file, so only it counts.
+function vitest(lines: string[]): Parsed {
+  const rows = lines.filter((l) => /^\s*Tests\s+(?:\d+ \w+(?: \| )?)+\s*\(\d+\)/.test(l));
+  if (!rows.length) return null;
+  const errRows = lines.filter((l) => /^\s*Errors\s+\d+ errors?/.test(l));
+  const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: errRows.reduce((a, l) => a + n(/\d+/.exec(l)?.[0]), 0), skipped: sumOf(rows, 'skipped') };
+  const failing = ids(lines, /^\s*FAIL\s+(.+? > .+?)(?:\s+\d+ms)?$/);
+  // "FAIL  file [ file ]": a test file that didn't load; its tests are in no count.
+  const brokenFile = lines.some((l) => /^\s*FAIL\s+\S.*\[ .+ \]\s*$/.test(l));
+  return { counts, failing, complete: !brokenFile && !counts.errors && failing.length === counts.failed, sections: rows.length };
+}
+
+// jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total". "● name" heads each failure, under
+// the "FAIL file" it is in (" FAIL " in colour); "● Console" heads what a file logged, and isn't a test.
+function jest(lines: string[]): Parsed {
+  const rows = lines.filter((l) => /^Tests:\s+.*\d+ total/.test(l));
+  if (!rows.length) return null;
+  const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: 0, skipped: sumOf(rows, 'skipped') };
+  const found = new Set<string>();
+  let file = '';
+  let brokenFile = false;
+  for (const l of lines) {
+    const head = /^\s*(?:FAIL|PASS)\s+(\S+)/.exec(l);
+    if (head) file = head[1].replace(/^\.\//, '');
+    const m = /^\s*● (.+)$/.exec(l);
+    if (!m) continue;
+    const name = m[1].trim();
+    if (name === 'Console') continue;
+    // A test file that didn't even load has no test names: its failures can't be told apart.
+    if (name === 'Test suite failed to run') brokenFile = true;
+    else found.add(file ? `${file} › ${name}` : name);
   }
-  // go: "--- FAIL: TestX (0.00s)"; without -v passes aren't listed
-  if (lines.some((l) => /^(?:ok|FAIL|---)\s/.test(l) && /\t|--- (?:FAIL|PASS)/.test(l)) || lines.some((l) => /^ok\s+\S+\s+[\d.]+s/.test(l))) {
-    const failing = ids(/^\s*--- FAIL: (\S+)/);
-    // A package that didn't build, or panicked, fails without naming a test.
-    const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l));
-    return { counts: { passed: null, failed: failing.length, errors: 0, skipped: 0 }, failing, complete: !broken };
+  const failing = [...found];
+  return { counts, failing, complete: !brokenFile && failing.length === counts.failed, sections: rows.length };
+}
+
+// node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
+function nodeTest(lines: string[]): Parsed {
+  const pass = lines.filter((l) => /^[#ℹ] pass \d+/.test(l));
+  const fail = lines.filter((l) => /^[#ℹ] fail \d+/.test(l));
+  if (!pass.length || !fail.length) return null;
+  const total = (rows: string[]) => rows.reduce((a, l) => a + n(/\d+/.exec(l)?.[0]), 0);
+  const counts = { passed: total(pass), failed: total(fail), errors: 0, skipped: total(lines.filter((l) => /^[#ℹ] skipped \d+/.test(l))) };
+  const failing = ids(lines, /^not ok \d+ - (.+)$/);
+  return { counts, failing, complete: failing.length >= counts.failed, sections: Math.max(pass.length, fail.length) };
+}
+
+// cargo: one "test result:" line per test binary
+function cargo(lines: string[]): Parsed {
+  const rows = lines.filter((l) => /^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed/.test(l));
+  if (!rows.length) return null;
+  const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: 0, skipped: sumOf(rows, 'ignored') };
+  const failing = ids(lines, /^test (\S+) \.\.\. FAILED$/);
+  return { counts, failing, complete: failing.length >= counts.failed, sections: 1 };
+}
+
+// go: "--- FAIL: TestX (0.00s)" under its package, whose "FAIL\t<package>" line follows them; without
+// -v passes aren't listed. The same test name in two packages is two failures.
+function goTest(lines: string[]): Parsed {
+  if (!(lines.some((l) => /^(?:ok|FAIL|---)\s/.test(l) && /\t|--- (?:FAIL|PASS)/.test(l)) || lines.some((l) => /^ok\s+\S+\s+[\d.]+s/.test(l)))) return null;
+  const failing: string[] = [];
+  let pending: string[] = [];
+  let failed = 0;
+  for (const l of lines) {
+    const f = /^\s*--- FAIL: (\S+)/.exec(l);
+    if (f) {
+      pending.push(f[1]);
+      failed++;
+      continue;
+    }
+    const pkg = /^(?:FAIL|ok)\s+(\S+)/.exec(l);
+    if (pkg && l.includes('\t')) {
+      failing.push(...pending.map((name) => `${pkg[1]} › ${name}`));
+      pending = [];
+    }
   }
-  return null;
+  // A failure whose package line never came (cut-off output) can't be placed.
+  failing.push(...pending);
+  // A package that didn't build, or panicked, fails without naming a test.
+  const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l));
+  return { counts: { passed: null, failed, errors: 0, skipped: 0 }, failing: uniq(failing), complete: !broken && !pending.length, sections: 1 };
 }
 
 /** What one run of the command showed. `ok` is the exit status: 0, or not. */
@@ -148,9 +233,11 @@ export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: bo
       : { outcome: 'error', counts: null, failing: [], complete: false, why: `it stopped with an error and printed no test results: ${lastLine(output)}` };
   }
   const bad = parsed.counts.failed + parsed.counts.errors;
-  if (!ok && !parsed.counts.passed && !parsed.counts.failed && parsed.counts.errors && !parsed.failing.length) {
+  // pytest stops the whole session when a test module doesn't import: no test ran at all.
+  const interrupted = lines(output).some((l) => /Interrupted: \d+ errors? during collection/.test(l));
+  if (interrupted || (!ok && !parsed.counts.passed && !parsed.counts.failed && parsed.counts.errors && !parsed.failing.length)) {
     // Errors before any test ran (pytest's collection errors): the suite didn't run.
-    const line = stripAnsi(output).split('\n').find((l) => /^ERROR\b/.test(l))?.replace(/^ERROR\s+(?:-\s+)?/, '') ?? lastLine(output);
+    const line = lines(output).find((l) => /^ERROR\b/.test(l))?.replace(/^ERROR\s+(?:-\s+)?/, '') ?? lastLine(output);
     return { outcome: 'error', counts: parsed.counts, failing: [], complete: false, why: `it stopped before any test ran: ${line.length > 200 ? `${line.slice(0, 199)}…` : line}` };
   }
   if (ok && bad === 0) {
@@ -163,6 +250,8 @@ export function suiteOutcome(output: string, ok: boolean, extra: { timedOut?: bo
   }
   return { outcome: 'failed', counts: parsed.counts, failing: parsed.failing, complete: parsed.complete };
 }
+
+const lines = (text: string) => stripAnsi(text).split('\n');
 
 function lastLine(text: string): string {
   const l = stripAnsi(text).trim().split('\n').filter((x) => x.trim()).at(-1) ?? '(no output)';
@@ -182,6 +271,8 @@ export interface SuiteVerdict {
   known: string[];
 }
 
+const total = (c: SuiteCounts) => (c.passed ?? 0) + c.failed + c.errors + c.skipped;
+
 /** Compare a run with the baseline. A failing test counts as known only if the baseline named it failing. */
 export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): SuiteVerdict {
   if (run.outcome === 'passed') return { state: 'passed', newFailures: [], known: [] };
@@ -193,6 +284,9 @@ export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): Suit
   // More failures counted than were named as old ones: one of the others could be new, whatever
   // the parsed list says (a runner printing a test twice, or a name lost in cut-off output).
   if (!newFailures.length && run.counts && run.counts.failed + run.counts.errors > known.length) return { state: 'unknown', newFailures: [], known: [] };
+  // Fewer tests ran than on the starting commit: the runner stopped early, or tests went missing.
+  // Either way the ones that didn't run could hide a new failure.
+  if (!newFailures.length && run.counts?.passed != null && baseline.counts?.passed != null && total(run.counts) < total(baseline.counts)) return { state: 'unknown', newFailures: [], known: [] };
   return { state: newFailures.length ? 'new-failures' : 'known-failures', newFailures, known };
 }
 
@@ -564,6 +658,7 @@ export function evidenceBriefing(
   return [
     `${head}\n${byName(record.by)} ran \`${command}\` on commit ${short(record.commit)}, the exact code you are ${verb}, ${when}: ${countsText(record.counts)}${known}.`,
     'Orchez recorded that run itself, so you don’t need to run the whole suite again: spend your turn on the change. Run the new or changed tests, or a quick reproduction, if you have a doubt.',
+    ...(verdict.state === 'known-failures' ? ['Some test runners stop at the first failure (cargo, `pnpm -r`, a bail setting): if this one does, tests after the old failures never ran. Then run the tests your change touches.'] : []),
     'If you rely on this run, report "verified" as "executed" and say so in "how".',
   ].join('\n');
 }

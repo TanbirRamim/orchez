@@ -49,7 +49,7 @@ test('other runners: vitest, jest, node --test, cargo, go', () => {
   const cargo = parseTestOutput('test tests::a ... ok\ntest tests::b ... FAILED\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\ntest result: ok. 3 passed; 0 failed; 1 ignored; 0 measured')!;
   assert.deepEqual([cargo.counts.passed, cargo.counts.failed, cargo.counts.skipped, cargo.failing], [4, 1, 1, ['tests::b']]);
   const go = parseTestOutput('--- FAIL: TestAdd (0.00s)\nFAIL\nFAIL\texample.com/m\t0.01s')!;
-  assert.deepEqual(go.failing, ['TestAdd']);
+  assert.deepEqual(go.failing, ['example.com/m › TestAdd']);
   assert.equal(parseTestOutput('hello world'), null);
 });
 
@@ -213,6 +213,93 @@ test('more failures counted than named are never "only old failures"', () => {
   const before = rec({ by: 'orchez', outcome: 'failed', failing: ['t::old', 't::older'], counts: { passed: 8, failed: 2, errors: 0, skipped: 0 } });
   assert.equal(judgeSuite(run, before).state, 'unknown');
   assert.equal(judgeSuite({ ...run, counts: { passed: 8, failed: 2, errors: 0, skipped: 0 } }, before).state, 'known-failures');
+});
+
+// Real pytest 9 output: a test module that doesn't import interrupts the whole session.
+const PYTEST_COLLECT = `=========================== short test summary info ============================
+ERROR tests/test_b.py
+!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!
+=============================== 1 error in 0.06s ===============================`;
+
+test('a pytest collection error means no test ran, never a known failing test', () => {
+  const r = suiteOutcome(PYTEST_COLLECT, false);
+  assert.equal(r.outcome, 'error');
+  assert.deepEqual(r.failing, []);
+  assert.match(r.why!, /tests\/test_b\.py/);
+  // The same error on the starting commit and later: nothing to rely on, the final check runs.
+  const baseline = { ...rec({ by: 'orchez', tree: 'tree-base' }), ...r };
+  const later = { ...rec({}), ...suiteOutcome(PYTEST_COLLECT, false) };
+  assert.equal(judgeSuite(later, baseline).state, 'unknown');
+  assert.equal(reusableEvidence([later], 'tree-a', 'python -m pytest', baseline), null);
+  // Collection errors pytest was told to run past: the tests ran, but the module that didn't load
+  // is no test, so the failures can't be compared one by one.
+  const past = parseTestOutput(`FAILED tests/test_a.py::test_old - assert 0
+ERROR tests/test_b.py
+===================== 1 failed, 1 passed, 1 error in 0.01s =====================`)!;
+  assert.deepEqual(past.failing, ['tests/test_a.py::test_old']);
+  assert.equal(past.complete, false);
+});
+
+test('a pytest parametrized id keeps its whole parameter, " - " and all', () => {
+  const p = parseTestOutput(`FAILED tests/test_a.py::test_old - assert 0
+FAILED tests/test_a.py::test_x[a - b] - AssertionError: [1] == [2]
+FAILED tests/test_a.py::test_x[a - c] - AssertionError: [1] == [2]
+FAILED tests/test_a.py::TestK::test_y[x[0]-1]
+========================= 4 failed, 1 passed in 0.01s ==========================`)!;
+  assert.deepEqual(p.failing, ['tests/test_a.py::test_old', 'tests/test_a.py::test_x[a - b]', 'tests/test_a.py::test_x[a - c]', 'tests/test_a.py::TestK::test_y[x[0]-1]']);
+  assert.equal(p.complete, true);
+  const base1 = { ...rec({ by: 'orchez', tree: 'tree-base' }), ...suiteOutcome('FAILED tests/t.py::test_x[a - b] - assert 0\n==== 1 failed, 5 passed in 0.1s ====', false) };
+  const run1 = { ...rec({}), ...suiteOutcome('FAILED tests/t.py::test_x[a - c] - assert 0\n==== 1 failed, 5 passed in 0.1s ====', false) };
+  assert.equal(judgeSuite(run1, base1).state, 'new-failures');
+});
+
+test('jest names each failure by file with or without colour', () => {
+  const plain = parseTestOutput(runnerOutput('jest-plain'))!;
+  const colour = parseTestOutput(runnerOutput('jest-colour'))!;
+  assert.deepEqual(plain.failing.sort(), ['a.test.js › old one', 'a.test.js › sum › adds', 'b.test.js › old one']);
+  assert.deepEqual(colour.failing.sort(), plain.failing);
+  assert.equal(colour.complete, true);
+});
+
+test('go names each failure by package, and counts every failure line', () => {
+  const base1 = suiteOutcome('ok  \texample.com/a\t0.01s\n--- FAIL: TestParse (0.00s)\n    x_test.go:5: boom\nFAIL\nFAIL\texample.com/b\t0.01s\nFAIL\n', false);
+  assert.deepEqual(base1.failing, ['example.com/b › TestParse']);
+  const run1 = suiteOutcome('--- FAIL: TestParse (0.00s)\n    x_test.go:5: boom\nFAIL\nFAIL\texample.com/a\t0.01s\n--- FAIL: TestParse (0.00s)\n    x_test.go:5: boom\nFAIL\nFAIL\texample.com/b\t0.01s\nFAIL\n', false);
+  assert.deepEqual(run1.failing, ['example.com/a › TestParse', 'example.com/b › TestParse']);
+  assert.equal(run1.counts?.failed, 2);
+  const v = judgeSuite({ ...rec({ command: 'go test ./...' }), ...run1 }, { ...rec({ command: 'go test ./...', by: 'orchez', tree: 'tree-base' }), ...base1 });
+  assert.equal(v.state, 'new-failures');
+  assert.deepEqual(v.newFailures, ['example.com/a › TestParse']);
+  // A failure whose package line never came (cut-off output) can't be placed.
+  assert.equal(parseTestOutput('--- FAIL: TestParse (0.00s)\nFAIL\n')!.complete, false);
+});
+
+test('two test runners in one command: both are counted, and the failures are not compared one by one', () => {
+  const mixed = parseTestOutput('FAILED tests/t.py::test_old - assert 0\n==== 1 failed, 5 passed in 0.1s ====\n FAIL  src/a.test.ts > adds\n Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 9 passed (10)\n')!;
+  assert.deepEqual(mixed.counts, { passed: 14, failed: 2, errors: 0, skipped: 0 });
+  assert.deepEqual(mixed.failing, ['tests/t.py::test_old', 'src/a.test.ts > adds']);
+  assert.equal(mixed.complete, false);
+  const base1 = { ...rec({ by: 'orchez', tree: 'tree-base' }), ...suiteOutcome('FAILED tests/t.py::test_old - assert 0\n==== 1 failed, 5 passed in 0.1s ====\n\n Test Files  2 passed (2)\n      Tests  10 passed (10)\n', false) };
+  const run1 = { ...rec({}), ...suiteOutcome('FAILED tests/t.py::test_old - assert 0\n==== 1 failed, 5 passed in 0.1s ====\n FAIL  src/a.test.ts > adds\n Test Files  1 failed | 1 passed (2)\n      Tests  1 failed | 9 passed (10)\n', false) };
+  assert.equal(reusableEvidence([run1], 'tree-a', 'python -m pytest', base1), null);
+  // Several packages of the same runner (pnpm -r): every summary counts.
+  const two = parseTestOutput('      Tests  1 failed | 3 passed (4)\n FAIL  a.test.ts > x\n      Tests  2 passed (2)\n')!;
+  assert.deepEqual([two.counts.passed, two.counts.failed, two.complete], [5, 1, false]);
+  // Each runner alone is as before.
+  assert.equal(parseTestOutput(runnerOutput('vitest'))!.complete, true);
+  assert.equal(parseTestOutput(PYTEST)!.complete, true);
+});
+
+test('a runner that stopped at the first failure never stands for the whole suite', () => {
+  // pytest -x, jest --bail, cargo's fail-fast across test targets, pnpm -r stopping at a package.
+  assert.equal(parseTestOutput('FAILED tests/t.py::test_old - assert 0\n!!!!!!!!!! stopping after 1 failures !!!!!!!!!!\n==== 1 failed, 1 passed in 0.01s ====')!.complete, false);
+  assert.equal(parseTestOutput('FAIL ./a.test.js\n  ● old one\n\nTest Suites: 1 failed, 1 of 2 total\nTests:       1 failed, 1 passed, 2 total\n')!.complete, false);
+  assert.equal(parseTestOutput('test tests::old ... FAILED\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\nerror: test failed, to rerun pass `--lib`\n')!.complete, false);
+  assert.equal(parseTestOutput(' FAIL  src/a.test.ts > old\n      Tests  1 failed | 3 passed (4)\n ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL  pkg-a@1.0.0 test: `vitest run`\n')!.complete, false);
+  // Fewer tests ran than on the starting commit: something stopped early, or tests went missing.
+  const before = rec({ by: 'orchez', outcome: 'failed', failing: ['t::old'], counts: { passed: 9, failed: 1, errors: 0, skipped: 0 } });
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: ['t::old'], counts: { passed: 4, failed: 1, errors: 0, skipped: 0 } }), before).state, 'unknown');
+  assert.equal(judgeSuite(rec({ outcome: 'failed', failing: ['t::old'], counts: { passed: 9, failed: 1, errors: 0, skipped: 0 } }), before).state, 'known-failures');
 });
 
 test('the sandbox profile opens only this computer, by the address connected to, and closes Orchez ports by any spelling', () => {

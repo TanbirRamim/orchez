@@ -1,0 +1,48 @@
+[0m[7m[1m[31m FAIL [39m[22m[27m[0m [2m./[22m[1mb.test.js[22m
+[1m[31m  [1m● [22m[1mold one[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m1[39m
+    Received: [31m3[39m
+[2m[22m
+[2m    [0m[31m[1m>[22m[2m[39m[90m 1 |[39m test([32m'old one'[39m[33m,[39m () [33m=>[39m expect([35m3[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m[22m
+[2m     [90m   |[39m                                         [31m[1m^[22m[2m[39m[22m
+[2m     [90m 2 |[39m[0m[22m
+[2m[22m
+[2m      [2mat Object.<anonymous> ([22m[2m[0m[36mb.test.js[39m[0m[2m:1:41)[22m[2m[22m
+
+[0m[7m[1m[31m FAIL [39m[22m[27m[0m [2m./[22m[1ma.test.js[22m
+[1m[31m  [1m● [22m[1msum › adds[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m2[39m
+    Received: [31m1[39m
+[2m[22m
+[2m    [0m[31m[1m>[22m[2m[39m[90m 1 |[39m describe([32m'sum'[39m[33m,[39m () [33m=>[39m { test([32m'adds'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m2[39m))[33m;[39m test([32m'ok'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m })[33m;[39m[22m
+[2m     [90m   |[39m                                                      [31m[1m^[22m[2m[39m[22m
+[2m     [90m 2 |[39m test([32m'old one'[39m[33m,[39m () [33m=>[39m expect([35m2[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m[22m
+[2m     [90m 3 |[39m[0m[22m
+[2m[22m
+[2m      [2mat Object.toBe ([22m[2m[0m[36ma.test.js[39m[0m[2m:1:54)[22m[2m[22m
+
+[1m[31m  [1m● [22m[1mold one[39m[22m
+
+    [2mexpect([22m[31mreceived[39m[2m).[22mtoBe[2m([22m[32mexpected[39m[2m) // Object.is equality[22m
+
+    Expected: [32m1[39m
+    Received: [31m2[39m
+[2m[22m
+[2m    [0m [90m 1 |[39m describe([32m'sum'[39m[33m,[39m () [33m=>[39m { test([32m'adds'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m2[39m))[33m;[39m test([32m'ok'[39m[33m,[39m () [33m=>[39m expect([35m1[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m })[33m;[39m[22m
+[2m    [31m[1m>[22m[2m[39m[90m 2 |[39m test([32m'old one'[39m[33m,[39m () [33m=>[39m expect([35m2[39m)[33m.[39mtoBe([35m1[39m))[33m;[39m[22m
+[2m     [90m   |[39m                                 [31m[1m^[22m[2m[39m[22m
+[2m     [90m 3 |[39m[0m[22m
+[2m[22m
+[2m      [2mat Object.toBe ([22m[2m[0m[36ma.test.js[39m[0m[2m:2:33)[22m[2m[22m
+
+[1mTest Suites: [22m[1m[31m2 failed[39m[22m, 2 total
+[1mTests:       [22m[1m[31m3 failed[39m[22m, [1m[32m1 passed[39m[22m, 4 total
+[1mSnapshots:   [22m0 total
+[1mTime:[22m        0.598 s
+[2mRan all test suites[22m[2m.[22m
