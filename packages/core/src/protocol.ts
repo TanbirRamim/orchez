@@ -463,7 +463,7 @@ export function noteLevel(v: unknown): NoteLevel {
  * Words that say the change broke or still misses something. An "info" concern with one of
  * these is read as worth a look: a real problem is never folded away by its own label.
  */
-const SERIOUS = /\b(regress\w*|breaks?|broke|broken|raises?|NameError|TypeError|AttributeError|ImportError|Traceback|crash\w*|hangs?|data loss|still fails?|no longer|not met|wrong|incorrect)\b/i;
+const SERIOUS = /\b(regress\w*|breaks?|broke|broken|rais(?:es?|ing)|[A-Z]\w*Error|Traceback|crash\w*|hangs?|data loss|fail\w*|no longer|not met|wrong|incorrect|does(?:n't| not) work|not (?:shown|handled|supported)|new (?:\w+ )?(?:errors?|warnings?|failures?)|(?:label|row|section|output|value|text|entry|field)s? (?:is|are) missing)\b/i;
 
 /** Concerns as strings (worth a look) or as `{text, level}`. */
 export function parseConcerns(v: unknown): Concern[] {

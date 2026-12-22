@@ -14,6 +14,9 @@ test('suggestedApproach finds the Q4 issue’s proposal and nothing in Q1 or Q2'
   assert.equal(suggestedApproach(Q2), null);
   assert.match(suggestedApproach('The crash. I suggest wrapping the call in a try block.')!, /^I suggest wrapping the call in a try block\.$/);
   assert.equal(suggestedApproach('Clicking save does nothing.'), null);
+  // How to see the bug is not how to fix it (review finding).
+  assert.equal(suggestedApproach('The crash can be reproduced by adding --verbose.'), null);
+  assert.equal(suggestedApproach('I hit this by using pandas 2.2.'), null);
 });
 
 test('approach briefings: makers weigh alternatives and record a probe; reviews see the record and probe side effects', () => {
@@ -27,7 +30,7 @@ test('approach briefings: makers weigh alternatives and record a probe; reviews 
   const review = approachBriefing(s, 'review', record);
   assert.match(review, /The maker picked: a bound TypeVar for Progress\.__enter__ \(over: Self under TYPE_CHECKING\)\./);
   assert.match(review, /It probed: get_type_hints/);
-  assert.match(review, /a regression even when the job suggested that approach\. Ask for changes, naming a better option; don't approve it with a concern\./);
+  assert.match(review, /a regression even when the job suggested that approach\. If you find one, ask for changes, naming a better option; don't approve it with a concern\./);
   assert.match(approachBriefing(s, 'review', null), /The maker did not record how it weighed this approach/);
   assert.match(approachBriefing(s, 'check', null), /report it as a blocking concern and add a task/);
 });

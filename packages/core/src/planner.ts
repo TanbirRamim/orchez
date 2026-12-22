@@ -70,7 +70,7 @@ The team works in the person's existing project, not an empty folder. This is wh
 ${opts.project.trim()}
 </project>
 
-${opts.reads ? 'You can open the project\'s files yourself (Read, Grep, Glob): your folder is a copy of it at its starting commit. Read what the plan and the acceptance criteria need, above all the code of anything the job asks to match; don\'t explore beyond that, and change nothing.\n\n' : ''}In this project:
+${opts.reads ? 'You can open the project\'s files yourself (Read, Grep, Glob): your folder is a copy of it at its starting commit. Read what the plan and the acceptance criteria need, above all the code of anything the job asks to match; don\'t explore beyond that, and change nothing. You have at most ' + PLANNER_READ_STEPS + ' tool steps: stop reading well before that, and end with the JSON answer alone.\n\n' : ''}In this project:
 - Plan changes to the code that is there. Name the real files and folders from the overview in task descriptions when you can tell which ones; otherwise say what to look for.
 - Every change in behaviour comes with a test next to the project's existing tests. Don't plan setup, install or "explore the code" tasks: the project is set up, and reading code is part of every task.
 - Keep the change as small as the job allows. The person reviews it as one branch before merging it.
@@ -98,6 +98,7 @@ Guidelines:
   - Write a parity criterion in the reference's direction: take over every case the reference covers, don't narrow it to the job's example. If the reference shows a label even when another value is missing, the criterion says the new thing does too ("with or without help"), not only "with help".
   - When the job shows several cases, examples or shapes, write one criterion per case, and one for the variants an obvious fix would miss (other names, settings or orderings that lead to the same place).
   - Add what must keep working unchanged, and the docs or text that must stay true after the change.
+  - Say what the result must do, not how to build it. When the job suggests a way to do it ("by moving the imports into X"), don't copy that way into a criterion: the team weighs it against others. Write what it is for (what must load, run or stay true) instead.
   - Before you answer, check each criterion: could a person or a test try it with its "check" and see it pass or fail? Does each "reference" say what the code does today${opts.reads ? ' (you read it)' : ' (you can only see the overview, so end it with "(not read: the maker confirms it first)")'}, not what you expect? Does any criterion cover fewer cases than its reference? Fix what fails before you answer.
 ${opts.abilities ? `\n${plannerAbilities(opts.abilities, { project: !!opts.project })}\n` : ''}
 Return exactly this JSON shape:
@@ -175,6 +176,18 @@ export function normalizePlan(raw: unknown, goal: string): { plan: TeamPlan; war
     const title = String(t.title ?? '').trim();
     if (!title) return;
     let assignee = resolve(t.assignee);
+    const named = String(t.assignee ?? '').trim();
+    const isCheck = t.check === true || t.check === 'true';
+    // A check for an agent the plan named but never defined, when everyone defined builds: give
+    // the check to that agent rather than to a maker, who would check its own work (S0b-Q4-r1).
+    if (!assignee && isCheck && named && named !== 'null' && agents.length < 8 && agents.every((a) => tasks.some((x) => x.assignee === a.id && !x.check))) {
+      const name = named.replace(/[-_]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+      const id = slugify(named);
+      agents.push({ id, name, role: 'Checks the finished work against the job.', why: 'Nobody checks their own work.', responsibilities: ['Check the whole result against the job and its acceptance criteria.'], rules: ['Fix only small, obvious things; send the rest back to the owner.'], handoffs: [], reviewCriteria: ['Every acceptance criterion was tried, with evidence.'] });
+      idMap.set(named.toLowerCase(), id);
+      assignee = id;
+      warnings.push(`Task "${title}" was for ${name}, who wasn't on the team; added ${name} so the maker doesn't check its own work.`);
+    }
     if (!assignee) {
       assignee = agents[i % agents.length].id;
       warnings.push(`Task "${title}" had no valid owner; gave it to ${assignee}.`);
@@ -254,7 +267,7 @@ function plannedCriterion(v: unknown): PlannedCriterion | null {
 }
 
 /** "Like X", "the same way as X", "as for X": the job asks to match something that exists. */
-const PARITY = /\b(?:the same (?:way|as)|just like|similar(?:ly)? to|consistent(?:ly)? with|in line with|parity with|mirror(?:s|ing)? (?:the|how|what)|(?:as|like) (?:it )?(?:is done|works|does) (?:for|with|in)|like (?:the |an? |its |other |existing )?[\w`'.-]+ (?:does|do|has|have|already)\b)/i;
+const PARITY = /\b(?:the same way (?:as|that)|in the same way|just like|parity with|mirror(?:s|ing)? (?:the|how|what)|(?:as|like) (?:it )?(?:is done|works|does) (?:for|with|in)|like (?!to\b)(?:the |an? |its |other |existing )?[\w`'.-]+ (?:does|do|has|have|already)\b)/i;
 
 /** The job's own words that ask for parity, or null. */
 export function parityWording(goal: string): string | null {
@@ -283,7 +296,7 @@ export function lintCriteria(goal: string, criteria: PlannedCriterion[]): string
   criteria.forEach((c, i) => {
     const id = `A${i + 1}`;
     if (!c.check) out.push(`${id} has no "check": say how to try it and what it must show.`);
-    else if (c.reference && !/\b(both|compar|same|side by side|match|against|identical|as the|like the|versus|vs\.?)\b/i.test(c.check)) {
+    else if (c.reference && !/\b(both|compar\w*|same|side by side|match\w*|against|identical|as the|like the|versus|vs)\b/i.test(c.check)) {
       out.push(`${id} names a reference, but its "check" doesn't compare the new behaviour with the reference's.`);
     }
     // The Q1 miss: the reference covers a case "even without X", the criterion only "with X".
@@ -348,6 +361,8 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
         signal: opts.signal,
       });
     } catch (err) {
+      // The retry for sharper criteria failed: the first plan is still a usable plan.
+      if (first && !opts.signal?.aborted) return keepFirst(first, usage);
       // A first answer that wasn't usable still cost something: the caller can count it.
       if (usage && err instanceof Error) Object.assign(err, { planUsage: usage });
       throw err;
@@ -371,16 +386,22 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
       prompt = `${base}\n\nYour previous answer:\n${JSON.stringify(plan).slice(0, 12_000)}\n\nIts acceptance criteria need another pass:\n${findings.map((f) => `- ${f}`).join('\n')}\nFix them${reads ? ' (open the code where a reference needs it)' : ''} and reply with the whole JSON object again.`;
       continue;
     }
+    // A retry that came back worse (more findings, or its criteria gone) doesn't replace the first plan.
+    if (first && (findings.length > first.findings.length || (!plan.acceptance?.length && first.plan.acceptance?.length))) return keepFirst(first, usage);
     for (const f of findings) warnings.push(`Acceptance criteria: ${f}`);
     return { plan, warnings, fallback: false, usage };
   }
-  if (first) return { plan: first.plan, warnings: [...first.warnings, ...first.findings.map((f) => `Acceptance criteria: ${f}`)], fallback: false, usage };
+  if (first) return keepFirst(first, usage);
   return {
     plan: fallbackPlan(goal),
     warnings: [`The planner's answer could not be read (${lastError}), so a simple two-person team was used. Edit it as you like.`],
     fallback: true,
     usage,
   };
+}
+
+function keepFirst(first: { plan: TeamPlan; warnings: string[]; findings: string[] }, usage: ProviderUsage | null): PlanResult {
+  return { plan: first.plan, warnings: [...first.warnings, ...first.findings.map((f) => `Acceptance criteria: ${f}`)], fallback: false, usage };
 }
 
 /** Tool steps a planner that reads the code may take: enough to find and read a few files. */

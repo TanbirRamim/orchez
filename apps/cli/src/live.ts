@@ -297,7 +297,12 @@ export async function followLog(ctx: Ctx, runId: string, opts: { verbose: boolea
   };
   drain();
   const run0 = store.getRun(runId)!;
-  if (!opts.follow || ENDED.has(run0.status)) return 0;
+  if (!opts.follow || ENDED.has(run0.status)) {
+    // `log --verbose` of a finished run ends with its summary, info notes included: the summary
+    // folds them away and points here.
+    if (opts.verbose && !opts.json && run0.status === 'done') printSummary(ctx, run0, { elapsedMs: null, verbose: true });
+    return 0;
+  }
   if (!opts.json) status.start();
   const code = await new Promise<number>((resolve) => {
     const tick = setInterval(() => {

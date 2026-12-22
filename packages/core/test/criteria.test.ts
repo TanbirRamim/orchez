@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ClaudeCliProvider, PLANNER_READ_STEPS, acceptanceBriefing, lintCriteria, normalizePlan, parityWording, planTeam } from '../src/index.ts';
@@ -16,8 +17,9 @@ test('parity wording: the Q1 issue asks to match options; Q2 and Q4 do not', () 
   assert.equal(parityWording(Q2), null);
   assert.equal(parityWording(Q4), null);
   assert.match(parityWording('Make `--name` work just like `--title` does.')!, /just like/);
-  // "Unlike" is not "like".
+  // "Unlike" is not "like", and wishes, versions and issue numbers aren't parity (review findings).
   assert.equal(parityWording('Unlike regular parameters it is added automatically.'), null);
+  for (const goal of ['I would like to have a --json flag.', 'It should behave the same as before the upgrade.', 'An error similar to #1234 shows up.', 'Keep it consistent with the docs.']) assert.equal(parityWording(goal), null, goal);
 });
 
 test('criteria are objects with a reference and a check; plain strings still work', () => {
@@ -78,6 +80,8 @@ test('the criteria self-check catches what the Q1 runs got wrong', () => {
   ]);
   // No criteria at all is not sent back (planners without them, the demo).
   assert.deepEqual(lintCriteria(Q1, []), []);
+  // "compare" alone is a comparison (review finding: `compar\b` never matched it).
+  assert.deepEqual(lintCriteria('x', [{ text: 'Same dedent', reference: 'Option dedents help (Option.__init__)', check: 'declare an option and an argument with indented help and compare the output' }]), []);
 });
 
 test('a planner that can read opens the project read-only, and its prompt asks for references read from the code', async () => {
@@ -92,10 +96,13 @@ test('a planner that can read opens the project read-only, and its prompt asks f
     assert.equal(req.cwd, dir);
     assert.equal(req.maxSteps, PLANNER_READ_STEPS);
     assert.match(req.prompt, /You can open the project's files yourself \(Read, Grep, Glob\)/);
+    assert.match(req.prompt, new RegExp(`You have at most ${PLANNER_READ_STEPS} tool steps: stop reading well before that, and end with the JSON answer alone`));
     assert.match(req.prompt, /Give each of these a "reference": what the reference does today in exactly that case, and where \(file and function\)/);
     assert.match(req.prompt, /runs both side by side and compares what they show/);
     assert.match(req.prompt, /Write a parity criterion in the reference's direction/);
     assert.match(req.prompt, /Does each "reference" say what the code does today \(you read it\)/);
+    // S0b-Q4-r1 wrote the issue's suggestion ("only inside type-checking blocks") into a criterion.
+    assert.match(req.prompt, /Say what the result must do, not how to build it\. When the job suggests a way to do it .*don't copy that way into a criterion/);
     assert.deepEqual(res.plan.acceptance, GOOD_CRITERIA);
     assert.deepEqual(res.warnings.filter((w) => w.startsWith('Acceptance criteria')), []);
 
@@ -133,6 +140,24 @@ test('failure paths: criteria still weak after the retry are kept with warnings;
   assert.equal(weak.fallback, false);
   assert.deepEqual(weak.plan.acceptance, S0_CRITERIA.map((text) => ({ text })));
   assert.ok(weak.warnings.some((w) => w.startsWith('Acceptance criteria: The job asks for parity')));
+
+  // A provider error on the retry keeps the first plan too, instead of failing the run.
+  const erring = new PlannerScript([planWith(S0_CRITERIA)]);
+  const run = erring.run.bind(erring);
+  erring.run = async (req) => {
+    if (erring.requests.length === 1) {
+      erring.requests.push(req);
+      throw new Error('Claude Code reported an error: overloaded');
+    }
+    return run(req);
+  };
+  const survived = await planTeam(erring, Q1, { project: 'click' });
+  assert.equal(survived.fallback, false);
+  assert.equal(survived.plan.title, 'Help for arguments');
+  assert.ok(survived.warnings.some((w) => w.startsWith('Acceptance criteria: The job asks for parity')));
+  // A retry that comes back worse (its criteria gone) doesn't replace the first plan.
+  const worse = await planTeam(new PlannerScript([planWith(S0_CRITERIA), planWith([])]), Q1, { project: 'click' });
+  assert.deepEqual(worse.plan.acceptance, S0_CRITERIA.map((text) => ({ text })));
 
   const garbled = new PlannerScript([planWith(S0_CRITERIA), 'Sorry, here is my thinking but no JSON']);
   const kept = await planTeam(garbled, Q1, { project: 'click' });
@@ -172,3 +197,40 @@ test('briefings show each reference and check; makers confirm the reference in t
   assert.doesNotMatch(plain, /Reference today|side by side/);
 });
 
+
+test('a read-only planner\'s answer is its final reply, not its narration (review finding)', async () => {
+  const fake = fileURLToPath(new URL('./fixtures/fake-claude.mjs', import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), 'oz-narrate-'));
+  process.env.FAKE_CLAUDE_MODE = 'narrate';
+  try {
+    const p = new ClaudeCliProvider(fake, 30_000, () => false);
+    const read = await p.run({ system: 's', prompt: 'p', readOnly: true, cwd: dir, maxSteps: 30 });
+    assert.equal(read.text, '{"title": "Final plan"}');
+    // A work turn keeps every text block, as before (its report may come before a last remark).
+    const work = await p.run({ system: 's', prompt: 'p', cwd: dir });
+    assert.match(work.text, /^Looking at/);
+  } finally {
+    delete process.env.FAKE_CLAUDE_MODE;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a final check given to an agent the plan never defined gets that agent, not the maker’s own eyes (S0b-Q4-r1)', () => {
+  // What the S0b-Q4-r1 planner returned: one builder, and a final check for a "checker" it didn't define.
+  const { plan, warnings } = normalizePlan(
+    {
+      agents: [{ id: 'builder', name: 'Builder', role: 'Removes the dependency.' }],
+      tasks: [
+        { title: 'Remove the runtime dependency', assignee: 'builder' },
+        { title: 'Check the whole result', assignee: 'checker', check: true, dependsOn: [1] },
+      ],
+    },
+    'goal',
+  );
+  assert.deepEqual(plan.agents.map((a) => a.id), ['builder', 'checker']);
+  assert.equal(plan.tasks[1].assignee, 'checker');
+  assert.ok(warnings.some((w) => /added Checker/.test(w)), warnings.join('\n'));
+  // A plain work task with an unknown owner still goes to a teammate, as before.
+  const work = normalizePlan({ agents: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], tasks: [{ title: 'Build', assignee: 'nobody' }] }, 'goal');
+  assert.deepEqual(work.plan.agents.map((a) => a.id), ['a', 'b']);
+});

@@ -28,6 +28,12 @@ test('parseConcerns: plain strings are worth a look; levels are read leniently; 
       { text: 'Something odd.', level: 'worth-a-look' },
     ],
   );
+  // Real failures in other words are not folded away either (review findings); context stays info.
+  const said = (text: string, level = 'info') => parseConcerns([{ text, level }])[0].level;
+  for (const text of ['The new tests fail on Python 3.8.', 'KeyError on empty input.', 'The label is missing without help.', 'Edge case X does not work.', 'mypy reports 3 new errors.', 'ValueError when count is 0.']) {
+    assert.equal(said(text, 'low'), 'worth-a-look', text);
+  }
+  for (const text of ['mypy has one error outside the change.', 'Sphinx is not installed, so the docs were not built.', 'pytest prints a deprecation warning on 3.14.']) assert.equal(said(text), 'info', text);
 });
 
 test('a run whose only notes are info is green, with them folded away; worth-a-look and blocking ones make it amber', async () => {

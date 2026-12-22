@@ -43,6 +43,8 @@ export function suggestedApproach(goal: string): string | null {
     const ends = ['.\n', '. ', '\n\n'].map((c) => goal.indexOf(c, at + m[0].length)).filter((i) => i >= 0);
     const end = ends.length ? Math.min(...ends) + 1 : goal.length;
     const text = goal.slice(start, end).replace(/\s+/g, ' ').trim();
+    // "It can be reproduced by adding --verbose" says how to see the bug, not how to fix it.
+    if (/\b(reproduc\w*|hit this|triggers?|triggered|happens|occurs|to see (?:it|the))\b/i.test(text)) continue;
     // "Becomes:" alone says nothing: quote what comes before it instead.
     if (text.length < 12) continue;
     return text.length > 300 ? `${text.slice(0, 299)}…` : text;
@@ -77,7 +79,7 @@ export function approachBriefing(suggestion: string, role: 'make' | 'review' | '
     lines.push('The maker did not record how it weighed this approach against others.');
   }
   lines.push(
-    `Probe the chosen approach's side effects yourself: ${PITFALLS}. Something that worked before and doesn't now is a regression even when the job suggested that approach. ${role === 'review' ? 'Ask for changes, naming a better option; don\'t approve it with a concern.' : 'Fix it if that is small; otherwise report it as a blocking concern and add a task for its owner.'}`,
+    `Probe the chosen approach's side effects yourself: ${PITFALLS}. Something that worked before and doesn't now is a regression even when the job suggested that approach. If you find one, ${role === 'review' ? 'ask for changes, naming a better option; don\'t approve it with a concern.' : 'fix it if that is small; otherwise report it as a blocking concern and add a task for its owner.'}`,
   );
   return lines.join('\n');
 }

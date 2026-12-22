@@ -278,7 +278,8 @@ export class ClaudeCliProvider implements Provider {
     }
     if (subtype === 'error_max_turns') emit({ kind: 'status', summary: 'Hit the step limit for this turn' });
     const final = typeof res.result === 'string' ? res.result : '';
-    const text = final.includes('<report>') ? final : texts.join('\n\n') || final;
+    // A planner that read code narrated along the way: its answer is the final reply, not the narration.
+    const text = final.includes('<report>') || (req.readOnly && !req.textOnly && final.trim()) ? final : texts.join('\n\n') || final;
     return {
       text,
       commandsRun: commands,

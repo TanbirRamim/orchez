@@ -55,6 +55,15 @@ if (process.env.FAKE_CLAUDE_MODE === 'error') {
   out({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached' });
   process.exit(1);
 }
+if (process.env.FAKE_CLAUDE_MODE === 'narrate') {
+  // A planner that reads code: it narrates (with braces and a code fence) before its final JSON.
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: 'Looking at `Option.get_help_record` {see below}:\n```python\nif self.deprecated: {}\n```' }] } });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: join(process.cwd(), 'core.py') } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'r1', content: 'def f(): ...' }] } });
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: '{"title": "Final plan"}' }] } });
+  out({ type: 'result', subtype: 'success', is_error: false, result: '{"title": "Final plan"}', usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 3 });
+  process.exit(0);
+}
 if (process.env.FAKE_CLAUDE_MODE === 'suite') {
   // A turn that edits, runs the tests (one failing run, then a passing one), then only looks.
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'e1', name: 'Edit', input: { file_path: join(process.cwd(), 'a.py') } }] } });

@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setup } from '../../../packages/core/test/helpers.ts';
-import { printSummary } from '../src/live.ts';
+import { followLog, printSummary } from '../src/live.ts';
 import { createUi, type OutStream } from '../src/ui.ts';
 
 class Sink implements OutStream {
@@ -135,6 +135,13 @@ test('info notes are folded into one line (shown with --verbose); blocking ones 
     assert.match(quiet, new RegExp(`○ 2 notes for information, folded away: \`orchez log ${run.id} --verbose\` shows them`));
     const loud = summary(true);
     assert.match(loud, /For information\n {2}○ T1 {2}I did not build the docs \(no Sphinx here\)\. · .+, while approving\n {2}○ T1 {2}mypy has one error outside the change\./);
+    // The command the hint names shows them: `log --verbose` of a finished run ends with the summary.
+    const logged = new Sink();
+    await followLog({ ui: createUi({ stdout: logged, stderr: new Sink(), env: {} }), engine: t.engine }, run.id, { verbose: true, json: false, follow: false });
+    assert.match(logged.data, /For information\n {2}○ T1 {2}I did not build the docs/);
+    const plain = new Sink();
+    await followLog({ ui: createUi({ stdout: plain, stderr: new Sink(), env: {} }), engine: t.engine }, run.id, { verbose: false, json: false, follow: false });
+    assert.doesNotMatch(plain.data, /For information|notes for information/, 'a plain log is just the feed, as before');
 
     // A blocking concern is amber, listed first, and says it blocks.
     t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: [...concerns, { text: 'An edge case still fails.', level: 'worth-a-look' }, { text: 'The label is missing without help.', level: 'blocking' }] }, { agentId: reviewer, taskId: 'T1' });
