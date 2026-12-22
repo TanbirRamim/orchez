@@ -70,8 +70,9 @@ struct AppState {
     log: Arc<Log>,
     summary: Mutex<Summary>,
     tray: Mutex<Option<(TrayIcon<Wry>, MenuItem<Wry>)>>,
-    /// The page the main window shows: the app's own page until the engine is ready.
-    on_daemon_page: Mutex<bool>,
+    /// The daemon's port while the main window shows its page; None on the app's own page
+    /// (until the engine is ready). Kept through a restart, so Reload still works then.
+    daemon_page: Mutex<Option<u16>>,
     quitting: Mutex<bool>,
 }
 
@@ -124,8 +125,9 @@ fn emit_phase(app: &AppHandle) {
 fn open_daemon_page(app: &AppHandle) {
     if let Phase::Ready { port, .. } = state(app).engine.phase() {
         if let Some(w) = main_window(app) {
+            // First: the navigation check lets only this port into the window.
+            *state(app).daemon_page.lock().unwrap() = Some(port);
             let _ = w.navigate(daemon_url(port));
-            *state(app).on_daemon_page.lock().unwrap() = true;
         }
     }
 }
@@ -182,11 +184,10 @@ fn after_start(app: &AppHandle, phase: Phase) {
         }
         Phase::Failed { .. } => {
             // Back to the app's own page, which explains what happened and offers a retry.
-            if *state(app).on_daemon_page.lock().unwrap() {
+            if state(app).daemon_page.lock().unwrap().take().is_some() {
                 if let Some(w) = main_window(app) {
                     let _ = w.navigate(local_url("index.html"));
                 }
-                *state(app).on_daemon_page.lock().unwrap() = false;
             }
         }
         Phase::Starting => {}
@@ -281,7 +282,7 @@ fn poll_loop(app: AppHandle) {
                 if let Some(w) = main_window(&app) {
                     let _ = w.navigate(local_url("index.html"));
                 }
-                *st.on_daemon_page.lock().unwrap() = false;
+                *st.daemon_page.lock().unwrap() = None;
             }
             continue;
         }
@@ -544,7 +545,7 @@ fn after_key_change(app: &AppHandle) -> KeyChange {
         let a = app.clone();
         std::thread::spawn(move || {
             restart_engine_blocking(&a);
-            if *state(&a).on_daemon_page.lock().unwrap() {
+            if state(&a).daemon_page.lock().unwrap().is_some() {
                 open_daemon_page(&a);
             }
         });
@@ -641,7 +642,7 @@ fn open_settings_page(app: &AppHandle, page: &str) {
 
 fn new_job(app: &AppHandle) {
     show_main(app);
-    if *state(app).on_daemon_page.lock().unwrap() {
+    if state(app).daemon_page.lock().unwrap().is_some() {
         if let Some(w) = main_window(app) {
             let _ = w.eval("location.hash = '#/new'");
         }
@@ -817,6 +818,15 @@ fn navigation(url: &Url, app: &Url, daemon_port: Option<u16>) -> Nav {
     }
 }
 
+/// The daemon port that may load in the main window: the one its page came from, so Reload
+/// keeps working while the engine restarts; else the ready engine's.
+fn window_daemon_port(daemon_page: Option<u16>, phase: &Phase) -> Option<u16> {
+    match phase {
+        Phase::Ready { port, .. } => daemon_page.or(Some(*port)),
+        _ => daemon_page,
+    }
+}
+
 fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let opener = app.clone();
     let nav = app.clone();
@@ -827,10 +837,9 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .min_inner_size(960.0, 600.0)
         .visible(false)
         .on_navigation(move |url| {
-            let port = match state(&nav).engine.phase() {
-                Phase::Ready { port, .. } => Some(port),
-                _ => None,
-            };
+            let st = state(&nav);
+            let page = *st.daemon_page.lock().unwrap();
+            let port = window_daemon_port(page, &st.engine.phase());
             match navigation(url, &local_url(""), port) {
                 Nav::Stay => true,
                 Nav::Browser => {
@@ -920,7 +929,7 @@ pub fn run() {
                 log: Arc::new(Log::new(log_dir)),
                 summary: Mutex::new(Summary::default()),
                 tray: Mutex::new(None),
-                on_daemon_page: Mutex::new(false),
+                daemon_page: Mutex::new(None),
                 quitting: Mutex::new(false),
             });
             log(&handle, &format!("start: Orchez {} ({} {})", handle.package_info().version, std::env::consts::OS, std::env::consts::ARCH));
@@ -1008,6 +1017,15 @@ mod tests {
         assert_eq!(navigation(&u("tauri://localhost/index.html"), &win, Some(4317)), Nav::Block);
         assert_eq!(navigation(&u("tauri://localhost:9000/"), &mac, Some(4317)), Nav::Block);
         assert_eq!(navigation(&u("tauri://evil/"), &mac, Some(4317)), Nav::Block);
+    }
+
+    #[test]
+    fn the_page_in_the_window_still_reloads_while_the_engine_restarts() {
+        let ready = |port| Phase::Ready { port, owned: true, version: "0".into(), note: None, ms: 1 };
+        assert_eq!(window_daemon_port(Some(4317), &Phase::Starting), Some(4317), "Reload during a key or crash restart stays in the window");
+        assert_eq!(window_daemon_port(Some(4317), &Phase::Failed { message: "x".into() }), Some(4317));
+        assert_eq!(window_daemon_port(None, &ready(4318)), Some(4318), "the first-run page may open the daemon's");
+        assert_eq!(window_daemon_port(None, &Phase::Starting), None);
     }
 
     #[test]
