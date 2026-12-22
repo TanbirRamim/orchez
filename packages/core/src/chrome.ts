@@ -69,6 +69,25 @@ function webSocketTransport(ws: WebSocket): CdpTransport {
   };
 }
 
+/**
+ * Splits a stream of text into the messages between NULs. Only each new chunk is searched, and a
+ * message's pieces are joined once, so a large message (a screenshot) costs its size, not its square.
+ */
+export function nulFramer(onMessage: (message: string) => void): (chunk: string) => void {
+  let pieces: string[] = [];
+  return (chunk) => {
+    let start = 0;
+    for (let i = chunk.indexOf('\0'); i >= 0; i = chunk.indexOf('\0', start)) {
+      pieces.push(chunk.slice(start, i));
+      const m = pieces.join('');
+      pieces = [];
+      if (m) onMessage(m);
+      start = i + 1;
+    }
+    if (start < chunk.length) pieces.push(chunk.slice(start));
+  };
+}
+
 /** `--remote-debugging-pipe`: Chrome reads messages on its fd 3 and writes on fd 4, each ended by a NUL. */
 function pipeTransport(toChrome: Writable, fromChrome: Readable): CdpTransport {
   const closers: (() => void)[] = [];
@@ -88,15 +107,8 @@ function pipeTransport(toChrome: Writable, fromChrome: Readable): CdpTransport {
       if (!closed) toChrome.write(`${m}\0`);
     },
     onMessage: (fn) => {
-      let buf = '';
-      fromChrome.on('data', (chunk: string) => {
-        buf += chunk;
-        for (let i = buf.indexOf('\0'); i >= 0; i = buf.indexOf('\0')) {
-          const m = buf.slice(0, i);
-          buf = buf.slice(i + 1);
-          if (m) fn(m);
-        }
-      });
+      const push = nulFramer(fn);
+      fromChrome.on('data', push);
     },
     onClose: (fn) => closers.push(fn),
     close: () => {

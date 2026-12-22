@@ -173,3 +173,20 @@ test('on Windows, while Orchez drives a Chrome its DevTools port is known', { sk
   }
   assert.deepEqual(devToolsPorts(), before);
 });
+
+test('messages from Chrome over the pipe are split at each NUL, and a large one costs its size, not its square', async () => {
+  const { nulFramer } = await import('../src/chrome.ts');
+  const got: string[] = [];
+  const push = nulFramer((m) => got.push(m));
+  for (const c of ['{"id":1}\0{"i', 'd":2}', '\0', '\0{"id":3}\0{"id"', ':4}\0']) push(c);
+  assert.deepEqual(got, ['{"id":1}', '{"id":2}', '{"id":3}', '{"id":4}']);
+  // 64 MB in 64 KB chunks: about 6 s when each chunk rescans what came before, well under one now.
+  const chunk = 'x'.repeat(64 * 1024);
+  let size = 0;
+  const big = nulFramer((m) => (size = m.length));
+  const started = Date.now();
+  for (let i = 0; i < 1024; i++) big(chunk);
+  big('\0');
+  assert.equal(size, 64 * 1024 * 1024);
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});
