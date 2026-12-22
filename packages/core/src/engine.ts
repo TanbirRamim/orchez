@@ -323,7 +323,7 @@ export class Engine {
       if (current.ac.signal.aborted) {
         void current.done.then(() => {
           const now = this.store.getRun(runId);
-          if (now && (now.status === 'running' || now.status === 'planning') && !this.shuttingDown) this.startBaseline(runId);
+          if (now && (now.status === 'running' || now.status === 'planning') && !this.shuttingDown && this.store.ownsRun(runId, this.ownerId)) this.startBaseline(runId);
         });
       }
       return;
@@ -994,6 +994,8 @@ export class Engine {
     const loseRun = () => {
       lost = true;
       for (const ac of controllers.values()) ac.abort();
+      // The new owner runs its own baseline; this one would only add a late record after it.
+      this.stopBaseline(runId);
       this.wake(runId);
     };
     const hb = setInterval(() => {

@@ -823,6 +823,35 @@ test('a baseline cut short by a stop says so, and runs again when the run goes o
   }
 });
 
+test('an Orchez that loses the run to another stops its baseline, and doesn’t start it again', async () => {
+  const runner = new StuckRunner();
+  let taken!: () => void;
+  const takenOver = new Promise<void>((r) => (taken = r));
+  // The first turn ends once another Orchez has taken the run (after a laptop sleep, say).
+  const held: Turn = async (req) => {
+    await takenOver;
+    return fixTurn()(req);
+  };
+  const t = await setupLean(new Scripted({ fix: [held], review: [] }), runner);
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    const loop = t.engine.start(run.id);
+    await until(() => runner.calls.length === 1 && t.store.getRun(run.id)?.status === 'running');
+    assert.ok(t.store.acquireLease(run.id, 'other-host:1:x', -60_000));
+    taken();
+    await loop.catch(() => undefined);
+    await t.engine.waitForLoop(run.id);
+    await until(() => !!runner.calls[0].signal?.aborted, 3000);
+    assert.equal(runner.calls[0].signal?.aborted, true, 'the baseline was stopped');
+    await t.engine.waitForBaseline(run.id);
+    assert.equal(runner.calls.length, 1, 'and not started again');
+    // The new owner's record is the one that counts: this Orchez adds none.
+    assert.equal(t.store.eventsAfter(run.id, 0, 9999).filter((e) => e.type === 'suite.baseline').length, 0);
+  } finally {
+    await t.cleanup();
+  }
+});
+
 /** A baseline that runs until it is stopped, and then takes a while to clean up. Later runs are stuck too. */
 class SlowStopRunner implements SuiteRunner {
   readonly calls: SuiteRunRequest[] = [];
