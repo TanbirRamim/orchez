@@ -759,6 +759,33 @@ test('planning again leaves alone a baseline whose Orchez is still alive, and ne
   }
 });
 
+test('the folders of a baseline whose Orchez died are removed by the next sweep, checkout registration and all', async () => {
+  const t = await setupLean(new Scripted({ fix: [], review: [] }), new FakeRunner());
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    await t.engine.waitForBaseline(run.id);
+    const exited = spawnSync(process.execPath, ['-e', 'console.log(process.pid)'], { encoding: 'utf8' });
+    const dead = Number(exited.stdout.trim());
+    const repo = join(run.workspace, 'main');
+    const crashed = join(run.workspace, `baseline-${dead}-0badf00d`);
+    await git(repo, ['worktree', 'add', '-q', '--detach', crashed, 'HEAD']);
+    mkdirSync(join(run.workspace, `baseline-tmp-${dead}-0badf00d`));
+    // A live Orchez's (this process stands in for it) is left alone.
+    const live = join(run.workspace, `baseline-${process.pid}-1ive1ive`);
+    mkdirSync(live);
+    t.engine.recover();
+    await until(() => !existsSync(crashed));
+    await until(() => !existsSync(join(run.workspace, `baseline-tmp-${dead}-0badf00d`)));
+    assert.ok(!existsSync(crashed), 'the checkout is gone');
+    assert.ok(!existsSync(join(run.workspace, `baseline-tmp-${dead}-0badf00d`)), 'and its temp folder');
+    const list = await git(repo, ['worktree', 'list', '--porcelain']);
+    assert.doesNotMatch(list.stdout, /0badf00d/, 'and its registration');
+    assert.ok(existsSync(live), 'a live Orchez’s baseline folder stays');
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
   const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });

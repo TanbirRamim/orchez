@@ -1,5 +1,5 @@
 import { hostname } from 'node:os';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Agent, Run, RunSettings, Task, TeamPlan } from './types.ts';
@@ -359,14 +359,16 @@ export class Engine {
         // the database is already closed
       }
     };
-    // A folder per attempt: a baseline still stopping (or another Orchez's) cleans up only its own.
-    const attempt = randomBytes(4).toString('hex');
+    // A folder per attempt, named for this Orchez's process: a baseline still stopping (or another
+    // Orchez's) cleans up only its own, and one whose Orchez died is swept (removeDeadBaselines).
+    const attempt = `${process.pid}-${randomBytes(4).toString('hex')}`;
     const dir = join(run.workspace, `baseline-${attempt}`);
     const tmp = join(run.workspace, `baseline-tmp-${attempt}`);
     const ws = this.ws(run);
     const work = async () => {
       try {
         const tree = await this.lock(runId).run(async () => {
+          await this.removeDeadBaselines(run);
           await ws.addDetached(dir, project.base);
           return ws.head(`${project.base}^{tree}`);
         });
@@ -416,6 +418,30 @@ export class Engine {
    */
   closedPorts(): number[] {
     return [...new Set([...this.protectedPorts(), configuredDaemonPort(), ...servedPorts(this.home), ...devToolsPorts()])].filter((p) => p > 0);
+  }
+
+  /**
+   * The checkouts and temp folders of baselines whose Orchez died (`baseline-<pid>-<nonce>`): nothing
+   * else would ever remove them, or their registration in the run's repository. Call under the lock.
+   */
+  private async removeDeadBaselines(run: Run) {
+    let names: string[];
+    try {
+      names = readdirSync(run.workspace);
+    } catch {
+      return;
+    }
+    const ws = this.ws(run);
+    let removed = false;
+    for (const name of names) {
+      const m = /^baseline-(tmp-)?(\d+)-[0-9a-f]+$/.exec(name);
+      if (!m || !leaseOwnerIsDead(`${hostname()}:${m[2]}`)) continue;
+      const dir = join(run.workspace, name);
+      if (m[1]) rmSync(dir, { recursive: true, force: true });
+      else await ws.removeDetached(dir).catch(() => rmSync(dir, { recursive: true, force: true }));
+      removed = true;
+    }
+    if (removed) await ws.pruneWorktrees();
   }
 
   /** Resolves once the run's baseline test run (if any) has ended. */
@@ -867,7 +893,10 @@ export class Engine {
       // A run nobody drives now (a draft, or planning that crashed): processes an Orchez that died
       // left for it (its baseline test run) have nobody to stop them. A running run's are stopped
       // when it is picked up again.
-      if (run.status !== 'running' && !this.loops.has(run.id) && !this.planning.has(run.id)) this.stopOrphans(run.id);
+      if (run.status !== 'running' && !this.loops.has(run.id) && !this.planning.has(run.id)) {
+        this.stopOrphans(run.id);
+        if (existsSync(run.workspace)) void this.lock(run.id).run(() => this.removeDeadBaselines(run)).catch(() => undefined);
+      }
       if (run.status === 'planning') {
         if (this.planning.has(run.id)) continue;
         const stale = !run.owner || !run.heartbeatAt || Date.now() - run.heartbeatAt > LEASE_STALE_MS || leaseOwnerIsDead(run.owner);

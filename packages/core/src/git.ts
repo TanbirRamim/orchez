@@ -306,7 +306,12 @@ export class Workspace {
     await git(this.repo, ['worktree', 'add', '-q', '--detach', dir, rev]);
   }
 
-  async removeDetached(dir: string) {
+  /** Forget checkouts whose folder is gone. */
+  async pruneWorktrees() {
+    if (existsSync(this.repo)) await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+  }
+
+    async removeDetached(dir: string) {
     if (existsSync(this.repo)) await git(this.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
     rmSync(dir, { recursive: true, force: true });
   }
