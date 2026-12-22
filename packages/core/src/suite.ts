@@ -453,12 +453,16 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
     '(version 1)',
     '(allow default)',
     '(deny network*)',
-    // Except this computer: tests start servers and talk to them.
-    '(allow network* (local ip "localhost:*") (remote ip "localhost:*"))',
+    // Except this computer: tests start servers and talk to them. Only by the remote address: a
+    // `(local ip "localhost:*")` filter also matches an ordinary outgoing connection, which would
+    // open every address on the internet again. Listening needs the local one, for bind and accept.
+    '(allow network* (remote ip "localhost:*"))',
+    '(allow network-bind network-inbound (local ip "localhost:*"))',
     // But not Orchez's own servers there: its API takes no token, so a test that reached it could
     // message agents or start runs; Chrome's DevTools port would drive a browser outside the sandbox.
-    // ("localhost" covers 127.0.0.1 and ::1; tests can still listen on and reach any other port.)
-    ...(ports.length ? [`(deny network-outbound ${ports.map((p) => `(remote ip "localhost:${p}")`).join(' ')})`] : []),
+    // "localhost" covers 127.0.0.1 and ::1; "*" also covers 0.0.0.0 and ::ffff:127.0.0.1, in case
+    // a later rule ever opens more. Tests can still listen on and reach any other local port.
+    ...(ports.length ? [`(deny network-outbound ${ports.map((p) => `(remote ip "localhost:${p}") (remote ip "*:${p}")`).join(' ')})`] : []),
     // Nothing through other programs: asking macOS to open an app or a .command file, or to send
     // one an Apple Event, would run code outside the sandbox. No signals outside it either.
     '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))',

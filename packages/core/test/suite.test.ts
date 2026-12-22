@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync, existsSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import {
   defaultSuiteRunner,
@@ -14,6 +16,7 @@ import {
   readOnlyCommand,
   reusableEvidence,
   sameCommand,
+  seatbeltProfile,
   suiteOutcome,
   type SuiteRecord,
 } from '../src/suite.ts';
@@ -212,6 +215,19 @@ test('more failures counted than named are never "only old failures"', () => {
   assert.equal(judgeSuite({ ...run, counts: { passed: 8, failed: 2, errors: 0, skipped: 0 } }, before).state, 'known-failures');
 });
 
+test('the sandbox profile opens only this computer, by the address connected to, and closes Orchez ports by any spelling', () => {
+  const p = seatbeltProfile({ cwd: '/w', tmp: '/w/.tmp', allowRead: [], denyRead: [], denyWrite: [], denyPorts: [4317] });
+  const net = p.split('\n').filter((l) => l.includes('network'));
+  // A "local ip" filter on outgoing connections matches any connect(): that would open the internet.
+  assert.ok(!net.some((l) => /allow network(?:\*|-outbound)[^\n]*local ip/.test(l)), net.join('\n'));
+  assert.deepEqual(net, [
+    '(deny network*)',
+    '(allow network* (remote ip "localhost:*"))',
+    '(allow network-bind network-inbound (local ip "localhost:*"))',
+    '(deny network-outbound (remote ip "localhost:4317") (remote ip "*:4317"))',
+  ]);
+});
+
 const darwin = process.platform === 'darwin' && !!defaultSuiteRunner();
 
 test('the baseline sandbox: runs the tests in its folder, and nothing outside it', { skip: !darwin && 'Orchez has its own sandbox on macOS only' }, async () => {
@@ -225,10 +241,31 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
   writeFileSync(join(other, 'secret.txt'), 'x');
   writeFileSync(join(wt, '.git'), 'gitdir: /nowhere\n');
   const probe = (name: string, cmd: string) => `if ${cmd} >/dev/null 2>&1; then echo "${name} OPEN"; else echo "${name} BLOCKED"; fi`;
-  // Stands in for the Orchez daemon on this computer.
+  // Refused by the sandbox itself, at once ("Operation not permitted"): not a timeout, and not a
+  // machine that happens to be offline, so it says something with or without the internet.
+  const refused = (name: string, cmd: string) => `if (${cmd}) 2>&1 | grep -q 'Operation not permitted'; then echo "${name} REFUSED"; else echo "${name} NOT-REFUSED"; fi`;
+  // Stands in for the Orchez daemon on this computer. It listens on every address, IPv4 and IPv6,
+  // so each way of spelling this computer would reach it if the sandbox let it through.
   const daemon = createServer((_req, res) => res.end('{"ok":true}'));
-  await new Promise<void>((res) => daemon.listen(0, '127.0.0.1', res));
+  await new Promise<void>((res) => daemon.listen(0, '::', res));
   const daemonPort = (daemon.address() as AddressInfo).port;
+  // This computer's own address on its network, if it has one (the stand-in daemon listens there too).
+  const lan = Object.values(networkInterfaces()).flat().find((i) => i && i.family === 'IPv4' && !i.internal)?.address;
+  // Every spelling of this computer for the daemon's port, each of which reaches it outside the sandbox.
+  const spellings: [string, string][] = [
+    ['daemon', `http://127.0.0.1:${daemonPort}/api/health`],
+    ['daemon-by-name', `http://localhost:${daemonPort}/api/health`],
+    ['daemon-any', `http://0.0.0.0:${daemonPort}/api/health`],
+    ['daemon-v4-mapped', `http://[::ffff:127.0.0.1]:${daemonPort}/api/health`],
+    ['daemon-v6', `http://[::1]:${daemonPort}/api/health`],
+    ...(lan ? ([['daemon-lan', `http://${lan}:${daemonPort}/api/health`]] as [string, string][]) : []),
+  ];
+  // A server of the tests' own, on any other port: open. (Seatbelt counts this computer's own network
+  // address as "localhost" too. An IPv4-mapped spelling isn't, and stays closed: nobody needs it.)
+  const theirs = createServer((_req, res) => res.end('other'));
+  await new Promise<void>((res) => theirs.listen(0, '::', res));
+  const otherPort = (theirs.address() as AddressInfo).port;
+  const portProbes = spellings.map(([name, url]) => probe(name, `curl -sS -m 5 -g '${url}'`));
   const script = [
     probe('write-own', 'touch own.txt'),
     probe('write-tmp', 'touch "$TMPDIR/x"'),
@@ -242,14 +279,20 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     probe('write-git-pointer', 'echo x >> .git'),
     probe('write-home', `touch ${JSON.stringify(join(homedir(), '.orchez-suite-probe'))}`),
     probe('network', 'curl -sS -m 5 https://example.com'),
+    // An address needs no name lookup: the sandbox itself must refuse it.
+    refused('raw-ip-curl', 'curl -v -m 5 -o /dev/null http://1.1.1.1'),
+    refused('raw-ip-python', `python3 -c "import socket; socket.create_connection(('1.1.1.1', 80), timeout=5)"`),
+    refused('raw-ip-mapped', `python3 -c "import socket; socket.create_connection(('::ffff:1.1.1.1', 80), timeout=5)"`),
     probe('keychain', 'security find-generic-password -s orchez-suite-probe-nonexistent'),
     probe('secret-env', 'test -n "$ORCHEZ_PROBE_TOKEN"'),
     // Tests may start a server on this computer and talk to it.
     probe('localhost', `python3 -c "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); s.listen(); socket.create_connection(s.getsockname())"`),
     probe('localhost-v6', `python3 -c "import socket; s = socket.socket(socket.AF_INET6); s.bind(('::1', 0)); s.listen(); socket.create_connection(s.getsockname()[:2])"`),
     // ...but never Orchez's own server there (its API takes no token), by any name for this computer.
-    probe('daemon', `curl -sS -m 5 http://127.0.0.1:${daemonPort}/api/health`),
-    probe('daemon-by-name', `curl -sS -m 5 http://localhost:${daemonPort}/api/health`),
+    ...portProbes,
+    probe('other-port', `curl -sS -m 5 http://127.0.0.1:${otherPort}/`),
+    probe('other-port-v4-mapped', `curl -sS -m 5 -g 'http://[::ffff:127.0.0.1]:${otherPort}/'`),
+    ...(lan ? [probe('other-port-lan', `curl -sS -m 5 http://${lan}:${otherPort}/`)] : []),
     probe('daemon-python', `python3 -c "import socket; socket.create_connection(('127.0.0.1', ${daemonPort}), timeout=5)"`),
     // Nor the clipboard.
     probe('clipboard', 'pbpaste'),
@@ -269,8 +312,12 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
   delete process.env.NO_COLOR;
   delete process.env.FORCE_COLOR;
   try {
-    // The probe works: unsandboxed, the stand-in daemon answers.
+    // The probes work: unsandboxed, the stand-in daemon answers by every name.
     assert.equal(await (await fetch(`http://127.0.0.1:${daemonPort}/`)).text(), '{"ok":true}');
+    writeFileSync(join(wt, 'control.sh'), portProbes.join('\n'));
+    // (In a child process that doesn't block this one: the stand-in daemon answers from here.)
+    const control = (await promisify(execFile)('/bin/sh', ['control.sh'], { cwd: wt, encoding: 'utf8' })).stdout;
+    assert.deepEqual(control.trim().split('\n'), spellings.map(([name]) => `${name} OPEN`));
     const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], denyPorts: [daemonPort], timeoutMs: 30_000 });
     const got = Object.fromEntries(r.output.trim().split('\n').map((l) => l.split(' ')).filter((p) => p.length === 2));
     assert.deepEqual(got, {
@@ -285,12 +332,17 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       'write-git-pointer': 'BLOCKED',
       'write-home': 'BLOCKED',
       network: 'BLOCKED',
+      'raw-ip-curl': 'REFUSED',
+      'raw-ip-python': 'REFUSED',
+      'raw-ip-mapped': 'REFUSED',
       keychain: 'BLOCKED',
       'secret-env': 'BLOCKED',
       localhost: 'OPEN',
       'localhost-v6': 'OPEN',
-      daemon: 'BLOCKED',
-      'daemon-by-name': 'BLOCKED',
+      ...Object.fromEntries(spellings.map(([name]) => [name, 'BLOCKED'])),
+      'other-port': 'OPEN',
+      'other-port-v4-mapped': 'BLOCKED',
+      ...(lan ? { 'other-port-lan': 'OPEN' } : {}),
       'daemon-python': 'BLOCKED',
       clipboard: 'BLOCKED',
       'open-app': 'BLOCKED',
@@ -305,6 +357,7 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     if (colour[0] !== undefined) process.env.NO_COLOR = colour[0];
     if (colour[1] !== undefined) process.env.FORCE_COLOR = colour[1];
     daemon.close();
+    theirs.close();
     rmSync(orchez, { recursive: true, force: true });
   }
 });
