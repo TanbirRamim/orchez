@@ -124,6 +124,7 @@ test('a run on code that changed what the test command runs is never evidence', 
     'Cargo.toml',
     'Makefile',
   ]);
+  assert.deepEqual(testSettingsFiles(['pytest.toml', '.pytest.toml', '.pytest.ini', 'tests/conftest.py', 'karma.conf.js', 'go.work', 'src/conf.py']), ['pytest.toml', '.pytest.toml', '.pytest.ini', 'tests/conftest.py', 'karma.conf.js', 'go.work']);
   assert.equal(reusableEvidence([rec({ settingsChanged: ['pyproject.toml'] })], 'tree-a', 'python -m pytest', base), null);
 });
 
@@ -162,6 +163,8 @@ test('only commands that just look count as not changing anything', () => {
     assert.ok(readOnlyCommand(c), c);
   // A single & runs the next command too; process substitution runs one; git grep -O opens a program.
   for (const c of ['ls & rm -rf src', 'ls&rm x', 'cat <(rm src/app.py)', 'git grep --open-files-in-pager=rm foo', 'git grep -Orm foo', 'git grep -nO foo', 'git grep --open-files-in-pager foo'])
+    assert.ok(!readOnlyCommand(c), c);
+  for (const c of ["sed -n --in-place=.bak 's/a/b/p' app.py", 'find . -fprint0 out.txt', 'sort --compress-program=./x a.txt', 'rg --hostname-bin=./x foo'])
     assert.ok(!readOnlyCommand(c), c);
   for (const c of ['ls 2>&1', 'ls &>/dev/null', 'git grep -n foo', 'git grep -o foo'])
     assert.ok(readOnlyCommand(c), c);
@@ -336,6 +339,66 @@ test('the sandbox profile opens only this computer, by the address connected to,
     '(allow network-bind network-inbound (local ip "localhost:*"))',
     '(deny network-outbound (remote ip "localhost:4317") (remote ip "*:4317"))',
   ]);
+});
+
+test('a passing run with fewer tests than the starting commit, or more skipped, is never plain "passed"', () => {
+  const before = rec({ by: 'orchez', tree: 'tree-base', counts: { passed: 3, failed: 0, errors: 0, skipped: 0 } });
+  // A module now skipped by importorskip, or deselected by a new -k.
+  assert.equal(judgeSuite(rec({ counts: { passed: 1, failed: 0, errors: 0, skipped: 1 } }), before).state, 'unknown');
+  assert.equal(judgeSuite(rec({ ...suiteOutcome('==== 1 passed, 2 deselected in 0.01s ====', true) }), before).state, 'unknown');
+  assert.equal(reusableEvidence([rec({ counts: { passed: 1, failed: 0, errors: 0, skipped: 1 } })], 'tree-a', 'python -m pytest', before), null);
+  // As many or more: passed. An old failure fixed counts the same.
+  assert.equal(judgeSuite(rec({ counts: { passed: 4, failed: 0, errors: 0, skipped: 0 } }), before).state, 'passed');
+  assert.equal(judgeSuite(rec({ counts: { passed: 10, failed: 0, errors: 0, skipped: 0 } }), base).state, 'passed');
+  // No baseline to compare with: a clean run still says passed (reviews reuse it where Orchez has no sandbox).
+  assert.equal(judgeSuite(rec({}), null).state, 'passed');
+});
+
+test('go: a package that fails without naming a test is a failure of its own', () => {
+  const out = '--- FAIL: TestParse (0.00s)\nFAIL\nFAIL\texample.com/m/b\t0.01s\n2026/12/22 10:00:00 new breakage\nFAIL\texample.com/m/d\t0.55s\nFAIL\n';
+  const p = parseTestOutput(out)!;
+  assert.deepEqual(p.failing, ['example.com/m/b › TestParse', 'example.com/m/d']);
+  assert.equal(p.counts.failed, 2);
+  const v = judgeSuite({ ...rec({ command: 'go test ./...' }), ...suiteOutcome(out, false) }, { ...rec({ command: 'go test ./...', by: 'orchez', tree: 'tree-base' }), ...suiteOutcome('--- FAIL: TestParse (0.00s)\nFAIL\nFAIL\texample.com/m/b\t0.01s\nFAIL\n', false) });
+  assert.equal(v.state, 'new-failures');
+  // A bare FAIL with no package line at all: it can't be placed.
+  assert.equal(parseTestOutput('ok  \texample.com/m/a\t0.01s\nboom\nFAIL\n')!.complete, false);
+});
+
+test('jest: an indented FAIL line a test logged is not a file header', () => {
+  const p = parseTestOutput('FAIL ./a.test.js\n  ● Console\n\n      console.log\n        FAIL fake/file.js\n\n  ● old one\n\nTests:       1 failed, 1 passed, 2 total\n')!;
+  assert.deepEqual(p.failing, ['a.test.js › old one']);
+});
+
+test('vitest --bail: fewer tests counted than the run had is stopping early', () => {
+  assert.equal(parseTestOutput(' FAIL  a.test.ts > old\n      Tests  1 failed (5)\n')!.complete, false);
+  assert.equal(parseTestOutput(' FAIL  a.test.ts > old\n      Tests  1 failed | 3 passed | 1 skipped (5)\n')!.complete, true);
+});
+
+test('cargo: --no-fail-fast ran every target, and doc tests have spaces in their names', () => {
+  const out = 'test tests::old ... FAILED\ntest result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured\nerror: test failed, to rerun pass `--lib`\ntest src/lib.rs - f (line 1) ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured\nerror: test failed, to rerun pass `--doc`\nerror: 2 targets failed:\n    `--lib`\n    `--doc`\n';
+  const p = parseTestOutput(out)!;
+  assert.deepEqual(p.failing, ['tests::old', 'src/lib.rs - f (line 1)']);
+  assert.equal(p.complete, true);
+});
+
+test('node --test: each failure is named by its file and suite, from real TAP output', () => {
+  const b = parseTestOutput(runnerOutput('node-tap-base'))!;
+  const r = parseTestOutput(runnerOutput('node-tap-run'))!;
+  assert.deepEqual(b.failing, ['a.test.mjs › suite › old']);
+  assert.deepEqual(r.failing, ['a.test.mjs › suite › old', 'b.test.mjs › suite › old', 'b.test.mjs › suite › newly broken']);
+  assert.equal(r.complete, true);
+  const v = judgeSuite({ ...rec({}), ...suiteOutcome(runnerOutput('node-tap-run'), false) }, { ...rec({ by: 'orchez', tree: 'tree-base' }), ...suiteOutcome(runnerOutput('node-tap-base'), false) });
+  assert.deepEqual(v.newFailures, ['b.test.mjs › suite › old', 'b.test.mjs › suite › newly broken']);
+});
+
+test('pnpm -r: each line carries its package, and the summaries are still read (real pnpm output)', () => {
+  const p = parseTestOutput(runnerOutput('pnpm-r'))!;
+  assert.equal(p.counts.passed, 471 + 25 + 37 + 34 + 38);
+  assert.equal(p.counts.failed, 0);
+  // Five packages' summaries: added up, never compared test by test.
+  assert.equal(p.complete, false);
+  assert.equal(suiteOutcome(runnerOutput('pnpm-r'), true).outcome, 'passed');
 });
 
 const darwin = process.platform === 'darwin' && !!defaultSuiteRunner();

@@ -74,7 +74,9 @@ const stripAnsi = (s: string) => s.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '');
  * aren't complete: one runner's names can't stand for another's.
  */
 export function parseTestOutput(raw: string): ParsedSuite | null {
-  const lines = stripAnsi(raw).split('\n');
+  let lines = stripAnsi(raw).split('\n');
+  // pnpm -r puts "<package folder> <script>: " in front of every line a package's script prints.
+  if (lines.some((l) => /^Scope: \d+ of \d+ workspace projects/.test(l))) lines = lines.map((l) => l.replace(/^\S+ [\w:.-]+: /, ''));
   const found = [pytest(lines), vitest(lines), jest(lines), nodeTest(lines), cargo(lines), goTest(lines)].filter((x): x is ParsedSuite & { sections: number } => !!x);
   if (!found.length) return null;
   // A runner that stopped at the first failure (pytest -x, jest --bail, cargo's fail-fast across
@@ -84,7 +86,8 @@ export function parseTestOutput(raw: string): ParsedSuite | null {
     (l) =>
       /^!+ stopping after \d+ failures? !+$/.test(l.trim()) ||
       /^Test Suites:.*\b\d+ of \d+ total/.test(l) ||
-      /^error: test failed, to rerun pass /.test(l) ||
+      // cargo says this for each failing target; with --no-fail-fast it then lists them all.
+      (/^error: test failed, to rerun pass /.test(l) && !lines.some((x) => /^error: \d+ targets? failed/.test(x))) ||
       /ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL/.test(l) ||
       /^make(?:\[\d+\])?: \*\*\* .*Error \d+/.test(l),
   );
@@ -155,11 +158,17 @@ function vitest(lines: string[]): Parsed {
   const failing = ids(lines, /^\s*FAIL\s+(.+? > .+?)(?:\s+\d+ms)?$/);
   // "FAIL  file [ file ]": a test file that didn't load; its tests are in no count.
   const brokenFile = lines.some((l) => /^\s*FAIL\s+\S.*\[ .+ \]\s*$/.test(l));
-  return { counts, failing, complete: !brokenFile && !counts.errors && failing.length === counts.failed, sections: rows.length };
+  // --bail: "Tests  1 failed (5)", fewer tests counted than the run had; the rest never ran.
+  const bailed = rows.some((l) => {
+    const [counted, all] = l.split('(');
+    return n(/^(\d+)/.exec(all ?? '')?.[1]) > [...counted.matchAll(/(\d+) \w+/g)].reduce((a, m) => a + Number(m[1]), 0);
+  });
+  return { counts, failing, complete: !brokenFile && !bailed && !counts.errors && failing.length === counts.failed, sections: rows.length };
 }
 
 // jest: "Tests:       1 failed, 1 skipped, 10 passed, 12 total". "● name" heads each failure, under
-// the "FAIL file" it is in (" FAIL " in colour); "● Console" heads what a file logged, and isn't a test.
+// the "FAIL file" it is in (" FAIL " in colour: one space, never the deeper indent of what a test
+// logged); "● Console" heads what a file logged, and isn't a test.
 function jest(lines: string[]): Parsed {
   const rows = lines.filter((l) => /^Tests:\s+.*\d+ total/.test(l));
   if (!rows.length) return null;
@@ -168,7 +177,7 @@ function jest(lines: string[]): Parsed {
   let file = '';
   let brokenFile = false;
   for (const l of lines) {
-    const head = /^\s*(?:FAIL|PASS)\s+(\S+)/.exec(l);
+    const head = /^ ?(?:FAIL|PASS)\s+(\S+)/.exec(l);
     if (head) file = head[1].replace(/^\.\//, '');
     const m = /^\s*● (.+)$/.exec(l);
     if (!m) continue;
@@ -182,15 +191,44 @@ function jest(lines: string[]): Parsed {
   return { counts, failing, complete: !brokenFile && failing.length === counts.failed, sections: rows.length };
 }
 
-// node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter)
+// node --test: "# pass 10" / "# fail 2" (TAP) or "ℹ pass 10" (spec reporter). In TAP each failing
+// test is a "not ok" line, nested under the "# Subtest:" lines of its suites, with its file in the
+// "location:" of the block below it. A suite's own "not ok" (its subtests failed) isn't a test.
 function nodeTest(lines: string[]): Parsed {
   const pass = lines.filter((l) => /^[#ℹ] pass \d+/.test(l));
   const fail = lines.filter((l) => /^[#ℹ] fail \d+/.test(l));
   if (!pass.length || !fail.length) return null;
   const total = (rows: string[]) => rows.reduce((a, l) => a + n(/\d+/.exec(l)?.[0]), 0);
   const counts = { passed: total(pass), failed: total(fail), errors: 0, skipped: total(lines.filter((l) => /^[#ℹ] skipped \d+/.test(l))) };
-  const failing = ids(lines, /^not ok \d+ - (.+)$/);
-  return { counts, failing, complete: failing.length >= counts.failed, sections: Math.max(pass.length, fail.length) };
+  const failing: string[] = [];
+  let unplaced = 0;
+  const suites: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const sub = /^( *)# Subtest: (.+)$/.exec(lines[i]);
+    if (sub) {
+      suites.length = Math.floor(sub[1].length / 4);
+      suites.push(sub[2].trim());
+      continue;
+    }
+    const m = /^( *)not ok \d+ - (.+?)(?: # .*)?$/.exec(lines[i]);
+    if (!m) continue;
+    const depth = Math.floor(m[1].length / 4);
+    let type = '';
+    let file = '';
+    for (let j = i + 1; j < lines.length && lines[j].startsWith(`${m[1]}  `) && lines[j].trim() !== '...'; j++) {
+      type ||= /^\s*type: '(\w+)'/.exec(lines[j])?.[1] ?? '';
+      file ||= /^\s*location: '(.+?):\d+:\d+'/.exec(lines[j])?.[1].split(/[\\/]/).at(-1) ?? '';
+    }
+    if (type === 'suite') continue;
+    const name = [...suites.slice(0, depth), m[2].trim()].join(' › ');
+    if (file) failing.push(`${file} › ${name}`);
+    else {
+      failing.push(name);
+      unplaced++;
+    }
+  }
+  const named = uniq(failing);
+  return { counts, failing: named, complete: !unplaced && named.length >= counts.failed, sections: Math.max(pass.length, fail.length) };
 }
 
 // cargo: one "test result:" line per test binary
@@ -198,7 +236,8 @@ function cargo(lines: string[]): Parsed {
   const rows = lines.filter((l) => /^test result: (?:ok|FAILED)\. \d+ passed; \d+ failed/.test(l));
   if (!rows.length) return null;
   const counts = { passed: sumOf(rows, 'passed'), failed: sumOf(rows, 'failed'), errors: 0, skipped: sumOf(rows, 'ignored') };
-  const failing = ids(lines, /^test (\S+) \.\.\. FAILED$/);
+  // Doc tests have spaces in their names: "src/lib.rs - f (line 1)".
+  const failing = ids(lines, /^test (.+?) \.\.\. FAILED$/);
   return { counts, failing, complete: failing.length >= counts.failed, sections: 1 };
 }
 
@@ -216,16 +255,22 @@ function goTest(lines: string[]): Parsed {
       failed++;
       continue;
     }
-    const pkg = /^(?:FAIL|ok)\s+(\S+)/.exec(l);
+    const pkg = /^(FAIL|ok)\s+(\S+)/.exec(l);
     if (pkg && l.includes('\t')) {
-      failing.push(...pending.map((name) => `${pkg[1]} › ${name}`));
+      // A package that failed with no test named (log.Fatal, os.Exit, TestMain): the package fails.
+      if (pkg[1] === 'FAIL' && !pending.length) {
+        failing.push(pkg[2]);
+        failed++;
+      }
+      failing.push(...pending.map((name) => `${pkg[2]} › ${name}`));
       pending = [];
     }
   }
   // A failure whose package line never came (cut-off output) can't be placed.
   failing.push(...pending);
-  // A package that didn't build, or panicked, fails without naming a test.
-  const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l));
+  // A package that didn't build, or panicked, fails without naming a test; so does a bare FAIL
+  // with no package line at all.
+  const broken = lines.some((l) => /\[(?:build|setup) failed\]|^panic: /.test(l)) || (lines.some((l) => l.trim() === 'FAIL') && !lines.some((l) => /^FAIL\t/.test(l)));
   return { counts: { passed: null, failed, errors: 0, skipped: 0 }, failing: uniq(failing), complete: !broken && !pending.length, sections: 1 };
 }
 
@@ -277,11 +322,22 @@ export interface SuiteVerdict {
   known: string[];
 }
 
-const total = (c: SuiteCounts) => (c.passed ?? 0) + c.failed + c.errors + c.skipped;
+/** Fewer tests ran in `run` than in `before`, or more were skipped (when both counted passes). */
+function fewerRan(run: SuiteRecord, before: SuiteRecord): boolean {
+  const a = run.counts;
+  const b = before.counts;
+  if (a?.passed == null || b?.passed == null) return false;
+  return a.passed + a.failed + a.errors < b.passed + b.failed + b.errors || a.skipped > b.skipped;
+}
 
 /** Compare a run with the baseline. A failing test counts as known only if the baseline named it failing. */
 export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): SuiteVerdict {
-  if (run.outcome === 'passed') return { state: 'passed', newFailures: [], known: [] };
+  if (run.outcome === 'passed') {
+    // Green, but fewer tests ran than on the starting commit, or more were skipped: a test module
+    // now skipped or deselected, tests deleted. What didn't run can't have passed.
+    if (baseline && baseline.command === run.command && baseline.outcome !== 'error' && fewerRan(run, baseline)) return { state: 'unknown', newFailures: [], known: [] };
+    return { state: 'passed', newFailures: [], known: [] };
+  }
   if (run.outcome === 'error' || !run.complete) return { state: 'unknown', newFailures: [], known: [] };
   if (!baseline || baseline.command !== run.command || baseline.outcome === 'error' || !baseline.complete) return { state: 'unknown', newFailures: [], known: [] };
   const before = new Set(baseline.failing);
@@ -292,7 +348,7 @@ export function judgeSuite(run: SuiteRecord, baseline: SuiteRecord | null): Suit
   if (!newFailures.length && run.counts && run.counts.failed + run.counts.errors > known.length) return { state: 'unknown', newFailures: [], known: [] };
   // Fewer tests ran than on the starting commit: the runner stopped early, or tests went missing.
   // Either way the ones that didn't run could hide a new failure.
-  if (!newFailures.length && run.counts?.passed != null && baseline.counts?.passed != null && total(run.counts) < total(baseline.counts)) return { state: 'unknown', newFailures: [], known: [] };
+  if (!newFailures.length && fewerRan(run, baseline)) return { state: 'unknown', newFailures: [], known: [] };
   return { state: newFailures.length ? 'new-failures' : 'known-failures', newFailures, known };
 }
 
@@ -347,7 +403,7 @@ export function reusableEvidence(records: SuiteRecord[], tree: string, command: 
  * files, test runners' configs, pytest's settings files, Cargo.toml, a Makefile.
  */
 export function testSettingsFiles(paths: string[]): string[] {
-  const settings = /^(?:package\.json|pnpm-workspace\.yaml|lerna\.json|nx\.json|turbo\.json|deno\.jsonc?|bunfig\.toml|(?:jest|vitest|vite|vitest\.workspace|ava|playwright|karma)\.config\.[\w.]+|vitest\.workspace\.\w+|\.mocharc(?:\.\w+)?|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|noxfile\.py|Cargo\.toml|config\.toml|Makefile|GNUmakefile|makefile|justfile|go\.mod)$/;
+  const settings = /^(?:package\.json|pnpm-workspace\.yaml|lerna\.json|nx\.json|turbo\.json|deno\.jsonc?|bunfig\.toml|(?:jest|vitest|vite|vitest\.workspace|ava|playwright|karma)\.config\.[\w.]+|vitest\.workspace\.\w+|\.mocharc(?:\.\w+)?|\.?pytest\.(?:ini|toml)|conftest\.py|karma\.conf\.\w+|go\.work|pyproject\.toml|setup\.cfg|tox\.ini|noxfile\.py|Cargo\.toml|config\.toml|Makefile|GNUmakefile|makefile|justfile|go\.mod)$/;
   return paths.filter((p) => {
     const name = p.split('/').at(-1) ?? '';
     return settings.test(name) && (name !== 'config.toml' || /(?:^|\/)\.cargo\/config\.toml$/.test(p));
@@ -431,18 +487,18 @@ export function readOnlyCommand(cmd: string): boolean {
       continue;
     }
     if (w === 'sed') {
-      if (!rest.includes('-n') || rest.some((x) => /^-[a-zA-Z]*i/.test(x) || x === '--in-place')) return false;
+      if (!rest.includes('-n') || rest.some((x) => /^-[a-zA-Z]*i/.test(x) || x.startsWith('--in-place'))) return false;
       // A script's w/W command (or s///w flag) writes a file; GNU sed's e runs a command.
       if (/(?:^|['"\s;{}0-9$/])[wWe]\s+\S/.test(rest.join(' '))) return false;
       continue;
     }
     // Looking commands with an option or argument that writes a file or runs a program.
-    if ((w === 'sort' && rest.some((x) => /^-[a-zA-Z]*o|^--output/.test(x))) || (w === 'tree' && rest.some((x) => /^-[a-zA-Z]*o/.test(x)))) return false;
+    if ((w === 'sort' && rest.some((x) => /^-[a-zA-Z]*o|^--output|^--compress-program/.test(x))) || (w === 'tree' && rest.some((x) => /^-[a-zA-Z]*o/.test(x)))) return false;
     if (w === 'uniq' && rest.filter((x) => !x.startsWith('-')).length > 1) return false;
-    if (w === 'rg' && rest.some((x) => /^--pre(?:=|$)/.test(x))) return false;
+    if (w === 'rg' && rest.some((x) => /^--pre(?:=|$)|^--hostname-bin/.test(x))) return false;
     if (w === 'file' && rest.some((x) => x === '-C' || x === '--compile')) return false;
     if (w === 'find') {
-      if (rest.some((x) => /^-(delete|exec|execdir|ok|okdir|fprint|fprintf|fls)$/.test(x))) return false;
+      if (rest.some((x) => /^-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)$/.test(x))) return false;
       continue;
     }
     if (!READ_ONLY.has(w)) return false;

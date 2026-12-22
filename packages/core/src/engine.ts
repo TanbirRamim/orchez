@@ -1138,6 +1138,9 @@ export class Engine {
     // Only a fully passing run: with old failures in it, a runner that stops at the first failure
     // (cargo, pnpm -r, a bail setting) never ran the tests after it, and nobody can tell from here.
     if (!ran || judgeSuite(ran, baseline).state !== 'passed') return;
+    // And only against a starting commit whose run is fully known: what ran then is what a green
+    // run now must at least cover.
+    if (!baseline || baseline.outcome === 'error' || !baseline.complete || !baseline.counts) return;
     const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
     if (now !== tree) return;
     const reviewer = this.store.getAgent(runId, w.reviewer)?.name ?? w.reviewer;

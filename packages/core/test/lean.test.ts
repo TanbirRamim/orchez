@@ -402,6 +402,27 @@ test('only old failures on the reviewed code never skip the final check: a runne
   }
 });
 
+test('a green run with fewer tests than the starting commit, or a starting commit whose failures weren’t named, never skips the final check', async () => {
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 });
+  for (const [first, after] of [
+    // A test module now skipped: green, but only 2 of the 10 tests ran.
+    [{}, { ok: true, output: '1 passed, 1 skipped in 0.1s' }],
+    // The starting commit's failures weren't named (counts only), so nothing is known about them.
+    [{ output: '1 failed, 9 passed in 0.5s' }, { ok: true, output: '11 passed in 0.5s' }],
+  ] as const) {
+    const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })], check: [check] });
+    const t = await setupLean(p, new FakeRunner(first, after));
+    try {
+      const run = await t.go();
+      assert.equal(run.status, 'done', run.statusNote ?? '');
+      assert.equal(prompts(p, /## Your turn: T2/).length, 1, `the final check ran (${after.output})`);
+      assert.equal(runReport(t.store, run.id).verified.find((v) => v.taskId === 'T2')?.coveredBy, undefined);
+    } finally {
+      await t.cleanup();
+    }
+  }
+});
+
 test('Orchez’s run shows a new failure: the review is told which test, and nothing is reused', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest('FAILED tests/test_app.py::test_old - x\nFAILED tests/test_app.py::test_new - y\n2 failed, 9 passed in 0.5s', true)] })] });
   const t = await setupLean(p, new FakeRunner({}, { ok: false, output: 'FAILED tests/test_app.py::test_old - x\nFAILED tests/test_app.py::test_new - y\n2 failed, 9 passed in 0.5s' }));
@@ -773,7 +794,8 @@ test('Stop then a quick Resume: the baseline that was still stopping runs again'
 });
 
 test('a run that finishes before its baseline doesn’t wait for it, and says it never finished', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] })], review: [review('approve', { steps: [pytest('10 passed in 0.5s', false)] })] });
+  // (No starting commit's result to compare with, so the final check runs too.)
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] })], review: [review('approve', { steps: [pytest('10 passed in 0.5s', false)] })], check: [readCheck] });
   const t = await setupLean(p, new StuckRunner());
   try {
     const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
