@@ -338,6 +338,7 @@ test('the sandbox profile opens only this computer, by the address connected to,
     '(allow network* (remote ip "localhost:*"))',
     '(allow network-bind network-inbound (local ip "localhost:*"))',
     '(deny network-outbound (remote ip "localhost:4317") (remote ip "*:4317"))',
+    '(deny network-bind (local ip "localhost:4317") (local ip "*:4317"))',
   ]);
 });
 
@@ -438,7 +439,19 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
   const theirs = createServer((_req, res) => res.end('other'));
   await new Promise<void>((res) => theirs.listen(0, '::', res));
   const otherPort = (theirs.address() as AddressInfo).port;
-  const portProbes = spellings.map(([name, url]) => probe(name, `curl -sS -m 5 -g '${url}'`));
+  // A protected port nobody listens on yet (a page server that may start later, or 4317 when only
+  // the CLI runs): a test may not take it either, on any address, or it could answer in Orchez's place.
+  const free = createServer();
+  await new Promise<void>((res) => free.listen(0, '127.0.0.1', res));
+  const freePort = (free.address() as AddressInfo).port;
+  await new Promise<void>((res) => free.close(() => res()));
+  const binds: [string, string, string][] = [
+    ['bind-free-v6', 'AF_INET6', '::1'],
+    ['bind-free-v4', 'AF_INET', '127.0.0.1'],
+    ['bind-free-any', 'AF_INET', '0.0.0.0'],
+  ];
+  const bindCmd = (fam: string, host: string) => `python3 -c "import socket; s = socket.socket(socket.${fam}); s.bind(('${host}', ${freePort})); s.listen()"`;
+  const portProbes = [...spellings.map(([name, url]) => probe(name, `curl -sS -m 5 -g '${url}'`)), ...binds.map(([name, fam, host]) => probe(name, bindCmd(fam, host)))];
   const script = [
     probe('write-own', 'touch own.txt'),
     probe('write-tmp', 'touch "$TMPDIR/x"'),
@@ -490,8 +503,8 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
     writeFileSync(join(wt, 'control.sh'), portProbes.join('\n'));
     // (In a child process that doesn't block this one: the stand-in daemon answers from here.)
     const control = (await promisify(execFile)('/bin/sh', ['control.sh'], { cwd: wt, encoding: 'utf8' })).stdout;
-    assert.deepEqual(control.trim().split('\n'), spellings.map(([name]) => `${name} OPEN`));
-    const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], denyPorts: [daemonPort], timeoutMs: 30_000 });
+    assert.deepEqual(control.trim().split('\n'), [...spellings, ...binds].map(([name]) => `${name} OPEN`));
+    const r = await runner.run({ command: 'sh probe.sh', cwd: wt, tmp: join(orchez, 'runs', 'r1', 'suite-tmp'), allowRead: [], denyRead: [orchez], denyWrite: [join(wt, '.git')], denyPorts: [daemonPort, freePort], timeoutMs: 30_000 });
     const got = Object.fromEntries(r.output.trim().split('\n').map((l) => l.split(' ')).filter((p) => p.length === 2));
     assert.deepEqual(got, {
       'write-own': 'OPEN',
@@ -512,7 +525,7 @@ test('the baseline sandbox: runs the tests in its folder, and nothing outside it
       'secret-env': 'BLOCKED',
       localhost: 'OPEN',
       'localhost-v6': 'OPEN',
-      ...Object.fromEntries(spellings.map(([name]) => [name, 'BLOCKED'])),
+      ...Object.fromEntries([...spellings, ...binds].map(([name]) => [name, 'BLOCKED'])),
       'other-port': 'OPEN',
       'other-port-v4-mapped': 'BLOCKED',
       ...(lan ? { 'other-port-lan': 'OPEN' } : {}),

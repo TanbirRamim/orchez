@@ -636,6 +636,9 @@ export function seatbeltProfile(req: Pick<SuiteRunRequest, 'cwd' | 'tmp' | 'allo
     // "localhost" covers 127.0.0.1 and ::1; "*" also covers 0.0.0.0 and ::ffff:127.0.0.1, in case
     // a later rule ever opens more. Tests can still listen on and reach any other local port.
     ...(ports.length ? [`(deny network-outbound ${ports.map((p) => `(remote ip "localhost:${p}") (remote ip "*:${p}")`).join(' ')})`] : []),
+    // Nor take one of those ports on another address (Orchez listens on 127.0.0.1; [::1]:port is
+    // free) and answer whoever reaches Orchez by "localhost" in its place.
+    ...(ports.length ? [`(deny network-bind ${ports.map((p) => `(local ip "localhost:${p}") (local ip "*:${p}")`).join(' ')})`] : []),
     // Nothing through other programs: asking macOS to open an app or a .command file, or to send
     // one an Apple Event, would run code outside the sandbox. No signals outside it either.
     '(deny mach-lookup (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.coreservices.appleevents") (global-name-prefix "com.apple.lsd."))',
