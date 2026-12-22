@@ -6,18 +6,29 @@ import { runProcess, which } from './providers/util.ts';
  * - imports the change made unused, or imported twice (Python, by parsing; nothing is run);
  * - files that still have a line the change removed elsewhere, such as an import it replaced
  *   (`from typing_extensions import Self` gone from nine modules, still in an example);
+ * - files the change adds that a tool wrote (a cache) or that are binary, which a review of the
+ *   text diff easily misses;
  * Findings go into the briefing of reviews and checks, and what is still there when the run ends
  * is a note. Stale sentences in docs need reading, so reviews and checks are asked to look for them.
  */
 
 export interface HygieneFinding {
-  kind: 'unused-import' | 'duplicate-import' | 'leftover';
+  kind: 'unused-import' | 'duplicate-import' | 'leftover' | 'stray-file';
   file: string;
   line: number | null;
   text: string;
 }
 
 const MAX_FINDINGS = 12;
+
+/** Caches tools write into the folder they run in, by file name, and whose they are. */
+const CACHE_FILES: [RegExp, string][] = [
+  [/(^|\/)(Pattern)?Grammar\d[\w.]*\.pickle$/, 'Black’s grammar cache'],
+  [/(^|\/)cache\.[^/]*\.pickle$/, 'Black’s file cache'],
+  [/(^|\/)__pycache__\/|\.py[cod]$/, 'Python’s bytecode cache'],
+  [/(^|\/)\.(mypy|pytest|ruff)_cache\//, 'a checker’s cache'],
+  [/(^|\/)\.hypothesis\//, 'Hypothesis’s example database'],
+];
 
 /** The module an import line imports from. */
 function moduleOf(line: string): string | null {
@@ -174,6 +185,24 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
   for (let i = 0; i + 1 < parts.length; i += 2) if (!skip(parts[i + 1])) changed.push({ status: parts[i], path: parts[i + 1] });
   const findings: HygieneFinding[] = [];
 
+  // Files the change adds that a tool made, or that are binary: the text diff a review reads shows
+  // them as one line, if at all.
+  const numstat = await git(repo, ['diff', '--no-renames', '--numstat', '-z', '--diff-filter=A', base, head], { allowFail: true });
+  const binary = new Set(
+    numstat.stdout
+      .split('\0')
+      .map((l) => /^-\t-\t(.+)$/.exec(l)?.[1])
+      .filter((p): p is string => !!p),
+  );
+  const stray: HygieneFinding[] = [];
+  for (const c of changed) {
+    if (c.status !== 'A') continue;
+    const cache = CACHE_FILES.find(([re]) => re.test(c.path))?.[1];
+    if (cache) stray.push({ kind: 'stray-file', file: c.path, line: null, text: `\`${c.path}\` is a cache a tool wrote (${cache}), not part of the work: delete it from the change.` });
+    else if (binary.has(c.path)) stray.push({ kind: 'stray-file', file: c.path, line: null, text: `\`${c.path}\` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".` });
+  }
+  findings.push(...stray.slice(0, 4));
+
   // Python imports: compare each changed file with how it was.
   const py = changed.filter((c) => c.status !== 'D' && c.path.endsWith('.py'));
   const after: Record<string, string> = {};
@@ -268,7 +297,7 @@ export function secondLookBriefing(findings: HygieneFinding[], role: 'review' | 
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
   } else {
-    lines.push('Orchez found no unused or doubled imports and no file still on a pattern the change removed.');
+    lines.push('Orchez found no unused or doubled imports, no stray cache or binary file, and no file still on a pattern the change removed.');
   }
   lines.push(
     'Also read for what a tool can’t find, and treat it like a failing test:',

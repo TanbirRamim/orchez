@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClaudeCliProvider, Engine, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { ClaudeCliProvider, Engine, Workspace, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
@@ -519,6 +519,53 @@ test('diffHygiene: imports the change left unused or split, and files still on t
     }
     // Without Python, the import checks are skipped; the pattern check still runs.
     assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.kind), ['leftover']);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+// S0b-Q4-r3: a maker ran Black with BLACK_CACHE_DIR set from an empty variable, Black wrote its
+// grammar and file caches into the worktree, and `add -A` put three .pickle files in the result.
+// The blind review scored it 4/10 for that alone, and no note said so.
+test('stray files: caches tools write are never committed, and a new binary file the change adds is a finding', async () => {
+  const root = realpathSync(mkdtempSync(join(realpathSync(tmpdir()), 'oz-stray-')));
+  try {
+    const ws = new Workspace(root);
+    await ws.init('stray');
+    await ws.syncFromMain('maker');
+    const wt = ws.worktree('maker');
+    const caches = ['Grammar3.8.20.final.0.pickle', 'PatternGrammar3.8.20.final.0.pickle', 'cache.-.88.1.0.0.0.1.0.0.e3b0c4.pickle', 'pkg/__pycache__/a.cpython-38.pyc', '.mypy_cache/3.8/x.json', '.pytest_cache/v/cache/nodeids', '.ruff_cache/0.1/x', '.hypothesis/examples/x', 'pkg/b.pyc'];
+    for (const f of caches) {
+      mkdirSync(join(wt, f, '..'), { recursive: true });
+      writeFileSync(join(wt, f), 'x');
+    }
+    writeFileSync(join(wt, 'pkg', 'b.py'), 'B = 1\n');
+    writeFileSync(join(wt, 'data.pickle'), 'fixture');
+    await ws.commitAll('maker', 'work');
+    const files = (await git(ws.repo, ['ls-tree', '-r', '--name-only', 'agents/maker'])).stdout.split('\n').filter(Boolean);
+    assert.deepEqual(files.filter((f) => f !== 'GOAL.md').sort(), ['data.pickle', 'pkg/b.py'], 'only the work; a pickle that is not a tool cache stays');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+
+  // What gets in anyway (forced, or a tool Orchez doesn't know) is a finding for the review and a note.
+  const r = await repoWith({ 'pkg/a.py': 'A = 1\n', 'logo.png': '\x89PNG\0old' });
+  try {
+    writeFileSync(join(r.dir, 'Grammar3.8.20.final.0.pickle'), Buffer.from([0x80, 4, 0x95, 0, 0, 0, 0x2e]));
+    mkdirSync(join(r.dir, 'out'), { recursive: true });
+    writeFileSync(join(r.dir, 'out', 'blob.bin'), Buffer.from([0, 1, 2, 3, 0, 255]));
+    writeFileSync(join(r.dir, 'logo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 1]));
+    await r.change({ 'pkg/a.py': 'A = 2\n', 'notes.txt': 'plain text\n' });
+    const found = await diffHygiene(r.dir, r.base, 'HEAD', { python: null });
+    assert.deepEqual(
+      found.map((f) => [f.kind, f.file, f.text]),
+      [
+        ['stray-file', 'Grammar3.8.20.final.0.pickle', '`Grammar3.8.20.final.0.pickle` is a cache a tool wrote (Black’s grammar cache), not part of the work: delete it from the change.'],
+        ['stray-file', 'out/blob.bin', '`out/blob.bin` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".'],
+      ],
+      'a changed binary file that was already there, and new text files, are not findings',
+    );
+    assert.match(secondLookBriefing(found, 'review'), /Black’s grammar cache/);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }

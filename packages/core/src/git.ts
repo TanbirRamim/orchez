@@ -153,6 +153,14 @@ export function hasConflictHunk(text: string): boolean {
 
 const IGNORED_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__', '.orchez']);
 
+/**
+ * What tools write next to the code they check: never the work, even in a project that doesn't
+ * ignore them. Black writes its grammar and file caches into the folder it runs in when its cache
+ * folder is set from an empty variable (S0b-Q4-r3 committed three of them). Only untracked files are
+ * affected: a project that tracks one keeps it.
+ */
+export const TOOL_CACHES = ['__pycache__/', '*.py[cod]', '.mypy_cache/', '.pytest_cache/', '.ruff_cache/', '.hypothesis/', 'Grammar*.pickle', 'PatternGrammar*.pickle', 'cache.*.pickle'];
+
 /** Where Orchez puts things for one turn inside a worktree (the page check's screenshots). Never committed. */
 export const TURN_FOLDER = '.orchez';
 
@@ -408,8 +416,8 @@ export class Workspace {
   }
 
   /**
-   * Files the desktop drops into folders it shows, and the links to a project's installed
-   * dependencies (`extra`): never part of the work, never "unsaved changes".
+   * Files the desktop drops into folders it shows, tools' caches, and the links to a project's
+   * installed dependencies (`extra`): never part of the work, never "unsaved changes".
    */
   ensureExcludes(extra: string[] = []) {
     const p = join(this.repo, '.git', 'info', 'exclude');
@@ -419,7 +427,7 @@ export class Workspace {
     } catch {
       mkdirSync(dirname(p), { recursive: true });
     }
-    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini', `/${TURN_FOLDER}/`, ...extra].filter((l) => !text.split('\n').includes(l));
+    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini', `/${TURN_FOLDER}/`, ...TOOL_CACHES, ...extra].filter((l) => !text.split('\n').includes(l));
     if (missing.length) writeFileSync(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
   }
 
