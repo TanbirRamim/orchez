@@ -80,7 +80,8 @@ export async function proveTests(opts: {
     });
     linkEnvs(dir, project.envs);
     // One file that can't even be collected there must not hide what the others show.
-    const args = `-p no:cacheprovider --continue-on-collection-errors ${files.map(shellQuote).join(' ')}`;
+    // sh runs it (the suite sandbox is macOS only), so the quoting is POSIX's on every host.
+    const args = `-p no:cacheprovider --continue-on-collection-errors ${files.map((f) => shellQuote(f, 'linux')).join(' ')}`;
     const attempt = async (command: string, readPaths: string[]): Promise<TestProof> => {
       const res = await opts.runner.run({
         command,

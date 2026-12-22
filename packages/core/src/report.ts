@@ -157,7 +157,7 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   if (suite && !final && suite.finalTree && suite.finalTree !== suite.baseline?.tree && verified.length) {
     // The checks ran something, but not the whole suite on the code the run ends with. (A run
     // that ran nothing at all is "not tested" already.)
-    notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
+    notes.push({ kind: 'untested', level: 'worth-a-look', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
   }
   // Orchez's maintainability look at the final code, when it is the code the run ended with.
   const hygiene = store.eventsOfType(runId, 'hygiene.checked').at(-1);
