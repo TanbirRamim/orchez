@@ -496,6 +496,12 @@ export const CACHE_EXCLUDES = [
   '.mypy_cache/',
   '.ruff_cache/',
   '.hypothesis/',
+  // Black writes its grammar and file caches into the folder it runs in when its cache folder is
+  // set from an empty variable (S0b-Q4-r3 handed back three). Narrow names, so a project's own
+  // pickles aren't hidden.
+  'Grammar[0-9]*.pickle',
+  'PatternGrammar[0-9]*.pickle',
+  '/cache.*.pickle',
   '.tox/',
   '.nox/',
   '*.egg-info/',

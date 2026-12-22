@@ -163,7 +163,9 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   const hygiene = store.eventsOfType(runId, 'hygiene.checked').at(-1);
   const finalTree = opts.finalTree ?? (store.eventsOfType(runId, 'run.status').filter((e) => e.data.status === 'done' && typeof e.data.tree === 'string').at(-1)?.data.tree as string | undefined);
   if (hygiene && Array.isArray(hygiene.data.findings) && (!finalTree || hygiene.data.tree === finalTree)) {
-    for (const f of hygiene.data.findings as { text: string }[]) notes.push({ kind: 'hygiene', level: 'worth-a-look', text: f.text });
+    // A binary file may be the work (an image the job asked for), so it is only for information
+    // here; the review was already asked about it. A tool's cache never is.
+    for (const f of hygiene.data.findings as { kind?: string; text: string }[]) notes.push({ kind: 'hygiene', level: f.kind === 'binary-file' ? 'info' : 'worth-a-look', text: f.text });
   }
   // New tests that pass on the starting code too can't tell the change from no change.
   const proofs = new Map(store.eventsOfType(runId, 'tests.proof').map((e) => [e.taskId, e.data as unknown as TestProof]));

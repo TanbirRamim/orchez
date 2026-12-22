@@ -13,7 +13,7 @@ import { runProcess, which } from './providers/util.ts';
  */
 
 export interface HygieneFinding {
-  kind: 'unused-import' | 'duplicate-import' | 'leftover' | 'stray-file';
+  kind: 'unused-import' | 'duplicate-import' | 'leftover' | 'stray-file' | 'binary-file';
   file: string;
   line: number | null;
   text: string;
@@ -24,8 +24,8 @@ const MAX_FINDINGS = 12;
 /** Caches tools write into the folder they run in, by file name, and whose they are. */
 const CACHE_FILES: [RegExp, string][] = [
   [/(^|\/)(Pattern)?Grammar\d[\w.]*\.pickle$/, 'Black’s grammar cache'],
-  [/(^|\/)cache\.[^/]*\.pickle$/, 'Black’s file cache'],
-  [/(^|\/)__pycache__\/|\.py[cod]$/, 'Python’s bytecode cache'],
+  [/^cache\.[^/]*\.pickle$/, 'Black’s file cache'],
+  [/(^|\/)__pycache__\/|\.py[co]$/, 'Python’s bytecode cache'],
   [/(^|\/)\.(mypy|pytest|ruff)_cache\//, 'a checker’s cache'],
   [/(^|\/)\.hypothesis\//, 'Hypothesis’s example database'],
 ];
@@ -191,17 +191,23 @@ export async function diffHygiene(repo: string, base: string, head: string, opts
   const binary = new Set(
     numstat.stdout
       .split('\0')
-      .map((l) => /^-\t-\t(.+)$/.exec(l)?.[1])
+      .map((l) => /^-\t-\t([\s\S]+)$/.exec(l)?.[1])
       .filter((p): p is string => !!p),
   );
-  const stray: HygieneFinding[] = [];
+  const caches: HygieneFinding[] = [];
+  const binaries: HygieneFinding[] = [];
   for (const c of changed) {
     if (c.status !== 'A') continue;
     const cache = CACHE_FILES.find(([re]) => re.test(c.path))?.[1];
-    if (cache) stray.push({ kind: 'stray-file', file: c.path, line: null, text: `\`${c.path}\` is a cache a tool wrote (${cache}), not part of the work: delete it from the change.` });
-    else if (binary.has(c.path)) stray.push({ kind: 'stray-file', file: c.path, line: null, text: `\`${c.path}\` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".` });
+    if (cache) caches.push({ kind: 'stray-file', file: c.path, line: null, text: `\`${c.path}\` is a cache a tool wrote (${cache}), not part of the work: delete it from the change.` });
+    // Binary to git: an image or font the job needs, or a file the project marks `-diff`, is too.
+    else if (binary.has(c.path)) binaries.push({ kind: 'binary-file', file: c.path, line: null, text: `\`${c.path}\` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".` });
   }
-  findings.push(...stray.slice(0, 4));
+  // Caches first: they are never the work. A long list ends with how many more there are.
+  const stray = [...caches, ...binaries];
+  const shown = stray.slice(0, 4);
+  if (stray.length > 4) shown[3] = { ...shown[3], text: `${shown[3].text} (And ${stray.length - 4} more new cache or binary file${stray.length - 4 === 1 ? '' : 's'}.)` };
+  findings.push(...shown);
 
   // Python imports: compare each changed file with how it was.
   const py = changed.filter((c) => c.status !== 'D' && c.path.endsWith('.py'));

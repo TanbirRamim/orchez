@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClaudeCliProvider, Engine, Workspace, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { ClaudeCliProvider, Engine, Workspace, envExcludes, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, secondLookBriefing } from '../src/hygiene.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
@@ -532,6 +532,7 @@ test('stray files: caches tools write are never committed, and a new binary file
   try {
     const ws = new Workspace(root);
     await ws.init('stray');
+    ws.ensureExcludes(envExcludes({ envs: [], testCommand: 'python -m pytest' } as unknown as ProjectRef));
     await ws.syncFromMain('maker');
     const wt = ws.worktree('maker');
     const caches = ['Grammar3.8.20.final.0.pickle', 'PatternGrammar3.8.20.final.0.pickle', 'cache.-.88.1.0.0.0.1.0.0.e3b0c4.pickle', 'pkg/__pycache__/a.cpython-38.pyc', '.mypy_cache/3.8/x.json', '.pytest_cache/v/cache/nodeids', '.ruff_cache/0.1/x', '.hypothesis/examples/x', 'pkg/b.pyc'];
@@ -540,10 +541,14 @@ test('stray files: caches tools write are never committed, and a new binary file
       writeFileSync(join(wt, f), 'x');
     }
     writeFileSync(join(wt, 'pkg', 'b.py'), 'B = 1\n');
-    writeFileSync(join(wt, 'data.pickle'), 'fixture');
+    // A project's own pickles, even ones named a bit like Black's, are work.
+    for (const f of ['data.pickle', 'GrammarX.pickle', 'tests/fixtures/cache.v1.pickle']) {
+      mkdirSync(join(wt, f, '..'), { recursive: true });
+      writeFileSync(join(wt, f), 'fixture');
+    }
     await ws.commitAll('maker', 'work');
     const files = (await git(ws.repo, ['ls-tree', '-r', '--name-only', 'agents/maker'])).stdout.split('\n').filter(Boolean);
-    assert.deepEqual(files.filter((f) => f !== 'GOAL.md').sort(), ['data.pickle', 'pkg/b.py'], 'only the work; a pickle that is not a tool cache stays');
+    assert.deepEqual(files.filter((f) => f !== 'GOAL.md').sort(), ['GrammarX.pickle', 'data.pickle', 'pkg/b.py', 'tests/fixtures/cache.v1.pickle'], 'only the work; a pickle that is not a tool cache stays');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -561,11 +566,18 @@ test('stray files: caches tools write are never committed, and a new binary file
       found.map((f) => [f.kind, f.file, f.text]),
       [
         ['stray-file', 'Grammar3.8.20.final.0.pickle', '`Grammar3.8.20.final.0.pickle` is a cache a tool wrote (Black’s grammar cache), not part of the work: delete it from the change.'],
-        ['stray-file', 'out/blob.bin', '`out/blob.bin` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".'],
+        ['binary-file', 'out/blob.bin', '`out/blob.bin` is a new binary file in the change. If a command made it (a cache or build output), delete it; if the job needs it, say why in "concerns".'],
       ],
       'a changed binary file that was already there, and new text files, are not findings',
     );
     assert.match(secondLookBriefing(found, 'review'), /Black’s grammar cache/);
+    // Caches come first and a long list says how many more there are.
+    for (let i = 0; i < 5; i++) writeFileSync(join(r.dir, `a${i}.bin`), Buffer.from([0, i]));
+    writeFileSync(join(r.dir, 'b.pyc'), Buffer.from([0, 9]));
+    await r.change({});
+    const many = await diffHygiene(r.dir, r.base, 'HEAD', { python: null });
+    assert.deepEqual(many.map((f) => f.file), ['Grammar3.8.20.final.0.pickle', 'b.pyc', 'a0.bin', 'a1.bin']);
+    assert.match(many[3].text, /\(And 4 more new cache or binary files\.\)$/);
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }

@@ -113,6 +113,33 @@ test('never folded away: an unmet criterion is blocking, an unconfirmed one and 
   }
 });
 
+test('the second look at the end: a tool’s cache left in the change is worth a look, a new binary file is for information', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    t.store.addEvent(run.id, 'hygiene.checked', {
+      tree: 't',
+      findings: [
+        { kind: 'stray-file', file: 'Grammar3.8.20.final.0.pickle', line: null, text: '`Grammar3.8.20.final.0.pickle` is a cache a tool wrote (Black’s grammar cache), not part of the work: delete it from the change.' },
+        { kind: 'binary-file', file: 'docs/logo.png', line: null, text: '`docs/logo.png` is a new binary file in the change.' },
+        { file: 'a.py', line: 1, text: 'a.py:1 imports `sys` but never uses it.' },
+      ],
+    });
+    const notes = runReport(t.store, run.id, { finalTree: 't' }).notes.filter((n) => n.kind === 'hygiene');
+    assert.deepEqual(
+      notes.map((n) => [n.level, n.text.slice(0, 30)]),
+      [
+        ['worth-a-look', '`Grammar3.8.20.final.0.pickle`'],
+        ['info', '`docs/logo.png` is a new binar'],
+        ['worth-a-look', 'a.py:1 imports `sys` but never'],
+      ],
+      'an image the job asked for can’t be cleared by the team, so it doesn’t make the run amber; an older event without a kind stays worth a look',
+    );
+  } finally {
+    await t.cleanup();
+  }
+});
+
 test('an older run’s plain-string concerns still count as worth a look', async () => {
   const t = setup();
   try {
