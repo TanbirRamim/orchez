@@ -2,9 +2,10 @@ name: Desktop release
 
 # Push a tag like desktop-v0.1.0 (the version in apps/desktop/package.json) to build the
 # desktop app on all three systems and attach it to a draft GitHub release. Publish the draft
-# by hand once the installers are checked. Publishing it copies its latest.json to the
-# `desktop-latest` release, which is where the app's updater looks. (Not "the latest
-# release": CLI releases (v*) become latest too, and they have no latest.json.)
+# by hand once the installers are checked. Publishing it (or later turning a pre-release into a
+# release) copies its latest.json to the `desktop-latest` release, which is where the app's
+# updater looks. (Not "the latest release": CLI releases (v*) become latest too, and they have
+# no latest.json.)
 #
 # Third-party actions are pinned to a commit (the version is in the comment next to each);
 # the release job holds the updater's signing key.
@@ -17,8 +18,9 @@ on:
     tags: ['desktop-v*']
   # Run by hand only from a desktop-v* tag (choose the tag in "Use workflow from").
   workflow_dispatch:
+  # `released`, not `published`: it also fires when a pre-release is made a full release.
   release:
-    types: [published]
+    types: [released]
 
 # Each job asks for write access only if it changes releases.
 permissions:
@@ -200,6 +202,10 @@ jobs:
             echo "::error::latest.json says version $version, the release is $TAG. The updater was not moved."
             exit 1
           fi
+          case "$version" in *-*)
+            echo "::error::$version is a pre-release version: everyone's app would update to it. The updater was not moved."
+            exit 1 ;;
+          esac
       - name: Copy latest.json to the desktop-latest release
         run: |
           if ! gh release view desktop-latest >/dev/null 2>&1; then
