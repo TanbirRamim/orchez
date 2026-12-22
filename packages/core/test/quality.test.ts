@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeCliProvider, Engine, Workspace, envExcludes, passiveLeftovers, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
-import { diffHygiene, findPython, hygienePython, pythonEnv, pythonLookup, secondLookBriefing } from '../src/hygiene.ts';
+import { diffHygiene, findPython, hygienePython, importedNames, pythonEnv, pythonLookup, runSecondLook, secondLookBriefing } from '../src/hygiene.ts';
 import { runProcess } from '../src/providers/util.ts';
 import { proofState, type TestProof } from '../src/proof.ts';
 import { installedVersions, lockDir, pathVenv } from '../src/toolchains.ts';
@@ -705,6 +705,120 @@ test('diffHygiene: file names with spaces, accents, quotes or tabs, and an added
         ...(odd ? ['other/y.py:4 still has `from six import moves`, which this change removed from pkg/q"t\tx.py.'] : []),
       ].sort(),
     );
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: a file moved with git mv is not one the change adds, so it hides no leftover; renames are found however many there are', async () => {
+  const old = 'from distutils.version import LooseVersion\n\nV = LooseVersion("1")\n';
+  const r = await repoWith({ 'pkg/a.py': old, 'pkg/c.py': `${old}# c\n`, 'pkg/y.py': `${old}# y\n` });
+  try {
+    // a.py moves off the old import (LooseVersion goes with it); c.py is only moved.
+    await git(r.dir, ['mv', 'pkg/c.py', 'pkg/d.py']);
+    await r.change({ 'pkg/a.py': 'from packaging.version import Version\n\nV = Version("1")\n' });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), [
+      'pkg/d.py:1 still has `from distutils.version import LooseVersion`, which this change removed from pkg/a.py.',
+      'pkg/y.py:1 still has `from distutils.version import LooseVersion`, which this change removed from pkg/a.py.',
+    ]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+  // diff.renameLimit set low: git would give up on renames and show them as deleted and added.
+  const body = Array.from({ length: 30 }, (_, i) => `def f${i}():\n    return ${i}\n`).join('');
+  const m = await repoWith({ 'pkg/a.py': `from typing_extensions import Self\n${body}`, 'pkg/e.py': `from six import moves\n${body}x = 1\n`, 'pkg/y.py': 'from typing_extensions import Self\nfrom six import moves\n' });
+  try {
+    await git(m.dir, ['config', 'diff.renameLimit', '1']);
+    await git(m.dir, ['mv', 'pkg/a.py', 'pkg/b.py']);
+    await git(m.dir, ['mv', 'pkg/e.py', 'pkg/f.py']);
+    await m.change({ 'pkg/b.py': `from typing import Self\n${body}`, 'pkg/f.py': `import os\n${body}x = 1\n` });
+    assert.deepEqual((await diffHygiene(m.dir, m.base, 'HEAD', { python: null })).map((f) => f.text).sort(), [
+      'pkg/y.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/b.py.',
+      'pkg/y.py:2 still has `from six import moves`, which this change removed from pkg/f.py.',
+    ]);
+  } finally {
+    rmSync(m.dir, { recursive: true, force: true });
+  }
+});
+
+test('diffHygiene: a git grep that fails is a check that didn’t run; a path with a line break is read right', async () => {
+  const r = await repoWith({ 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/y.py': 'from typing_extensions import Self\n# only in y\n' });
+  try {
+    await r.change({ 'pkg/z.py': 'from typing import Self\n' });
+    // y.py's contents are gone from the repository: the diff doesn't need them, git grep does.
+    const blob = (await git(r.dir, ['rev-parse', 'HEAD:pkg/y.py'])).stdout.trim();
+    rmSync(join(r.dir, '.git', 'objects', blob.slice(0, 2), blob.slice(2)));
+    const said: boolean[] = [];
+    assert.deepEqual(await diffHygiene(r.dir, r.base, 'HEAD', { python: null, onPatterns: (ok) => said.push(ok) }), []);
+    assert.deepEqual(said, [false]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+  if (process.platform === 'win32') return; // no line breaks in Windows file names
+  const n = await repoWith({ 'pkg/z.py': 'from typing_extensions import Self\n', 'pkg/n\nl.py': 'from typing_extensions import Self\n' });
+  try {
+    await n.change({ 'pkg/z.py': 'from typing import Self\n' });
+    assert.deepEqual((await diffHygiene(n.dir, n.base, 'HEAD', { python: null })).map((f) => f.text), ['pkg/n\nl.py:1 still has `from typing_extensions import Self`, which this change removed from pkg/z.py.']);
+  } finally {
+    rmSync(n.dir, { recursive: true, force: true });
+  }
+});
+
+test('importedNames: TypeScript type imports give the names, not "type"', () => {
+  assert.deepEqual(importedNames("import type T from 'x';"), ['T']);
+  assert.deepEqual(importedNames("import type { T, U as V } from 'x';"), ['T', 'V']);
+  assert.deepEqual(importedNames("import { type T, U } from 'x';"), ['T', 'U']);
+  // A default import or a name that is itself called type.
+  assert.deepEqual(importedNames("import type from 'x';"), ['type']);
+  assert.deepEqual(importedNames("import { type, U } from 'x';"), ['type', 'U']);
+});
+
+test('diffHygiene: names from a Python import over several lines, a type import and a comment decide whether an import moved', async () => {
+  const r = await repoWith({
+    'pkg/old.py': 'from helpers import (\n    thing,\n    other,\n)\n\nthing()\nother()\n',
+    'pkg/y.py': 'from helpers import (\n    thing,\n)\n\nthing()\n',
+    'src/old.ts': "import type { Opts } from './types';\nimport { helper } from './util';\nexport const f = (o: Opts) => helper(o);\n",
+    'src/w.ts': "import type { Opts } from './types';\nimport { helper } from './util';\nexport const g = (o: Opts) => helper(o);\n",
+  });
+  try {
+    await r.change({
+      // A migration: old.py still uses thing and other, from somewhere else; a new file is on the old import.
+      'pkg/old.py': 'from newhelpers import thing, other\n\nthing()\nother()\n',
+      'pkg/new.py': 'from helpers import (\n    thing,\n)\n\nthing()\n',
+      // A move: f goes to z.ts with its imports. old.ts says "type" and names helper only in a comment.
+      'src/old.ts': '// helper moved to z.ts\nexport type X = number;\n',
+      'src/z.ts': "import type { Opts } from './types';\nimport { helper } from './util';\nexport const f = (o: Opts) => helper(o);\n",
+    });
+    assert.deepEqual((await diffHygiene(r.dir, r.base, 'HEAD', { python: null })).map((f) => f.text), [
+      'pkg/new.py:1 still has `from helpers import (`, which this change removed from pkg/old.py.',
+      'pkg/y.py:1 still has `from helpers import (`, which this change removed from pkg/old.py.',
+    ]);
+  } finally {
+    rmSync(r.dir, { recursive: true, force: true });
+  }
+});
+
+test('secondLookBriefing: the leftover check finding nothing is never "none found"; it can miss cases', () => {
+  for (const opts of [{}, { importsChecked: true }, { importsChecked: true, patternsChecked: true, strayChecked: true }]) {
+    const brief = secondLookBriefing([], 'review', opts);
+    assert.doesNotMatch(brief, /no file still on a pattern/);
+    assert.match(brief, /Orchez’s leftover check flagged nothing; it can miss cases, so look for code still on the old pattern yourself\./);
+  }
+  // When it couldn't run, it says that instead.
+  assert.doesNotMatch(secondLookBriefing([], 'review', { patternsChecked: false }), /flagged nothing/);
+  assert.match(secondLookBriefing([], 'review', { importsChecked: true }), /Orchez found no unused or doubled imports and no stray cache or binary file\./);
+});
+
+test('runSecondLook: a look that fails part way counts for nothing', async () => {
+  const r = await repoWith({ 'pkg/a.py': 'import os\n' });
+  try {
+    await r.change({ 'pkg/a.py': 'import os\nprint(os.sep)\n' });
+    // The Python lookup throws after the binary-file list ran.
+    const look = await runSecondLook(r.dir, r.base, 'HEAD', { pythons: { get: async () => { throw new Error('boom'); }, forget: () => {} } });
+    assert.deepEqual(look, { findings: [], importsUnread: [], patternsChecked: false, strayChecked: false });
+    assert.match(secondLookBriefing(look.findings, 'review', look), /Orchez couldn’t run its second look here/);
+    const ok = await runSecondLook(r.dir, r.base, 'HEAD', { python: null });
+    assert.deepEqual(ok, { findings: [], importsChecked: false, importsUnread: [], patternsChecked: true, strayChecked: true });
   } finally {
     rmSync(r.dir, { recursive: true, force: true });
   }

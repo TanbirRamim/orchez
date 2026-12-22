@@ -19,7 +19,7 @@ import { configuredDaemonPort, servedPorts } from './ports.ts';
 import { amberNotes, doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
-import { diffHygiene } from './hygiene.ts';
+import { runSecondLook } from './hygiene.ts';
 import { installedVersions, pathVenv, provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
@@ -1115,21 +1115,10 @@ export class Engine {
             const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
             // What a maintainability look still finds in the final code is a note.
             if (run.project) {
-              // Whether Python imports were checked goes with it, so the report never implies they were.
-              let imports: { importsChecked: boolean; importsUnread: string[] } | null = null;
-              let patternsChecked = true;
-              let strayChecked = true;
-              const findings = await diffHygiene(this.ws(run).repo, run.project.base, 'main', {
-                onImports: (ok, unread) => (imports = { importsChecked: ok, importsUnread: unread }),
-                onPatterns: (ok) => (patternsChecked = ok),
-                onStray: (ok) => (strayChecked = ok),
-              }).catch(() => {
-                // The look failed: the report says what went unchecked instead of nothing.
-                patternsChecked = false;
-                strayChecked = false;
-                return [];
-              });
-              if (findings) this.emit(runId, 'hygiene.checked', { tree, findings, patternsChecked, strayChecked, ...(imports ?? {}) });
+              // What was looked at goes with it, so the report never implies more was; a look that
+              // failed part way counts for nothing (runSecondLook).
+              const look = await runSecondLook(this.ws(run).repo, run.project.base, 'main');
+              this.emit(runId, 'hygiene.checked', { tree, ...look });
             }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;

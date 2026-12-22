@@ -1,8 +1,8 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, fstatSync, lstatSync, mkdirSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join, posix, relative, sep } from 'node:path';
 import { READ_CHECK, UnsafePathError, openNoFollow, resolveInside, writeFilesInside } from './safe-path.ts';
-import { findExecutable, gitPlatformConfig, looksLikePath } from './platform/index.ts';
+import { findExecutable, gitPlatformConfig, killTree, looksLikePath } from './platform/index.ts';
 
 export class GitError extends Error {
   constructor(
@@ -89,7 +89,7 @@ export function git(
   opts: { allowFail?: boolean; env?: Record<string, string>; timeoutMs?: number } = {},
 ): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((res, rej) => {
-    execFile(
+    const child = spawn(
       GIT(),
       // No hooks, no file-system monitor, no transports: nothing in a repository's config or
       // folders gets to start a program. Orchez never fetches or pushes. No background upkeep
@@ -99,30 +99,74 @@ export function git(
       ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...gitPlatformConfig(), ...args],
       {
         cwd,
-        maxBuffer: 32 * 1024 * 1024,
         // Our own variables (a temporary index for the hand-back) go on after the GIT_* sweep.
         env: { ...gitEnv(), ...opts.env },
         windowsHide: true,
-        ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}),
-      },
-      (err, stdout, stderr) => {
-        const raw = err ? (err as unknown as { code?: number | string }).code : 0;
-        const code = typeof raw === 'number' ? raw : err ? 1 : 0;
-        // Git that can't start (not installed, or a Mac without the tools or the licence) fails
-        // the same way every time, even with allowFail: say what to do instead.
-        // ENOENT is also what a missing working folder gives; that one is not about git.
-        const setup = err ? ((err as NodeJS.ErrnoException).code === 'ENOENT' ? (existsSync(cwd) ? GIT_MISSING : null) : explainGitFailure(String(stderr))) : null;
-        if (setup) {
-          rej(new GitError(setup, String(stderr), typeof code === 'number' ? code : 1));
-        } else if (err && !opts.allowFail) {
-          rej(new GitError(`git ${args.join(' ')} failed: ${stderr || err.message}`, String(stderr), typeof code === 'number' ? code : 1));
-        } else {
-          res({ stdout: String(stdout), stderr: String(stderr), code: typeof code === 'number' ? code : 1 });
-        }
+        // Its own process group, so stopping it reaches what it started (see stop).
+        detached: process.platform !== 'win32',
       },
     );
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    let read = 0;
+    // Output past MAX_OUTPUT, or a timeout, stops git with everything it started, and git()
+    // answers only once it has exited. Ending just the first process isn't enough: on Windows
+    // that is Git for Windows' git.exe, which starts the real git, and the real one kept running
+    // in the folder, so the folder couldn't be deleted.
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (child.pid) killTree(child.pid, 'SIGTERM');
+      // One that ignores that, or something still holding its output, doesn't keep git() waiting.
+      setTimeout(() => {
+        if (child.pid && child.exitCode === null && child.signalCode === null) killTree(child.pid, 'SIGKILL');
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, 5000).unref();
+    };
+    const timer = opts.timeoutMs ? setTimeout(stop, opts.timeoutMs) : null;
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (stopped) return;
+      read += chunk.length;
+      if (read > MAX_OUTPUT) stop();
+      else out.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stopped) return;
+      read += chunk.length;
+      if (read > MAX_OUTPUT) stop();
+      else err.push(chunk);
+    });
+    let settled = false;
+    const finish = (failure: (Error & { code?: number | string }) | null, exitCode: number | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const stdout = Buffer.concat(out).toString('utf8');
+      const stderr = Buffer.concat(err).toString('utf8');
+      // Stopped is failed, even if git managed to exit 0 first: its output was cut short.
+      const failed = failure ?? (stopped || exitCode !== 0 ? new Error(stopped ? 'its output was too large, or it took too long' : `exit code ${exitCode}`) : null);
+      const code = failure ? 1 : stopped || exitCode === null ? (failed ? 1 : 0) : exitCode;
+      // Git that can't start (not installed, or a Mac without the tools or the licence) fails
+      // the same way every time, even with allowFail: say what to do instead.
+      // ENOENT is also what a missing working folder gives; that one is not about git.
+      const setup = failed ? (failure?.code === 'ENOENT' ? (existsSync(cwd) ? GIT_MISSING : null) : explainGitFailure(stderr)) : null;
+      if (setup) rej(new GitError(setup, stderr, code));
+      else if (failed && !opts.allowFail) rej(new GitError(`git ${args.join(' ')} failed: ${stderr || failed.message}`, stderr, code));
+      else res({ stdout, stderr, code });
+    };
+    child.on('error', (e) => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      finish(e, null);
+    });
+    child.on('close', (exitCode) => finish(null, exitCode));
   });
 }
+
+/** The most output git() reads from one git command. */
+const MAX_OUTPUT = 32 * 1024 * 1024;
 
 const MAX_SCAN = 4 * 1024 * 1024;
 

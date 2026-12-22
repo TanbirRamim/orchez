@@ -20,7 +20,7 @@ import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.
 import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
 import { toolchainRules } from './toolchains.ts';
-import { diffHygiene, secondLookBriefing } from './hygiene.ts';
+import { runSecondLook, secondLookBriefing } from './hygiene.ts';
 import { proofBriefing, proveTests, provesWithPytest, type TestProof } from './proof.ts';
 import { approachBriefing, suggestedApproach, type ApproachRecord } from './approach.ts';
 
@@ -280,26 +280,8 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     let secondLook: string | null = null;
     if (verifying && run.project && !conflicts.length) {
       const project = run.project;
-      let importsChecked: boolean | undefined;
-      let importsUnread: string[] = [];
-      let patternsChecked: boolean | undefined;
-      let strayChecked: boolean | undefined;
-      const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id), {
-        onImports: (ok, unread) => {
-          importsChecked = ok;
-          importsUnread = unread;
-        },
-        onPatterns: (ok) => (patternsChecked = ok),
-        onStray: (ok) => (strayChecked = ok),
-      }).catch(() => {
-        // The look failed part way: nothing it said counts.
-        importsChecked = undefined;
-        importsUnread = [];
-        patternsChecked = false;
-        strayChecked = false;
-        return [];
-      });
-      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked, importsUnread, patternsChecked, strayChecked });
+      const look = await runSecondLook(ws.repo, project.base, ws.branch(agent.id));
+      secondLook = secondLookBriefing(look.findings, pick.kind === 'review' ? 'review' : 'check', look);
     }
     // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
     if (verifying && secondLook !== null) {

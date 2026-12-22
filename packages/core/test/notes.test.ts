@@ -152,9 +152,12 @@ test('the second look at the end: Python imports it couldn’t check or read are
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], importsChecked: true, importsUnread: [] });
     assert.deepEqual(hygieneNotes(), []);
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], patternsChecked: false });
-    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git’s diff failed or was too large).']]);
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git failed, or its output was too large).']]);
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], strayChecked: false });
     assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t tell whether the final code adds binary files (git’s list of them failed).']]);
+    // The look failed before it could say anything: one note, imports included.
+    t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [], patternsChecked: false, strayChecked: false });
+    assert.deepEqual(hygieneNotes().map((n) => [n.level, n.text]), [['info', 'Orchez couldn’t run its second look at the final code, so unused or doubled imports, files still on a pattern the change removed, and new caches or binary files went unchecked.']]);
     // Older events say nothing about imports.
     t.store.addEvent(run.id, 'hygiene.checked', { tree: 't', findings: [] });
     assert.deepEqual(hygieneNotes(), []);

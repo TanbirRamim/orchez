@@ -44,13 +44,15 @@ function importsModule(text: string, mod: string): boolean {
 /** The names an import line binds: `from m import a, b as c` gives a and c; `import x.y` gives x. */
 export function importedNames(line: string): string[] {
   const py = /^from\s+[\w.]+\s+import\s+\(?([^)]*)\)?$/.exec(line)?.[1] ?? (/['"]/.test(line) ? null : /^import\s+(.+)$/.exec(line)?.[1]);
-  const js = /^import\s+(.+?)\s+from\s+['"]/.exec(line)?.[1] ?? /^(?:const|let|var)\s+(.+?)\s*=\s*require\(/.exec(line)?.[1];
+  // `import type T` and `import type { T }` bind T (a default import called type is `import type from`).
+  const js = /^import\s+(?:type\s+)?(.+?)\s+from\s+['"]/.exec(line)?.[1] ?? /^(?:const|let|var)\s+(.+?)\s*=\s*require\(/.exec(line)?.[1];
   const clause = py ?? js;
   if (!clause) return [];
   return clause
     .replace(/[{}]/g, ',')
     .split(',')
-    .map((p) => p.trim().split(/\s+as\s+|\s*:\s*/).pop()!.trim().split('.')[0])
+    // `{ type T, U }`: T is the name, not "type".
+    .map((p) => p.trim().replace(/^type\s+(?=[A-Za-z_$])/, '').split(/\s+as\s+|\s*:\s*/).pop()!.trim().split('.')[0])
     .filter((n) => /^[A-Za-z_$][\w$]*$/.test(n));
 }
 
@@ -58,6 +60,51 @@ export function importedNames(line: string): string[] {
 const bare = (line: string) => line.replace(/\s+(#|\/\/).*$/, '').trim();
 
 const extOf = (p: string) => /\.([A-Za-z0-9]+)$/.exec(p)?.[1].toLowerCase() ?? '';
+
+/**
+ * A Python import over several lines (`from x import (` up to `)`) as one statement, read from
+ * the file it was in, so all its names count; any other line as it is.
+ */
+function wholeImport(text: string, src: string | null): string {
+  if (!src || !/^from\s+[\w.]+\s+import\s+\([^)]*$/.test(text)) return text;
+  const lines = src.split('\n');
+  const at = lines.findIndex((l) => bare(l) === text);
+  if (at < 0) return text;
+  const parts: string[] = [];
+  for (const l of lines.slice(at)) {
+    parts.push(bare(l));
+    if (l.includes(')')) break;
+  }
+  return parts.join(' ');
+}
+
+/** A file without its whole-line comments: a name only mentioned there isn't used. */
+function withoutComments(path: string, src: string): string {
+  const comment = extOf(path) === 'py' ? /^\s*#/ : /^\s*(\/\/|\/\*|\*)/;
+  return src
+    .split('\n')
+    .filter((l) => !comment.test(l))
+    .join('\n');
+}
+
+/**
+ * `git grep -z -n` output, one hit per record: `<tree>:<path>` NUL `<line>` NUL `<text>` and a
+ * line break. The path may itself hold a line break; the text can't.
+ */
+function grepHits(out: string, tree: string): { file: string; line: number; text: string }[] {
+  const hits: { file: string; line: number; text: string }[] = [];
+  for (let i = 0; i < out.length; ) {
+    const a = out.indexOf('\0', i);
+    const b = a < 0 ? -1 : out.indexOf('\0', a + 1);
+    if (b < 0) break;
+    const end = out.indexOf('\n', b + 1);
+    const c = end < 0 ? out.length : end;
+    const path = out.slice(i, a);
+    if (path.startsWith(`${tree}:`)) hits.push({ file: path.slice(tree.length + 1), line: Number(out.slice(a + 1, b)), text: out.slice(b + 1, c) });
+    i = c + 1;
+  }
+  return hits;
+}
 
 /** Lines that are imports, in Python or JavaScript/TypeScript. */
 const IMPORT_LINE = /^(?:from\s+[\w.]+\s+import\s+.+|import\s+[\w.]+(?:\s+as\s+\w+)?(?:\s*,\s*[\w.]+(?:\s+as\s+\w+)?)*|import\s+.+\s+from\s+['"][^'"]+['"];?|(?:const|let|var)\s+.+=\s*require\(['"][^'"]+['"]\);?)$/;
@@ -299,7 +346,7 @@ async function pythonFindings(files: Record<string, string>, python: PythonCmd |
   }
 }
 
-/** A path from a diff's `+++ b/...` line: git quotes unusual names C-style and ends one with a space with a tab. */
+/** A path from a diff's `--- a/...` or `+++ b/...` line: git quotes unusual names C-style and ends one with a space with a tab. */
 function diffPath(raw: string): string {
   let p = raw.replace(/\t$/, '');
   if (p.startsWith('"') && p.endsWith('"')) {
@@ -323,7 +370,7 @@ function diffPath(raw: string): string {
     }
     p = Buffer.from(bytes).toString('utf8');
   }
-  return p.replace(/^b\//, '');
+  return p.replace(/^[ab]\//, '');
 }
 
 async function show(repo: string, ref: string, path: string): Promise<string | null> {
@@ -447,25 +494,38 @@ export async function diffHygiene(
   // pattern to compare, and a deleted vendored file could make the diff huge). The person's diff
   // settings (an external tool, colour, other prefixes, textconv) are turned off, and the paths
   // Orchez writes are left out here.
-  const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', '-M', '-U0', '--diff-filter=MR', base, head], { allowFail: true });
-  // A failed diff, or one cut short at git()'s buffer, didn't look: say so instead of "none found".
-  const patternsChecked = diff.code === 0;
-  opts.onPatterns?.(patternsChecked);
+  // `-l0`: renames are found however many files there are (past diff.renameLimit, git would
+  // quietly show them as deleted and added, and their removals would go unread).
+  const renames = ['-M', '-l0'];
+  const diff = await git(repo, ['-c', 'core.quotePath=false', 'diff', '--no-ext-diff', '--no-color', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...renames, '-U0', '--diff-filter=MR', base, head], { allowFail: true });
+  // The files the change really adds, with the same rename detection: a file only moved
+  // (`git mv`) is not new, and must not count as one that took up the old pattern.
+  const fresh = await git(repo, ['diff', ...renames, '--name-only', '-z', '--diff-filter=A', base, head], { allowFail: true });
+  // A failed diff or list, one cut short at git()'s limit, or renames git gave up on: didn't
+  // look, so say so instead of "none found".
+  let patternsChecked = diff.code === 0 && fresh.code === 0 && !/rename detection was skipped/.test(diff.stderr + fresh.stderr);
   const removed = new Map<string, Set<string>>();
   const added = new Set<string>();
+  // Where a renamed file was, to read how it started.
+  const source = new Map<string, string>();
   let file = '';
+  let from = '';
   let header = false;
   for (const line of patternsChecked ? diff.stdout.split('\n') : []) {
     // `---`/`+++` are headers only between `diff --git` and the first hunk: an added line "++ x" shows as "+++ x".
     if (line.startsWith('diff --git ')) {
       header = true;
       file = '';
+      from = '';
       continue;
     }
     if (header) {
       // A side that isn't there (/dev/null) has no lines of a file to compare.
-      if (line.startsWith('+++ ')) file = line === '+++ /dev/null' ? '' : diffPath(line.slice(4));
-      else if (line.startsWith('@@')) header = false;
+      if (line.startsWith('--- ')) from = line === '--- /dev/null' ? '' : diffPath(line.slice(4));
+      else if (line.startsWith('+++ ')) {
+        file = line === '+++ /dev/null' ? '' : diffPath(line.slice(4));
+        if (file && from) source.set(file, from);
+      } else if (line.startsWith('@@')) header = false;
       continue;
     }
     if (line.startsWith('@@') || !file || skip(file)) continue;
@@ -484,7 +544,12 @@ export async function diffHygiene(
     if (!heads.has(f)) heads.set(f, (await show(repo, head, f)) ?? '');
     return heads.get(f)!;
   };
-  const addedFiles = new Set(changed.filter((c) => c.status === 'A').map((c) => c.path));
+  const addedFiles = new Set(patternsChecked ? fresh.stdout.split('\0').filter(Boolean) : []);
+  const bases = new Map<string, string | null>();
+  const baseOf = async (f: string) => {
+    if (!bases.has(f)) bases.set(f, await show(repo, base, source.get(f) ?? f));
+    return bases.get(f)!;
+  };
   for (const [text, from] of removed) {
     // Only where the module is gone from a file is it an old pattern: `from typing import Optional`
     // folded into `from typing import Literal, Optional` is the same pattern, tidied.
@@ -494,20 +559,23 @@ export async function diffHygiene(
     if (!gone.length) continue;
     // `-z`: path, line and text split by NUL, whatever the path holds; --no-column whatever grep.column says.
     const grep = await git(repo, ['-c', 'core.quotePath=false', 'grep', '--no-color', '--no-column', '-n', '-z', '-F', '-I', '-e', text, head], { allowFail: true });
-    const all = grep.stdout
-      .split('\n')
-      .map((l) => l.split('\0'))
-      .filter((p) => p.length >= 3 && p[0].startsWith(`${head}:`))
-      .map((p) => ({ file: p[0].slice(head.length + 1), line: Number(p[1]), text: p.slice(2).join('\0') }))
-      .filter((h) => bare(h.text) === text && !skip(h.file));
+    // 1 is no hits; anything else, or output cut short at git()'s limit, is a look that didn't run.
+    if (grep.code !== 0 && (grep.code !== 1 || grep.stdout || grep.stderr.trim())) {
+      patternsChecked = false;
+      continue;
+    }
+    const all = grepHits(grep.stdout, head).filter((h) => bare(h.text) === text && !skip(h.file));
     // Moved, not removed: the change wrote it again (in a file it changed or adds, as a refactor
     // that splits a module does) and the files it came from no longer use what it imports. When
     // they still do, the import was replaced, and every file on the old one is a leftover,
     // a file the change adds included.
-    const names = importedNames(text);
+    // A Python import over several lines counts with all its names, from the file it was in.
+    let statement = text;
+    for (const f of gone) if (statement === text) statement = wholeImport(text, await baseOf(f));
+    const names = importedNames(statement);
     const movedOut = async () => {
       for (const f of gone) {
-        const now = await headOf(f);
+        const now = withoutComments(f, await headOf(f));
         if (names.some((n) => new RegExp(`(^|[^\\w$])${n.replace(/\$/g, '\\$')}([^\\w$]|$)`, 'm').test(now))) return false;
       }
       return true;
@@ -520,7 +588,40 @@ export async function diffHygiene(
       findings.push({ kind: 'leftover', file: h.file, line: h.line, text: `${h.file}:${h.line} still has \`${text}\`, which this change removed from ${where}${gone.length > 2 ? ` and ${gone.length - 2} more` : ''}.` });
     }
   }
+  opts.onPatterns?.(patternsChecked);
   return findings.slice(0, MAX_FINDINGS);
+}
+
+/** What the second look found, and what it really looked at (for secondLookBriefing and the report). */
+export interface SecondLook {
+  findings: HygieneFinding[];
+  /** Undefined when the change has no Python files, or the look failed before it got to them. */
+  importsChecked?: boolean;
+  importsUnread: string[];
+  patternsChecked: boolean;
+  strayChecked: boolean;
+}
+
+/**
+ * diffHygiene with what it looked at. A look that throws part way counts for nothing, so
+ * nothing it said before is taken as checked.
+ */
+export async function runSecondLook(repo: string, base: string, head: string, opts: Omit<Parameters<typeof diffHygiene>[3], 'onImports' | 'onPatterns' | 'onStray'> = {}): Promise<SecondLook> {
+  const look: SecondLook = { findings: [], importsUnread: [], patternsChecked: true, strayChecked: true };
+  try {
+    look.findings = await diffHygiene(repo, base, head, {
+      ...opts,
+      onImports: (ok, unread) => {
+        look.importsChecked = ok;
+        look.importsUnread = unread;
+      },
+      onPatterns: (ok) => (look.patternsChecked = ok),
+      onStray: (ok) => (look.strayChecked = ok),
+    });
+    return look;
+  } catch {
+    return { findings: [], importsUnread: [], patternsChecked: false, strayChecked: false };
+  }
 }
 
 /** The second look, for a review or a check of code: Orchez's findings, and what only reading can find. */
@@ -549,7 +650,7 @@ export function secondLookBriefing(
   else if (opts.importsChecked === undefined) gaps.push('Orchez reads imports in Python files only, so check the imports in the files this change touches yourself.');
   if (n && !nothing) gaps.push(`Orchez couldn’t read the imports in ${n} changed Python file${n === 1 ? '' : 's'} (${unread.slice(0, 5).join(', ')}${n > 5 ? ` and ${n - 5} more` : ''}), so read ${n === 1 ? 'it' : 'those'} for unused or doubled imports yourself.`);
   if (!nothing && opts.strayChecked === false) gaps.push('Orchez couldn’t tell whether the change adds binary files (git’s list of them failed), so look at the new files yourself.');
-  if (!nothing && opts.patternsChecked === false) gaps.push('Orchez couldn’t look for files still on a pattern the change removed (git’s diff failed or was too large), so look for them yourself.');
+  if (!nothing && opts.patternsChecked === false) gaps.push('Orchez couldn’t look for files still on a pattern the change removed (git failed, or its output was too large), so look for them yourself.');
   if (findings.length) {
     lines.push('Orchez compared the change with the starting code and found:', ...findings.map((f) => `- ${f.text}`));
     lines.push(
@@ -558,14 +659,16 @@ export function secondLookBriefing(
       'A file being an example, a test or outside the main package is not a reason to leave it on a pattern the change removes.',
     );
   } else if (!nothing) {
-    // Only what was really looked at is "none found".
+    // Only what was really looked at is "none found". The leftover check is never on that list:
+    // it is a guess from the diff (a moved import, a pattern spread over lines), and its silence
+    // is no guarantee.
     const none = [
       ...(opts.importsChecked === true && !n ? ['no unused or doubled imports'] : []),
       opts.strayChecked === false ? 'no stray cache' : 'no stray cache or binary file',
-      ...(opts.patternsChecked === false ? [] : ['no file still on a pattern the change removed']),
       ...(opts.importsChecked === true && n ? ['no unused or doubled imports in the Python files it could read'] : []),
     ];
     lines.push(`Orchez found ${none.length === 1 ? none[0] : `${none.slice(0, -1).join(', ')}${none.length > 2 ? ',' : ''} and ${none.at(-1)}`}.`);
+    if (opts.patternsChecked !== false) lines.push('Orchez’s leftover check flagged nothing; it can miss cases, so look for code still on the old pattern yourself.');
   }
   lines.push(...gaps);
   lines.push(
