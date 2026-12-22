@@ -1067,8 +1067,8 @@ export class Engine {
 
   /**
    * A one-task job doesn't need a separate final check when the task's review approved exactly the
-   * code the run ends with and the whole test suite ran on that code, by Orchez or by the reviewer
-   * itself, with no failure that wasn't there before: the check would run the same again.
+   * code the run ends with and the whole test suite passed on that code, run by Orchez or by the
+   * reviewer itself: the check would run the same again. Old failures keep the check.
    * Orchez marks it done without a turn and says why. Anything else (more tasks, no test command,
    * a review that only relied on the maker's own run or ran some other command, a change since the
    * review, a check the person added) keeps the check.
@@ -1096,7 +1096,9 @@ export class Engine {
     const baseline = suiteBaseline(this.store, runId);
     if (!reusableEvidence(records, tree, command, baseline)) return;
     const ran = records.filter((r) => r.tree === tree && r.command === command && r.counts && (r.by === 'orchez' || r.by === last.agentId)).at(-1);
-    if (!ran || !['passed', 'known-failures'].includes(judgeSuite(ran, baseline).state)) return;
+    // Only a fully passing run: with old failures in it, a runner that stops at the first failure
+    // (cargo, pnpm -r, a bail setting) never ran the tests after it, and nobody can tell from here.
+    if (!ran || judgeSuite(ran, baseline).state !== 'passed') return;
     const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
     if (now !== tree) return;
     const reviewer = this.store.getAgent(runId, w.reviewer)?.name ?? w.reviewer;

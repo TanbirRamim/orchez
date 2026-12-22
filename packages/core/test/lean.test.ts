@@ -288,7 +288,7 @@ test('no sandbox of Orchez’s own: no baseline, and the reason is recorded', as
 });
 
 test('a check that approves with a concern ends the run amber, "with notes", and says what', async () => {
-  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { concerns: ['At width 1 a wide character becomes a space.'], steps: [pytest(PASS_WITH_OLD, true)] })] });
+  const p = new Scripted({ fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)] })], review: [review('approve', { concerns: ['At width 1 a wide character becomes a space.'], steps: [pytest(PASS_WITH_OLD, true)] })], check: [readCheck] });
   const t = await setupLean(p);
   try {
     const run = await t.go();
@@ -352,7 +352,7 @@ test('the feed says what the suite showed, which check was skipped and why, and 
 
 test('Orchez runs the suite on the handed-over code when the maker didn’t, once per change, and the review relies on it', async () => {
   const p = new Scripted({ fix: [fixTurn({ before: [{ tool: 'Bash', command: 'python3 -m pytest tests/test_app.py | tail -1', failed: false, output: '1 passed' }] })], review: [review('approve', { steps: [] })] });
-  const runner = new FakeRunner({}, { ok: false, output: PASS_WITH_OLD });
+  const runner = new FakeRunner({}, { ok: true, output: '11 passed in 0.5s' });
   const t = await setupLean(p, runner, { protectedPorts: () => [4317, 52011] });
   try {
     const run = await t.go();
@@ -368,15 +368,35 @@ test('Orchez runs the suite on the handed-over code when the maker didn’t, onc
     assert.ok(runner.calls[1].denyWrite.includes(join(run.workspace, 'main')));
     assert.equal(existsSync(copy), false, 'the copy is gone afterwards');
     const rec = t.store.eventsOfType(run.id, 'suite.run').map((e) => e.data);
-    assert.deepEqual(rec.map((r) => [r.by, r.outcome, r.taskId]), [['orchez', 'failed', 'T1']]);
+    assert.deepEqual(rec.map((r) => [r.by, r.outcome, r.taskId]), [['orchez', 'passed', 'T1']]);
     const line = t.store.eventsOfType(run.id, 'suite.run').map((e) => describeEvent(e))[0];
-    assert.match(line?.text ?? '', /^Orchez ran `python3 -m pytest` on the handed-over commit [0-9a-f]{7}: 10 passed, 1 failed/);
+    assert.match(line?.text ?? '', /^Orchez ran `python3 -m pytest` on the handed-over commit [0-9a-f]{7}: 11 passed/);
     const rev = prompts(p, /## Your turn: REVIEW T1/)[0];
     assert.match(rev.prompt, /Orchez ran `python3 -m pytest` on commit [0-9a-f]{7}, the exact code you are reviewing/);
     const report = runReport(t.store, run.id);
     assert.equal(report.verified.find((v) => v.taskId === 'T1')?.reused?.by, 'orchez');
     assert.equal(report.verified.find((v) => v.taskId === 'T2')?.coveredBy, 'T1');
-    assert.equal(report.suite?.final?.verdict.state, 'known-failures');
+    assert.equal(report.suite?.final?.verdict.state, 'passed');
+  } finally {
+    await t.cleanup();
+  }
+});
+
+test('only old failures on the reviewed code never skip the final check: a runner that stops at the first failure would hide a new one', async () => {
+  // Orchez's run on the handed-over code shows only the starting commit's failure. The review can
+  // lean on it, but the final check still runs: tests after that failure may never have run.
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })], check: [check] });
+  const t = await setupLean(p, new FakeRunner({}, { ok: false, output: PASS_WITH_OLD }));
+  try {
+    const run = await t.go();
+    assert.equal(run.status, 'done', run.statusNote ?? '');
+    const report = runReport(t.store, run.id);
+    assert.equal(report.verified.find((v) => v.taskId === 'T1')?.reused?.by, 'orchez');
+    assert.equal(report.verified.find((v) => v.taskId === 'T2')?.coveredBy, undefined);
+    assert.equal(prompts(p, /## Your turn: T2/).length, 1, 'the final check ran');
+    // And the review was told the old failure may have stopped the run early.
+    assert.match(prompts(p, /## Your turn: REVIEW T1/)[0].prompt, /stop at the first failure/);
   } finally {
     await t.cleanup();
   }
@@ -455,7 +475,7 @@ test('files git ignores in the maker’s folder: its own run isn’t evidence fo
     seen.push(existsSync(join(req.cwd, 'build', 'gen.py')));
     return run0(req);
   };
-  const p = new Scripted({ fix: [building], review: [review('approve', { steps: [] })] });
+  const p = new Scripted({ fix: [building], review: [review('approve', { steps: [] })], check: [readCheck] });
   const t = await setupLean(p, runner);
   try {
     const run = await t.go();
@@ -487,7 +507,7 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
       child.kill('SIGKILL');
     }
   };
-  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })] });
+  const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })], check: [readCheck] });
   const t = await setupLean(p, runner);
   store = t.store;
   try {
