@@ -348,6 +348,7 @@ export class Engine {
           await ws.addDetached(dir, project.base);
           return ws.head(`${project.base}^{tree}`);
         });
+        if (ac.signal.aborted) return stopped();
         linkEnvs(dir, project.envs);
         let pid: number | null = null;
         const res = await runner.run({

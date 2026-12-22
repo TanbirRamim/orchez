@@ -590,6 +590,8 @@ export function defaultSuiteRunner(platform: NodeJS.Platform = process.platform)
   if (platform !== 'darwin' || !existsSync(SANDBOX_EXEC)) return null;
   return {
     async run(req) {
+      // Stopped already (while it waited for the git lock, say): an abort event won't come again.
+      if (req.signal?.aborted) return { ok: false, output: '', timedOut: false, ms: 0 };
       mkdirSync(req.tmp, { recursive: true, mode: 0o700 });
       // The environment the agents' own runs see, less secrets: nothing that changes what the code
       // under test prints (NO_COLOR or FORCE_COLOR fail dozens of a terminal library's tests).

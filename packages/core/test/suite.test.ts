@@ -467,3 +467,18 @@ test('the baseline sandbox stops a suite that runs too long', { skip: !darwin &&
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('the baseline sandbox runs nothing when it is stopped before it starts', { skip: !darwin && 'Orchez has its own sandbox on macOS only' }, async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'oz-suite-')));
+  try {
+    const ac = new AbortController();
+    ac.abort('the run was stopped');
+    const started = Date.now();
+    const r = await defaultSuiteRunner()!.run({ command: 'sleep 4; echo FINISHED > done.txt', cwd: dir, tmp: join(dir, '.tmp'), allowRead: [], denyRead: [], denyWrite: [], timeoutMs: 60_000, signal: ac.signal });
+    assert.equal(r.ok, false);
+    assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+    assert.ok(!existsSync(join(dir, 'done.txt')));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -471,6 +471,7 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
   let pid: number | null = null;
   try {
     await ctx.gitLock.run(() => ws.addDetached(dir, commit));
+    if (signal.aborted) return null;
     linkEnvs(dir, run.project?.envs ?? []);
     const res = await ctx.suiteRunner!.run({
       command,
