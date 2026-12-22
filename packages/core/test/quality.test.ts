@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ClaudeCliProvider, Engine, Workspace, envExcludes, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
+import { ClaudeCliProvider, Engine, Workspace, envExcludes, passiveLeftovers, type ProjectRef, amberNotes, ProviderRegistry, Store, MAX_CRITERIA, PLANNER_MARKER, git, normalizePlan, parseAcceptance, parseReport, runReport, type CodeAccess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { allowsPython, poetryConstraint, provisionToolchain, safeRequirement, toolchainRules, toolchainSpec, toolchainSummary, type ToolchainSpec } from '../src/toolchains.ts';
 import { diffHygiene, findPython, hygienePython, pythonEnv, pythonLookup, secondLookBriefing } from '../src/hygiene.ts';
 import { runProcess } from '../src/providers/util.ts';
@@ -775,6 +775,8 @@ test('stray files: caches tools write are never committed, and a new binary file
     await ws.commitAll('maker', 'work');
     const files = (await git(ws.repo, ['ls-tree', '-r', '--name-only', 'agents/maker'])).stdout.split('\n').filter(Boolean);
     assert.deepEqual(files.filter((f) => f !== 'GOAL.md').sort(), ['GrammarX.pickle', 'data.pickle', 'pkg/b.py', 'tests/fixtures/cache.v1.pickle'], 'only the work; a pickle that is not a tool cache stays');
+    // Those caches can't decide what the next test run shows, so a maker's run in that folder still counts (lean runs).
+    assert.deepEqual(await ws.ignoredExtras('maker', passiveLeftovers({ envs: [], testCommand: 'python -m pytest' } as unknown as ProjectRef)), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

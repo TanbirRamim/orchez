@@ -484,6 +484,13 @@ export function projectRef(info: ProjectInfo): ProjectRef {
 // The team's copy
 
 /**
+ * Black writes its grammar and file caches into the folder it runs in when its cache folder is
+ * set from an empty variable (S0b-Q4-r3 handed back three). Narrow names, so a project's own
+ * pickles aren't hidden.
+ */
+const BLACK_CACHES = ['Grammar[0-9]*.pickle', 'PatternGrammar[0-9]*.pickle', '/cache.*.pickle'];
+
+/**
  * Caches and build output that running a project's tests or tools leaves behind. A project
  * usually ignores these itself, but when it doesn't, the team's test runs must not end up in
  * the hand-back branch. Ignoring only affects untracked files: anything the project tracks
@@ -496,12 +503,7 @@ export const CACHE_EXCLUDES = [
   '.mypy_cache/',
   '.ruff_cache/',
   '.hypothesis/',
-  // Black writes its grammar and file caches into the folder it runs in when its cache folder is
-  // set from an empty variable (S0b-Q4-r3 handed back three). Narrow names, so a project's own
-  // pickles aren't hidden.
-  'Grammar[0-9]*.pickle',
-  'PatternGrammar[0-9]*.pickle',
-  '/cache.*.pickle',
+  ...BLACK_CACHES,
   '.tox/',
   '.nox/',
   '*.egg-info/',
@@ -531,6 +533,7 @@ export function passiveLeftovers(project: ProjectRef): string[] {
     '.mypy_cache/',
     '.ruff_cache/',
     '.hypothesis/',
+    ...BLACK_CACHES,
     '.coverage',
     '.coverage.*',
     '.eslintcache',
