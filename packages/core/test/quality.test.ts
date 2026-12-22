@@ -281,10 +281,13 @@ test('acceptance: a criterion no check ticked is a note; one the review saw met 
     [{ review: [], check: [{ id: 'A1', met: true, evidence: 'saw it' }] }, false],
   ] as const) {
     const agent = new Scripted(ticks);
-    const t = setup({ extra: [agent] });
+    // A final check is skipped only against a fully known, passing starting commit (lean runs): a
+    // stand-in for Orchez's sandbox gives one, the same on every machine.
+    const t = setup({ extra: [agent], suiteRunner: { run: async () => ({ ok: true, output: '1 passed in 0.01s', timedOut: false, ms: 5 }) } });
     const p = await project();
     try {
       const run = await t.engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
+      await t.engine.waitForBaseline(run.id);
       await t.engine.start(run.id);
       await t.engine.waitForLoop(run.id);
       const report = runReport(t.store, run.id);
