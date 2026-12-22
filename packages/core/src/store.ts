@@ -5,6 +5,7 @@ import type {
   Agent,
   EventType,
   Message,
+  ProjectRef,
   Run,
   RunEvent,
   RunSettings,
@@ -45,7 +46,8 @@ CREATE TABLE IF NOT EXISTS runs (
   updated_at INTEGER NOT NULL,
   owner TEXT,
   heartbeat_at INTEGER,
-  tested INTEGER
+  tested INTEGER,
+  project TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
   run_id TEXT NOT NULL,
@@ -148,7 +150,18 @@ function rowToRun(r: Row): Run {
     owner: str(r.owner),
     heartbeatAt: r.heartbeat_at === null ? null : num(r.heartbeat_at),
     tested: r.tested === null || r.tested === undefined ? null : num(r.tested) === 1,
+    project: parseProject(r.project),
   };
+}
+
+function parseProject(v: unknown): ProjectRef | null {
+  if (typeof v !== 'string' || !v) return null;
+  try {
+    const p = JSON.parse(v) as ProjectRef;
+    return p && typeof p.root === 'string' && typeof p.base === 'string' ? p : null;
+  } catch {
+    return null;
+  }
 }
 
 function rowToAgent(r: Row): Agent {
@@ -257,6 +270,8 @@ export class Store {
     // After 0.2.0: a task's open question to the person, and the person's answers.
     if (!cols('tasks').has('question')) this.db.exec('ALTER TABLE tasks ADD COLUMN question TEXT');
     if (!cols('tasks').has('answers')) this.db.exec("ALTER TABLE tasks ADD COLUMN answers TEXT NOT NULL DEFAULT '[]'");
+    // After 0.2.0: runs in the person's own project (null: a run that starts from an empty folder).
+    if (!cols('runs').has('project')) this.db.exec('ALTER TABLE runs ADD COLUMN project TEXT');
   }
 
   close() {
@@ -282,13 +297,14 @@ export class Store {
     status?: RunStatus;
     /** Take the lease in the same statement, so no sweep ever sees the run without an owner. */
     owner?: string | null;
+    project?: ProjectRef | null;
   }): Run {
     const now = Date.now();
     const id = input.id ?? newRunId();
     this.db
       .prepare(
-        `INSERT INTO runs (id, title, task, status, provider_id, model, workspace, settings, created_at, updated_at, owner, heartbeat_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO runs (id, title, task, status, provider_id, model, workspace, settings, created_at, updated_at, owner, heartbeat_at, project)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -303,6 +319,7 @@ export class Store {
         now,
         input.owner ?? null,
         input.owner ? now : null,
+        input.project ? JSON.stringify(input.project) : null,
       );
     return this.getRun(id)!;
   }
@@ -318,7 +335,7 @@ export class Store {
 
   updateRun(
     id: string,
-    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested'>>,
+    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested' | 'project'>>,
   ): Run {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -334,6 +351,7 @@ export class Store {
     if (patch.model !== undefined) set('model', patch.model);
     if (patch.settings !== undefined) set('settings', JSON.stringify(patch.settings));
     if (patch.tested !== undefined) set('tested', patch.tested === null ? null : patch.tested ? 1 : 0);
+    if (patch.project !== undefined) set('project', patch.project ? JSON.stringify(patch.project) : null);
     set('updated_at', Date.now());
     this.db.prepare(`UPDATE runs SET ${cols.join(', ')} WHERE id = ?`).run(...vals, id);
     return this.getRun(id)!;

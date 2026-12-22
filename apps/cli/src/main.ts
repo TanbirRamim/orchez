@@ -9,6 +9,7 @@ import {
   Store,
   canReplan,
   bulletsToList,
+  handBackSteps,
   dbPath,
   defaultRegistry,
   orchezHome,
@@ -194,7 +195,10 @@ export function runJson(r: Run) {
     createdAt: new Date(r.createdAt).toISOString(),
     updatedAt: new Date(r.updatedAt).toISOString(),
     folder: r.workspace,
-    result: `${r.workspace}/main`,
+    result: join(r.workspace, 'main'),
+    project: r.project
+      ? { root: r.project.root, base: r.project.base, branch: r.project.branch, testCommand: r.project.testCommand, handback: r.project.handback }
+      : null,
   };
 }
 
@@ -346,8 +350,17 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
       }
       sweepTempDirs();
       const label = engine.providers.get(providerId).label;
+      const projectPath = (values.project as string | undefined)?.trim() || null;
+      if (projectPath) {
+        // Say where the team starts from, and what it won't have, before anything is spent.
+        const info = await engine.inspectProject(projectPath, { cwd: process.cwd() });
+        ui.err.line(
+          ui.err.c.dim(`Working in ${tildify(info.root)} from ${info.head.slice(0, 7)}${info.branch ? ` (${info.branch})` : ''}, ${info.files} files${info.testCommand ? `; tests: ${info.testCommand}` : ''}`),
+        );
+        for (const w of info.warnings) warn(ui, w);
+      }
       const run = await withPlanning(ctx, label, () =>
-        engine.createRun({ task, providerId, model: (values.model as string | undefined) ?? null, teamSize, settings }),
+        engine.createRun({ task, providerId, model: (values.model as string | undefined) ?? null, teamSize, settings, project: projectPath, cwd: process.cwd() }),
       );
       afterPlanning(ctx, run, quiet && cmd.name === 'run');
       if (cmd.name === 'plan') {
@@ -526,6 +539,19 @@ async function dispatch(ui: Ui, argv: string[]): Promise<number> {
       if (run.status !== 'running') throw new CliError(`${run.id} isn't running (it is ${run.status})`);
       engine.pause(run.id);
       ok(ui, `Pausing ${run.id}. Agents finish their current step first.`);
+      return 0;
+    }
+    case 'handback': {
+      noExtraArgs(ui, cmd, rest, 1);
+      const run = mustRun(ctx, rest[0]);
+      const { handback } = await engine.handBack(run.id);
+      if (!handback) {
+        ok(ui, 'The team has changed nothing in your project yet, so there is no branch.');
+        return 0;
+      }
+      const now = engine.store.getRun(run.id)!;
+      ok(ui, `Branch ${handback.branch} in ${tildify(now.project!.root)}: ${handback.files} changed file${handback.files === 1 ? '' : 's'}. Your checked-out branch wasn't touched.`);
+      for (const step of handBackSteps(now.project!)) ui.out.line(`  ${ui.out.cmd(`\`${step}\``)}`);
       return 0;
     }
     case 'stop': {

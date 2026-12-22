@@ -16,6 +16,7 @@ import { turnAbilities } from './abilities.ts';
 import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
+import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
 
 export interface TurnContext {
   store: Store;
@@ -30,12 +31,15 @@ export interface TurnContext {
   renderer: PageRenderer | null;
 }
 
-/** What a check turn may touch when it runs code in the provider's sandbox. */
-export function sandboxPolicy(home: string, ws: Workspace, agentId: string): SandboxPolicy {
+/**
+ * What a turn may touch when it runs code in the provider's sandbox. `readOnly` are folders it
+ * may also read: the installed dependencies of the person's project, linked into the worktree.
+ */
+export function sandboxPolicy(home: string, ws: Workspace, agentId: string, readOnly: string[] = []): SandboxPolicy {
   const root = ws.worktree(agentId);
   // main/ holds the run's repository; the worktree's own `.git` file points git at it. Both are
-  // read by Orchez's unsandboxed git after the turn, so a check must not be able to change them.
-  return { root, denyRead: [home], denyWrite: [ws.repo, join(root, '.git')] };
+  // read by Orchez's unsandboxed git after the turn, so an agent must not be able to change them.
+  return { root, denyRead: [home], denyWrite: [ws.repo, join(root, '.git'), ...readOnly], ...(readOnly.length ? { allowRead: readOnly } : {}) };
 }
 
 /**
@@ -138,12 +142,21 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
     // the files' text in the briefing. A CLI agent's context is large, so it gets more of it.
     const filesInBriefing = !canReadFiles(provider, run.settings.allowShell);
-    // Reviews and check tasks verify: they may run code in the provider's sandbox and get a
-    // look at the web page, unless the person turned that off for this run.
+    // Every turn may run code in the provider's sandbox (makers run their tests before handing
+    // work over), and reviews and check tasks also get a look at the web page, unless the
+    // person turned that off for this run.
     const verifying = pick.kind === 'review' || task.kind === 'check';
     const verify = verifying && run.settings.verify;
-    const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: verify });
-    const sandbox = verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id) : undefined;
+    const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: run.settings.verify });
+    const readOnly = [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))];
+    const sandbox = run.settings.verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id, readOnly) : undefined;
+    // A project's installed dependencies aren't in git, so a sandboxed worktree gets links to
+    // them, which the sandbox lets it read but not change. Without that sandbox an install
+    // would follow the link into the person's own project, so there are no links then.
+    if (run.project?.envs.length) {
+      if (sandbox) linkEnvs(wt, run.project.envs);
+      else unlinkEnvs(wt, run.project.envs);
+    }
     let pageCheck: string | null = null;
     let pageState: 'given' | 'none' | 'failed' = 'none';
     if (verify && ctx.renderer) {
@@ -210,7 +223,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           filesInBriefing,
           verifying,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox })}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,

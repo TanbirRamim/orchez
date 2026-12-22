@@ -8,14 +8,22 @@ These are known problems that are not fixed yet. Everything here has been looked
 - **The Team header names the run's provider, not each agent's.** If you switch every agent to another provider, the header still says "Working with" the one the run started with, and the agent cards don't show their own provider yet. Each agent does use the provider you picked for it.
 - **A run whose planning failed has an empty Team tab.** The run header shows the reason and a Plan again button, but the Team tab itself has no sentence. Plan again can't switch to another AI.
 - **The agent drawer has no focus trap.** Focus moves into the drawer when it opens and Escape closes it, but Tab can still move to the page behind it.
-- **Cost is incomplete, and the web UI doesn't show it.** With Claude Code, the CLI shows the API-equivalent cost of agent turns at the end of a run (OpenRouter reports its real price, the other providers none), but the planning call isn't recorded, so the total is a little low. The web UI doesn't show cost yet. With Claude Code on a subscription the cost figure is the API-equivalent price, not what you pay.
 
 ## Checks and plans
 
 - **Checks don't click through a page.** Orchez opens the result's web page for reviewers and hands them errors, text, controls, layout and screenshots, but nothing clicks buttons or fills forms yet. A check can still run the page's logic with Node in its sandbox.
 - **Agents can't use the internet.** Research and travel jobs rely on what the model already knows. Planners and agents are told so, and plans ask them to say when a fact or price may be out of date.
-- **Orchez only starts from an empty folder.** It can't work on an existing project or repo yet.
 - **On Linux, checks need `bubblewrap` and `socat`** for Claude Code's sandbox. Without them, checks can't run code; they still get Orchez's look at a web page, and the finish says what was only read.
+
+## Existing projects
+
+- **Untracked files and submodules aren't copied.** The team starts from your last commit. Orchez warns before the run when either applies.
+- **Linked dependencies are read-only.** A project's `node_modules` or venv is linked into each agent's folder so tests run, but agents can't write into it. Tools that write caches there, an editable install (`pip install -e`, which points at your checkout, not the team's copy) and workspace links (pnpm, npm or yarn), which lead to your checkout rather than the team's copy, don't work in the sandbox. Without the sandbox (`--no-verify`, `--allow-shell`, providers other than Claude Code) nothing is linked at all. Rust, Go and anything else that fetches packages or needs caches in your home folder won't build there either.
+- **Huge repositories are refused.** Over 100,000 files is too many; a big one gets a warning, and the planner sees only the top of its file tree. A repository so big that git's file list passes 32 MB fails with git's own error instead of that message.
+- **Git LFS isn't supported.** A project with `filter=lfs` in a `.gitattributes` is refused: the team would only see LFS pointers, and a change to one would go back as a plain file.
+- **Links out of the project don't come back.** If the team makes a symbolic link that is absolute or leads outside the project, the hand-back is refused and the work stays in the run's folder.
+- **Only inside your home folder by default.** Set `ORCHEZ_PROJECT_ROOTS` to allow other places.
+- **A clone per run.** Each run clones the repository into its own folder. Git shares the objects through hard links where it can, but the checked-out files take their own disk space.
 
 ## Team and job cards
 
@@ -24,7 +32,8 @@ These are known problems that are not fixed yet. Everything here has been looked
 ## Providers
 
 - **Codex sees at most about 100,000 characters of files with shell access off.** Codex (experimental) can only open files through its shell, so with shell access off Orchez puts the files' text in its briefing. In a project bigger than that, or with a file over 40 KB, the rest is listed by name only and the agent can't read it. Use `--allow-shell` for big projects, or split the work. In real runs the shell switch held: no commands ran with it off.
-- **No dollar cap for API keys.** The API-key providers (experimental) report token counts, but a run can't be capped in money yet. The turn budget (24 by default) is the only limit on what a run spends.
+- **No dollar cap for API keys.** The API-key providers (experimental) report token counts, and the run's cost is shown, but a run can't be capped in money yet. The turn budget (24 by default) is the only limit on what a run spends.
+- **Cost is what the provider reports.** With Claude Code or Codex on a subscription it's the API-equivalent price, not what you pay. Providers that report no cost add nothing, so the total can be low.
 - **Planner calls are not tracked as processes.** Agent turns record their process so that a restarted daemon can stop any that are still running. The single planning call doesn't do this yet. If the daemon is killed while planning with Claude Code, Codex or Antigravity, that one CLI process finishes on its own and its answer is discarded. The run says planning was interrupted and can be planned again.
 
 ## The result folder

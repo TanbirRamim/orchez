@@ -1,5 +1,5 @@
 import type { AgentBlueprint, TaskBlueprint, TeamPlan } from './types.ts';
-import type { Provider } from './providers/types.ts';
+import type { Provider, ProviderUsage } from './providers/types.ts';
 import { PLANNER_MARKER } from './providers/mock.ts';
 import { parseLooseJson } from './protocol.ts';
 import { slugify } from './prompt.ts';
@@ -12,6 +12,11 @@ export interface PlanOptions {
   /** What the agents can and can't do in this run; the planner writes duties only within it. */
   abilities?: TeamAbilities;
   model?: string | null;
+  /**
+   * The person's project, as Orchez read it (`projectOverview`), when the run works in one. The
+   * planner can't open files, so this is all it sees of the code.
+   */
+  project?: string | null;
   signal?: AbortSignal;
   onActivity?: (summary: string) => void;
 }
@@ -21,24 +26,55 @@ export interface PlanResult {
   warnings: string[];
   /** True when the provider's answer was unusable and we fell back to a generic team. */
   fallback: boolean;
+  /** What the planning calls used, added up over both tries. Null when the provider doesn't say. */
+  usage: ProviderUsage | null;
+}
+
+/** What planning used before it failed, when a call had answered first (see planTeam). */
+export function planUsageOf(err: unknown): ProviderUsage | null {
+  const u = (err as { planUsage?: ProviderUsage } | null)?.planUsage;
+  return u && typeof u === 'object' ? u : null;
+}
+
+/** Add up usage from several calls; a figure stays unknown only if no call reported it. */
+export function addUsage(a: ProviderUsage | null, b: ProviderUsage | null | undefined): ProviderUsage | null {
+  if (!b) return a;
+  if (!a) return { ...b };
+  const sum = (x?: number, y?: number) => (x === undefined && y === undefined ? undefined : (x ?? 0) + (y ?? 0));
+  return { inputTokens: sum(a.inputTokens, b.inputTokens), outputTokens: sum(a.outputTokens, b.outputTokens), costUsd: sum(a.costUsd, b.costUsd), steps: sum(a.steps, b.steps) };
 }
 
 const SYSTEM = `${PLANNER_MARKER} that work together through a shared task board.
 Given a job, propose the smallest team and the fewest tasks that do it well, and write each member a plain-language job card.
 You only plan. Do not do the job itself. Answer with JSON only.`;
 
-function plannerPrompt(goal: string, opts: Pick<PlanOptions, 'teamSize' | 'abilities' | 'maxTurns'> = {}): string {
+function plannerPrompt(goal: string, opts: Pick<PlanOptions, 'teamSize' | 'abilities' | 'maxTurns' | 'project'> = {}): string {
   const size = opts.teamSize
     ? `Use about ${opts.teamSize} agent${opts.teamSize === 1 ? '' : 's'}; the person asked for that.`
-    : 'Size the team to the job. A single file, page or document needs 2 agents: one who makes it and one who checks it (a very small one can be 1). A job with separate parts that can be built at the same time (pages and their logic, code and its tests, chapters) gets one maker per part, usually 3 or 4 agents including the checker. Never more than 6.';
+    : opts.project
+      ? 'Size the team to the change. A bug fix or a small feature needs 2 agents: one who makes the change with a test, and one who checks it. A change that touches separate parts of the code (say the server and the interface) gets one maker per part. Never more than 6.'
+      : 'Size the team to the job. A single file, page or document needs 2 agents: one who makes it and one who checks it (a very small one can be 1). A job with separate parts that can be built at the same time (pages and their logic, code and its tests, chapters) gets one maker per part, usually 3 or 4 agents including the checker. Never more than 6.';
   const budget = opts.maxTurns
     ? `\nThe run has a budget of ${opts.maxTurns} turns. Each task takes 1 turn, each review 1 more, and a review that asks for changes 2 more. Plan for about two thirds of the budget, so there is room for fixes and the final check always runs.`
+    : '';
+  const project = opts.project
+    ? `
+The team works in the person's existing project, not an empty folder. This is what Orchez read from it; the agents can open every file themselves:
+<project>
+${opts.project.trim()}
+</project>
+
+In this project:
+- Plan changes to the code that is there. Name the real files and folders from the overview in task descriptions when you can tell which ones; otherwise say what to look for.
+- Every change in behaviour comes with a test next to the project's existing tests. Don't plan setup, install or "explore the code" tasks: the project is set up, and reading code is part of every task.
+- Keep the change as small as the job allows. The person reviews it as one branch before merging it.
+`
     : '';
   return `The job:
 """
 ${goal.trim()}
 """
-
+${project}
 ${size}
 
 Guidelines:
@@ -50,7 +86,7 @@ Guidelines:
 - Agents work at the same time. Add "dependsOn" only when a task really needs another task's result; tasks that can be done side by side must not wait for each other.
 - End with one final task that checks the whole result against the job ("check": true). Give it to the agent who reviewed the work, not to the one who built most of it (with a one-agent team, that agent does it).
 - Write for a non-technical reader: short, concrete sentences. No jargon, no hype.${budget}
-${opts.abilities ? `\n${plannerAbilities(opts.abilities)}\n` : ''}
+${opts.abilities ? `\n${plannerAbilities(opts.abilities, { project: !!opts.project })}\n` : ''}
 Return exactly this JSON shape:
 {
   "title": "short name for this job, max 6 words",
@@ -216,18 +252,27 @@ export function fallbackPlan(goal: string): TeamPlan {
 export async function planTeam(provider: Provider, goal: string, opts: PlanOptions = {}): Promise<PlanResult> {
   let prompt = plannerPrompt(goal, opts);
   let lastError = '';
+  let usage: ProviderUsage | null = null;
   for (let attempt = 1; attempt <= 2; attempt++) {
     opts.onActivity?.(attempt === 1 ? 'Drafting a team' : 'Asking again for a valid plan');
-    const res = await provider.run({
-      system: SYSTEM,
-      prompt,
-      textOnly: true,
-      model: opts.model,
-      signal: opts.signal,
-    });
+    let res;
+    try {
+      res = await provider.run({
+        system: SYSTEM,
+        prompt,
+        textOnly: true,
+        model: opts.model,
+        signal: opts.signal,
+      });
+    } catch (err) {
+      // A first answer that wasn't usable still cost something: the caller can count it.
+      if (usage && err instanceof Error) Object.assign(err, { planUsage: usage });
+      throw err;
+    }
+    usage = addUsage(usage, res.usage);
     try {
       const { plan, warnings } = normalizePlan(parseLooseJson(res.text), goal);
-      return { plan, warnings, fallback: false };
+      return { plan, warnings, fallback: false, usage };
     } catch (err) {
       lastError = (err as Error).message;
       prompt = `${plannerPrompt(goal, opts)}\n\nYour previous answer could not be used (${lastError}). Reply with the JSON object only.`;
@@ -237,5 +282,6 @@ export async function planTeam(provider: Provider, goal: string, opts: PlanOptio
     plan: fallbackPlan(goal),
     warnings: [`The planner's answer could not be read (${lastError}), so a simple two-person team was used. Edit it as you like.`],
     fallback: true,
+    usage,
   };
 }

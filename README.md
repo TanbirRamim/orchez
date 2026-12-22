@@ -25,7 +25,7 @@ Needs Node 22.13 or newer and git. Then open http://localhost:4317. Orchez uses 
 5. Checks run the work. With Claude Code, reviewers run commands in a sandbox, and Orchez opens web pages in a headless Chrome for them (Chrome or Chromium has to be installed). Each check says whether it ran the work, looked at the page or only read it.
 6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how.
 
-Today a run starts from an empty folder, so Orchez builds new things. It can't open an existing project or repo yet; that's next on the [roadmap](ROADMAP.md).
+A run can start from an empty folder to build something new, or from a git repository of yours: the team works on a copy and hands the change back as a branch, and your checkout isn't touched. See [Work in an existing project](#work-in-an-existing-project).
 
 A team is slower and costs more than one agent. On six small bug fixes taken from a real project (copied into an empty run folder), an Orchez run with Claude Code took about 5 times as long and cost about 4 times as much as a single Claude Code prompt, and the fixes passed the same tests. What the extra time bought: every run added a regression test, and a separate checker ran the work before calling it tested. For a quick fix you'll check yourself, one agent is the better tool.
 
@@ -78,6 +78,8 @@ Almost everything in the UI also works from a terminal. Answering a team's quest
 
 ```sh
 pnpm orchez run "Make a tic-tac-toe game in a single index.html file" --provider claude-cli
+pnpm orchez run "Fix the crash when the list is empty" --project ~/code/my-app
+pnpm orchez handback last                # a project run's work as a branch, now
 pnpm orchez runs
 pnpm orchez status last                  # <run> is an id, the start of one, or "last"
 pnpm orchez log last --follow
@@ -134,7 +136,7 @@ Checked
 
 The two builders worked at the same time, and the checker sent the page back for a real bug: it called functions the maths file didn't have. Checks still don't type into the page, and the checker said so. Opening it afterwards showed 10 km as 6.21 mi and a clear message for "abc". A run where nothing was run or opened ends with "! Done, not tested" instead, and a demo run says it used no AI.
 
-- With Claude Code, the cost line is the API-equivalent price of the agents' turns (OpenRouter reports its real price; the other providers report no cost, so there's no line). Planning isn't counted yet, and the web UI doesn't show cost yet.
+- **Cost** is the whole run: planning plus every agent turn, in the summary at the end of `run` and `log --follow`, and in the app's Result tab. With Claude Code or Codex on a subscription it's the API-equivalent price the CLI reports, which your plan covers; demo runs say they used no AI.
 - In `run`, Ctrl-C once pauses (agents finish their current step) and twice stops. `-q` prints only the summary, and `-v` adds tool steps.
 - Exit codes: 0 when every task is done, 1 when a run ends any other way or a command fails, 2 for a mistyped command or flag, and 130 after Ctrl-C.
 - `runs`, `status`, `providers` and `log` take `--json`. Piped, `runs` and `providers` print tab-separated rows without colour, so `grep`, `cut` and `jq` work.
@@ -153,6 +155,23 @@ Each run gets a folder in `~/.orchez/runs/<run>/`:
 - `worktrees/<agent>/` is where each agent works, on its own branch.
 
 The run's git history shows every agent's commits and every merge.
+
+## Work in an existing project
+
+Point Orchez at a git repository and the team works on your code instead of an empty folder. In the app, click **Work in an existing project** under the job box and type the folder; in a terminal, add `--project <folder>` to `run` or `plan`.
+
+- **What it needs.** A git repository inside your home folder with at least one commit and nothing uncommitted. A dirty repository is refused with the files that changed and what to do (`git stash` or commit them). A folder that isn't a repository is refused with the three commands that make it one. To allow other places, set `ORCHEZ_PROJECT_ROOTS` to a list of folders (separated like `PATH`). Projects over 100,000 files are refused.
+- **What the team sees.** Orchez copies your last commit into the run's own `main/` (a clone, not a worktree, so nothing is written into your `.git` while the team works). The planner gets the file tree, the README, build files such as `package.json`, `pyproject.toml` or `Cargo.toml`, `CONTRIBUTING.md`, and the test command Orchez found. Agents are told to keep the project's style and change only what the job needs.
+- **What comes back.** When the run is done, the changes are one commit on top of the commit the team started from, on a new branch `orchez/<job>` in your repository. Your checked-out branch, your files and your index aren't touched. The app's Result tab lists only the changed files, with a diff, and shows the commands to look at the branch, merge it, or delete it. A name that's taken gets `-2`, `-3`; a branch you deleted is made again. `orchez handback <run>` (or **Make the branch now**) hands back what the team merged so far, from a run that is paused, stopped or still going.
+- **Dependencies.** An ignored `node_modules`, or a `.venv`, `venv` or `env` with a `pyvenv.cfg`, is linked into the folder of every agent that runs code in Claude Code's sandbox, so tests run without installing anything. Agents can read these folders but not change them. Without that sandbox (`--no-verify`, `--allow-shell`, other providers) nothing is linked, so an install can't reach your project. Test runs' caches (`__pycache__`, `.pytest_cache`, `.next` and the like) are never committed.
+
+What it doesn't do yet:
+
+- Untracked files and the contents of submodules aren't copied. Orchez warns before the run.
+- Projects that use Git LFS are refused for now.
+- A dependency that has to write into `node_modules` or the venv at test time (some build caches, `pip install -e` in the sandbox) fails, because those folders are read-only to agents. An editable install in your venv points at your checkout, not the team's copy, so the team's tests import your unchanged code or can't read it at all: install the project normally, or run with `--no-verify`.
+- Workspaces (pnpm, npm or yarn) whose `node_modules` link to other packages of the repository (those links lead to your checkout, not the team's copy), Rust and Go projects that fetch crates or modules, and anything else that needs the network or caches in your home folder, won't build in the sandbox.
+- It never merges, pushes or opens a pull request. That stays with you.
 
 ## Which AI it uses
 
@@ -232,10 +251,10 @@ Shell access is off by default. With it off, Claude Code agents can only read an
 
 ### Checks that run the work
 
-Reviews and check tasks (a tester's tests, the final check) don't only read the work. With Claude Code they get a `Bash` tool inside Claude Code's own sandbox (Seatbelt on macOS, bubblewrap on Linux), set up by Orchez for that one turn:
+Agents don't only read the work. With Claude Code, the makers who write it and the reviews and check tasks (a tester's tests, the final check) get a `Bash` tool inside Claude Code's own sandbox (Seatbelt on macOS, bubblewrap on Linux), set up by Orchez for that one turn. Makers run their own code and tests before they hand work over, so a review isn't the first time anything runs; reviews and checks run it again:
 
 - Commands can write only in the agent's own folder and Claude Code's own temp folder (`/tmp/claude-<uid>`). The run's result folder, its `.git` and the folder's `.git` pointer stay read-only.
-- They can't read your home folder, `~/.ssh`, `~/.aws`, `~/.config`, keychain files, the Orchez database, other runs or Orchez's temp files. The project, and the Node or Python on your `PATH`, stay readable. A Node or Python from a version manager that works through shims (pyenv, rustup) may not run, because its files are in your home folder.
+- They can't read your home folder, `~/.ssh`, `~/.aws`, `~/.config`, keychain files, the Orchez database, other runs or Orchez's temp files. The project, and the Node or Python on your `PATH`, stay readable, and so do a project run's linked `node_modules` or venv. A Node or Python from a version manager that works through shims (pyenv, rustup) may not run, because its files are in your home folder.
 - There's no network, not even to Orchez on `127.0.0.1`. Environment variables that look like secrets (`*_TOKEN`, `*_KEY`, URLs with a password) are removed.
 - If the sandbox can't start, the command doesn't run. Nothing falls back to running unsandboxed.
 

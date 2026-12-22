@@ -21,7 +21,8 @@
       "createdAt": "string",
       "updatedAt": "string",
       "folder": "string",
-      "result": "string"
+      "result": "string",
+      "project": "null"
     }
   ],
   "status": {
@@ -46,7 +47,8 @@
       "createdAt": "string",
       "updatedAt": "string",
       "folder": "string",
-      "result": "string"
+      "result": "string",
+      "project": "null"
     },
     "agents": [
       {

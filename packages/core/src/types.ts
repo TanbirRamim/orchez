@@ -61,6 +61,47 @@ export interface Run {
    * "Done, not tested". Null while the run isn't done.
    */
   tested: boolean | null;
+  /** The person's own project the run works in, or null for a run that starts from an empty folder. */
+  project: ProjectRef | null;
+}
+
+/** A Python virtual environment or a node_modules folder in the person's project, linked read-only into each agent's folder. */
+export interface ProjectEnv {
+  /** The folder's name at the project's top: `.venv`, `venv`, `env` or `node_modules`. */
+  name: string;
+  kind: 'python' | 'node';
+  /** Where it really is. */
+  path: string;
+  /** Folders a sandboxed command must be able to read for it to work (the folder itself, a venv's Python). */
+  readPaths: string[];
+}
+
+/** Where the work went back: a branch in the person's repository. */
+export interface HandBack {
+  branch: string;
+  /** The commit the branch points at. */
+  sha: string;
+  /** Changed files in it. */
+  files: number;
+  at: number;
+}
+
+export interface ProjectRef {
+  /** The repository's top folder (real path, no links). */
+  root: string;
+  name: string;
+  /** The folder the person picked, relative to the top, when it was inside the repository. */
+  subdir: string | null;
+  /** The commit the run started from: the repository's HEAD at the time. */
+  base: string;
+  /** The branch that was checked out then, or null for a detached HEAD. */
+  branch: string | null;
+  /** How the project runs its tests, when Orchez could tell. */
+  testCommand: string | null;
+  envs: ProjectEnv[];
+  submodules: string[];
+  /** The latest hand-back, or null before the first one. */
+  handback: HandBack | null;
 }
 
 export type AgentStatus = 'idle' | 'working' | 'removed';
@@ -140,6 +181,7 @@ export type EventType =
   | 'run.updated'
   | 'run.recovered'
   | 'run.warning'
+  | 'run.handback'
   | 'agent.added'
   | 'agent.updated'
   | 'agent.removed'

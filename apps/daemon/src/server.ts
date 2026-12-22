@@ -16,8 +16,10 @@ import {
   dbPath,
   defaultRegistry,
   findEntryPage,
+  handBackSteps,
   orchezHome,
   runReport,
+  runUsage,
   startSiteServer,
   sweepTempDirs,
   validateSettings,
@@ -230,6 +232,20 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
   });
   app.get('/api/runs', (c) => c.json(store.listRuns()));
 
+  // Working in the person's own project: check a folder before a run starts in it.
+  app.post('/api/projects/inspect', async (c) => {
+    const b = await body(c);
+    return c.json(await engine.inspectProject(str(b.path, 'path', { max: 4096 })!));
+  });
+  /** Projects earlier runs worked in, newest first, that are still there. */
+  app.get('/api/projects/recent', (c) => {
+    const seen = new Map<string, { root: string; name: string; lastUsed: number }>();
+    for (const r of store.listRuns()) {
+      if (r.project && !seen.has(r.project.root) && existsSync(r.project.root)) seen.set(r.project.root, { root: r.project.root, name: r.project.name, lastUsed: r.createdAt });
+    }
+    return c.json([...seen.values()].slice(0, 8));
+  });
+
   app.post('/api/runs', async (c) => {
     const b = await body(c);
     const task = str(b.task, 'task', { max: 20_000 })!.trim();
@@ -242,6 +258,7 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
       model: str(b.model, 'model', { optional: true, max: 200 })?.trim() || null,
       teamSize: validateTeamSize(b.teamSize),
       settings: validateSettings(b.settings, { allowShell }),
+      project: str(b.project, 'project', { optional: true, max: 4096 }) || null,
       wait: false,
     });
     return c.json(created, 202);
@@ -287,6 +304,26 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
     const site = await sites.open(r.id, ws.repo);
     return c.json({ url: `${site.origin}${page.split('/').map(encodeURIComponent).join('/')}`, page });
   });
+
+  /** What the run used so far: planning and every turn. */
+  app.get('/api/runs/:id/usage', (c) => {
+    const r = run(c);
+    // How the person pays decides what the figure means: API-equivalent on a subscription, billed on a key.
+    const billing = engine.providers.has(r.providerId) ? engine.providers.get(r.providerId).billing : null;
+    return c.json({ ...runUsage(store, r.id), billing });
+  });
+
+  // A run in the person's project: what changed, one file's diff, and the branch it goes back as.
+  app.get('/api/runs/:id/changes', async (c) => {
+    const r = run(c);
+    if (!r.project) throw new HttpError(404, 'This run doesn’t work in a project of yours.');
+    return c.json({ ...(await engine.projectChanges(r.id)), handback: r.project.handback, steps: handBackSteps(r.project) });
+  });
+  app.get('/api/runs/:id/diff', async (c) => {
+    const path = str(c.req.query('path'), 'path', { max: 1000 })!;
+    return c.json(await engine.projectFileDiff(run(c).id, path));
+  });
+  app.post('/api/runs/:id/handback', async (c) => c.json(await engine.handBack(run(c).id)));
 
   // The result: a file list, a text preview, and "open the folder" for people who don't use a terminal.
   app.get('/api/runs/:id/files', (c) => c.json(new Workspace(run(c).workspace).listResult()));
@@ -503,11 +540,13 @@ export async function startDaemon(
     webDist?: string | null;
     /** The version /api/health reports. */
     version?: string;
+    /** Folders a project may be in (default: the home folder and ORCHEZ_PROJECT_ROOTS). */
+    projectRoots?: string[];
   } = {},
 ): Promise<DaemonHandle> {
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
-  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home });
+  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots });
   const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
   const sites = new SiteServers();
   const streams = new EventStreams();

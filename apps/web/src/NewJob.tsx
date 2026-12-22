@@ -4,6 +4,7 @@ import { DEFAULT_SETTINGS, type Run, type RunSettings } from '@orchez/core/types
 import { isDemo, preferredProvider } from '@orchez/core/choose';
 import { api, type ProviderInfo } from './api.ts';
 import { BrandMark, Kbd, MenuButton, MOD, Skeleton, Spinner } from './ui.tsx';
+import { ProjectPicker, type ProjectState } from './ProjectPicker.tsx';
 
 const EXAMPLES: { label: string; task: string }[] = [
   { label: 'Tic-tac-toe game', task: 'Make a tic-tac-toe game in a single HTML file' },
@@ -175,6 +176,9 @@ export function NewJob({
   const [size, setSize] = useState('');
   const [limits, setLimits] = useState({ maxTurns: String(DEFAULT_SETTINGS.maxTurns), parallel: String(DEFAULT_SETTINGS.parallel), maxFixCycles: String(DEFAULT_SETTINGS.maxFixCycles) });
   const [verify, setVerify] = useState(DEFAULT_SETTINGS.verify);
+  const [project, setProject] = useState<ProjectState>({ status: 'none' });
+  // A project that is still being checked, or can't be used, holds the button back.
+  const projectProblem = project.status === 'checking' ? 'Checking the project folder' : project.status === 'bad' ? project.error : null;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const loading = providers.length === 0;
@@ -203,7 +207,7 @@ export function NewJob({
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 132), 420)}px`;
   }, [task]);
 
-  const blocked = !task.trim() || !chosen || needsModel || !!limitError || tooLong;
+  const blocked = !task.trim() || !chosen || needsModel || !!limitError || tooLong || !!projectProblem;
   const submit = async () => {
     if (blocked || busy) return;
     setBusy(true);
@@ -222,6 +226,7 @@ export function NewJob({
         model: showModel && model.trim() ? model.trim() : undefined,
         teamSize: size ? Number(size) : undefined,
         settings,
+        ...(project.status === 'ok' ? { project: project.info.root } : {}),
       });
       try {
         sessionStorage.removeItem(DRAFT_KEY);
@@ -330,7 +335,7 @@ export function NewJob({
                 </select>
               </div>
               <div className="foot-group end">
-                <button className="btn primary" disabled={blocked || busy} onClick={submit} title={needsModel ? 'Type a model id first' : (limitError ?? undefined)}>
+                <button className="btn primary" disabled={blocked || busy} onClick={submit} title={needsModel ? 'Type a model id first' : (limitError ?? projectProblem ?? undefined)}>
                   {busy ? <Spinner label="Proposing a team" /> : null}
                   Propose a team
                   <Kbd keys={[MOD, '↵']} />
@@ -338,6 +343,7 @@ export function NewJob({
               </div>
             </div>
           </div>
+          <ProjectPicker onChange={setProject} />
           <div className="job-options">
             <div className="job-limits">
               <label className="limit">
@@ -372,7 +378,7 @@ export function NewJob({
                 </label>
                 <label className="check-opt">
                   <input type="checkbox" checked={verify} onChange={(e) => setVerify(e.target.checked)} />
-                  <span>Checks run the work in a sandbox and open the page. Turn off to have reviews only read the files.</span>
+                  <span>Agents run code and tests in a sandbox (their own folder, no network), and checks open the page. Turn off to have everyone work by reading the files.</span>
                 </label>
                 {allowShell && (
                   <label className="check-opt shell-opt">

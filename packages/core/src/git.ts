@@ -83,7 +83,11 @@ export function checkGit(): Promise<{ ok: boolean; detail: string }> {
   });
 }
 
-export function git(cwd: string, args: string[], opts: { allowFail?: boolean } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
+export function git(
+  cwd: string,
+  args: string[],
+  opts: { allowFail?: boolean; env?: Record<string, string>; timeoutMs?: number } = {},
+): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((res, rej) => {
     execFile(
       GIT(),
@@ -94,8 +98,10 @@ export function git(cwd: string, args: string[], opts: { allowFail?: boolean } =
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,
-        env: gitEnv(),
+        // Our own variables (a temporary index for the hand-back) go on after the GIT_* sweep.
+        env: { ...gitEnv(), ...opts.env },
         windowsHide: true,
+        ...(opts.timeoutMs ? { timeout: opts.timeoutMs } : {}),
       },
       (err, stdout, stderr) => {
         const raw = err ? (err as unknown as { code?: number | string }).code : 0;
@@ -166,6 +172,20 @@ export class Workspace {
 
   branch(agentId: string) {
     return `agents/${agentId}`;
+  }
+
+  /**
+   * Start the run's repository from a copy of the person's project instead of an empty folder
+   * (see project.ts). `clone` makes the copy; this sets up the rest like `init` does.
+   */
+  async initFrom(clone: (repo: string) => Promise<void>, excludes: string[] = []) {
+    // Done only once the copy has its main branch; a copy cut short is made again by `clone`.
+    if (existsSync(join(this.repo, '.git')) && (await git(this.repo, ['rev-parse', '-q', '--verify', 'refs/heads/main'], { allowFail: true })).code === 0) return;
+    mkdirSync(this.root, { recursive: true });
+    await clone(this.repo);
+    await git(this.repo, ['config', 'user.name', 'Coordinator']);
+    await git(this.repo, ['config', 'user.email', 'coordinator@orchez.local']);
+    this.ensureExcludes(excludes);
   }
 
   async init(goal: string) {
@@ -348,8 +368,11 @@ export class Workspace {
     return true;
   }
 
-  /** Files the desktop drops into folders it shows; never part of the work, never "unsaved changes". */
-  private ensureExcludes() {
+  /**
+   * Files the desktop drops into folders it shows, and the links to a project's installed
+   * dependencies (`extra`): never part of the work, never "unsaved changes".
+   */
+  ensureExcludes(extra: string[] = []) {
     const p = join(this.repo, '.git', 'info', 'exclude');
     let text = '';
     try {
@@ -357,7 +380,7 @@ export class Workspace {
     } catch {
       mkdirSync(dirname(p), { recursive: true });
     }
-    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini', `/${TURN_FOLDER}/`].filter((l) => !text.split('\n').includes(l));
+    const missing = ['.DS_Store', '._*', 'Thumbs.db', 'desktop.ini', `/${TURN_FOLDER}/`, ...extra].filter((l) => !text.split('\n').includes(l));
     if (missing.length) writeFileSync(p, `${text}${text && !text.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
   }
 
@@ -478,12 +501,15 @@ export class Workspace {
   }
 
   /** A compact view of a directory for briefings: a file list, plus contents for small text files. */
-  describe(dir: string, opts: { withContents: boolean; maxChars?: number; skip?: string[] }): string {
+  describe(dir: string, opts: { withContents: boolean; maxChars?: number; skip?: string[]; maxListed?: number }): string {
     const maxChars = opts.maxChars ?? 24_000;
     const files = this.files(dir);
     const visible = files.filter((f) => !(opts.skip ?? []).some((s) => f.startsWith(s)));
     if (!visible.length) return '';
-    const lines = visible.map((f) => `- ${f}`);
+    // A big project's file list would crowd out everything else in the briefing.
+    const maxListed = opts.maxListed ?? 400;
+    const lines = visible.slice(0, maxListed).map((f) => `- ${f}`);
+    if (visible.length > maxListed) lines.push(`- (and ${visible.length - maxListed} more files: look for them in your folder)`);
     if (!opts.withContents) return lines.join('\n');
     let budget = maxChars;
     const blocks: string[] = [lines.join('\n')];

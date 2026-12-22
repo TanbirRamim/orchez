@@ -56,11 +56,16 @@ export const FLAGS: Record<string, FlagSpec> = {
   steps: { name: 'steps', value: 'n', desc: 'Tool steps per agent turn, CLI providers only (default: 12)' },
   'no-verify': {
     name: 'no-verify',
-    desc: "Don't let checks run code in a sandbox or open web pages; reviews only read the files",
+    desc: "Don't let agents run code in a sandbox or checks open web pages; everyone works by reading the files",
   },
   'allow-shell': {
     name: 'allow-shell',
     desc: 'Let CLI agents run shell commands. They can run any command on your computer, with your permissions; Orchez asks first',
+  },
+  project: {
+    name: 'project',
+    value: 'folder',
+    desc: 'Work in this git repository instead of an empty folder. The team starts from its last commit, and the result comes back as a new branch there (orchez/<job>); your checked-out branch and files are never touched',
   },
   yes: { name: 'yes', short: 'y', desc: 'Answer yes to the question this command asks' },
   quiet: { name: 'quiet', short: 'q', desc: 'Print only the final summary' },
@@ -78,7 +83,7 @@ export const FLAGS: Record<string, FlagSpec> = {
   'no-color': { name: 'no-color', desc: 'Turn off colour (NO_COLOR=1 works too)' },
 };
 
-const PLAN_FLAGS = ['provider', 'model', 'agents', 'max-turns', 'parallel', 'steps', 'no-verify', 'allow-shell', 'yes'];
+const PLAN_FLAGS = ['project', 'provider', 'model', 'agents', 'max-turns', 'parallel', 'steps', 'no-verify', 'allow-shell', 'yes'];
 
 export const COMMANDS: CommandSpec[] = [
   {
@@ -93,6 +98,7 @@ export const COMMANDS: CommandSpec[] = [
       'orchez run "Make a tic-tac-toe game in one HTML file"',
       'orchez run "Write a one-page git cheat sheet" --provider claude-cli --model sonnet --max-turns 8 -y',
       'orchez run "Show me how a run works" --provider mock -y',
+      'orchez run "Fix issue #12: dates are off by one day" --project ~/code/myapp',
     ],
   },
   {
@@ -199,6 +205,16 @@ export const COMMANDS: CommandSpec[] = [
     args: '<run>',
     flags: [],
     examples: ['orchez pause last'],
+  },
+  {
+    name: 'handback',
+    group: 'Steer',
+    summary: "Hand a project run's work back as a branch now",
+    args: '<run>',
+    about:
+      'For a run started with --project. A finished run does this by itself; this makes or updates the branch for a run that is stopped, paused or still running, with what the team merged so far. Only that branch is written in your repository.',
+    flags: [],
+    examples: ['orchez handback last'],
   },
   {
     name: 'stop',

@@ -153,9 +153,13 @@ test('kill -9 the daemon while Claude Code works: the restart kills the orphan b
     daemon = await startDaemon(home, port, env);
     await until(() => calls().length === 2, 'the restarted turn');
     const second = calls()[1];
-    // Recorded by the new process as it started: the orphan was already dead by then.
-    assert.deepEqual(second.earlierAlive, [], 'the old agent process was killed before a new one started');
-    assert.ok(!alive(first.pid));
+    // Recorded by the new process as it started: the orphan was already dead by then. (Not on
+    // Windows: there is no orphan, its death was checked above, and Windows hands a freed pid to
+    // a new process so soon that a later check by pid can see a stranger.)
+    if (process.platform !== 'win32') {
+      assert.deepEqual(second.earlierAlive, [], 'the old agent process was killed before a new one started');
+      assert.ok(!alive(first.pid));
+    }
     assert.equal(second.cwd, first.cwd);
     assert.ok(alive(second.pid));
 
