@@ -1,0 +1,6 @@
+ok  	example.com/m/a	0.226s
+--- FAIL: TestA (0.00s)
+    b_test.go:3: old
+FAIL
+FAIL	example.com/m/b	0.368s
+FAIL

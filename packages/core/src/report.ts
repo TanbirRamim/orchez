@@ -1,6 +1,7 @@
 import type { Store } from './store.ts';
 import type { RunEvent, Task } from './types.ts';
 import type { VerifyMethod } from './protocol.ts';
+import { countsText, flakyTests, judgeSuite, type SuiteRecord, type SuiteVerdict } from './suite.ts';
 
 /**
  * The finish: what the team checked and how, what nobody checked, and what it asks of the
@@ -19,6 +20,33 @@ export interface CheckedTask {
   stated: boolean;
   /** Why a stronger claim was not believed, if it wasn't. */
   downgraded: string | null;
+  /** The check relied on a recorded run of the test suite on exactly this code instead of running it again. */
+  reused?: { by: string; command: string; commit: string; counts: string };
+  /** A final check that didn't need a turn: this task's review already ran the work on the same code. */
+  coveredBy?: string;
+}
+
+/** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
+export interface RunNote {
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
+  taskId?: string;
+  by?: string;
+  text: string;
+}
+
+/** The project's test suite in this run: before it started, and on the final code. */
+export interface SuiteSummary {
+  command: string;
+  /** The run on the starting commit. Outcome "error" says why it couldn't run (`why`). Null while it is still running. */
+  baseline: SuiteRecord | null;
+  /** Tests that already failed on the starting commit. */
+  alreadyFailing: string[];
+  /** The latest recorded run on the final code, judged against the baseline. */
+  final: { record: SuiteRecord; verdict: SuiteVerdict } | null;
+  /** Tests that gave different results on the same code. */
+  flaky: string[];
+  /** The tree the run ended on, once it has finished (or when the caller says). */
+  finalTree?: string;
 }
 
 export interface RunReport {
@@ -30,6 +58,10 @@ export interface RunReport {
   notVerified: (Omit<CheckedTask, 'method'> & { method: VerifyMethod | 'none' })[];
   /** The questions the team still has for the person, one per task. Answered ones are gone. */
   requests: { from: string; taskId: string | null; body: string; at: number }[];
+  /** What the person should read before relying on the result (amber). */
+  notes: RunNote[];
+  /** Test-suite runs, for runs in a project with a test command. */
+  suite: SuiteSummary | null;
 }
 
 const STRONG = new Set<VerifyMethod>(['executed', 'rendered']);
@@ -46,24 +78,101 @@ function checkOf(task: Task, events: RunEvent[]): RunEvent | null {
   return null;
 }
 
-export function runReport(store: Store, runId: string): RunReport {
+export function runReport(store: Store, runId: string, opts: { finalTree?: string } = {}): RunReport {
   const tasks = store.getTasks(runId);
   // Only turn ends matter, and the app asks again after every event, so read only those.
   const events = store.eventsOfType(runId, 'turn.end');
   const verified: RunReport['verified'] = [];
   const notVerified: RunReport['notVerified'] = [];
+  const notes: RunNote[] = [];
+  const covered = coveredChecks(store, runId);
   for (const t of tasks) {
     if (t.status !== 'done') continue;
     const e = checkOf(t, events);
-    const v = (e?.data.verified ?? null) as { method?: VerifyMethod; how?: string; stated?: boolean; downgraded?: string } | null;
-    const base = { taskId: t.id, title: t.title, by: e?.agentId ?? null, how: v?.how ?? '', stated: !!v?.stated, downgraded: v?.downgraded ?? null };
+    const cover = !e ? covered.get(t.id) : undefined;
+    if (cover) {
+      const review = verified.find((v) => v.taskId === cover.taskId);
+      if (review) {
+        verified.push({ ...review, taskId: t.id, title: t.title, coveredBy: cover.taskId, how: `Skipped: ${cover.taskId}'s review already ran the work on this exact code.` });
+        continue;
+      }
+    }
+    const v = (e?.data.verified ?? null) as { method?: VerifyMethod; how?: string; stated?: boolean; downgraded?: string; reused?: CheckedTask['reused'] } | null;
+    const base = { taskId: t.id, title: t.title, by: e?.agentId ?? null, how: v?.how ?? '', stated: !!v?.stated, downgraded: v?.downgraded ?? null, ...(v?.reused ? { reused: v.reused } : {}) };
     if (v?.method && STRONG.has(v.method)) verified.push({ ...base, method: v.method });
     // Approved before 0.2.0 recorded methods, or marked done by hand: nobody said how.
     else notVerified.push({ ...base, method: e ? (v?.method ?? 'read') : 'none' });
+    for (const text of (Array.isArray(e?.data.concerns) ? (e!.data.concerns as string[]) : [])) notes.push({ kind: 'concern', taskId: t.id, by: e!.agentId ?? undefined, text });
+  }
+  const suite = suiteSummary(store, runId, opts.finalTree);
+  if (suite?.flaky.length) notes.push({ kind: 'flaky', text: `Tests gave different results on the same code, so they are flaky: ${listOf(suite.flaky)}.` });
+  const final = suite?.final;
+  if (final?.verdict.state === 'new-failures') {
+    const f = final.verdict.newFailures;
+    notes.push({ kind: 'new-failures', by: final.record.by, text: `${f.length} test${f.length === 1 ? '' : 's'} failed on the final code that passed before this run: ${listOf(f)}.` });
+  } else if (final?.verdict.state === 'unknown' && final.record.outcome !== 'passed') {
+    // Failing, or not finishing, with nothing to compare against: never quietly green.
+    const r = final.record;
+    notes.push({
+      kind: 'new-failures',
+      by: r.by,
+      text:
+        r.outcome === 'error'
+          ? `The last run of the tests on the final code didn’t give results (${r.why ?? 'no reason given'}).`
+          : `Tests fail on the final code${r.failing.length ? ` (${listOf(r.failing)})` : ` (${countsText(r.counts)})`}, and Orchez can’t tell whether they failed before this run.`,
+    });
+  }
+  if (suite && !final && suite.finalTree && suite.finalTree !== suite.baseline?.tree && verified.length) {
+    // The checks ran something, but not the whole suite on the code the run ends with. (A run
+    // that ran nothing at all is "not tested" already.)
+    notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
   }
   const requests = openQuestions(tasks);
-  return { tested: verified.length > 0, verified, notVerified, requests };
+  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite };
 }
+
+const listOf = (items: string[], max = 5) => (items.length <= max ? items.join(', ') : `${items.slice(0, max).join(', ')} and ${items.length - max} more`);
+
+/** Final checks Orchez marked done without a turn, with the task whose review covered them. */
+function coveredChecks(store: Store, runId: string): Map<string, { taskId: string }> {
+  const out = new Map<string, { taskId: string }>();
+  for (const e of store.eventsOfType(runId, 'task.updated')) {
+    if (e.taskId && typeof e.data.coveredBy === 'string') out.set(e.taskId, { taskId: e.data.coveredBy });
+    else if (e.taskId && e.data.by === 'user') out.delete(e.taskId);
+  }
+  return out;
+}
+
+export function suiteRecords(store: Store, runId: string): SuiteRecord[] {
+  return store.eventsOfType(runId, 'suite.run').map((e) => e.data as unknown as SuiteRecord);
+}
+
+export function suiteBaseline(store: Store, runId: string): SuiteRecord | null {
+  return (store.eventsOfType(runId, 'suite.baseline').at(-1)?.data as unknown as SuiteRecord | undefined) ?? null;
+}
+
+/** The test suite's story in a project run: before, after, flaky. Null for runs without a test command. */
+export function suiteSummary(store: Store, runId: string, finalTreeNow?: string): SuiteSummary | null {
+  const run = store.getRun(runId);
+  const command = run?.project?.testCommand;
+  if (!command) return null;
+  const baseline = suiteBaseline(store, runId);
+  const records = suiteRecords(store, runId);
+  // The final code: the tree the run ended on (recorded when it finished), else the newest recorded run.
+  const finalTree = finalTreeNow ?? (store.eventsOfType(runId, 'run.status').filter((e) => e.data.status === 'done' && typeof e.data.tree === 'string').at(-1)?.data.tree as string | undefined);
+  const onFinal = records.filter((r) => r.command === command && (finalTree ? r.tree === finalTree : true));
+  const last = onFinal.at(-1);
+  return {
+    command,
+    baseline,
+    alreadyFailing: baseline && baseline.outcome === 'failed' ? baseline.failing : [],
+    final: last ? { record: last, verdict: judgeSuite(last, baseline) } : null,
+    flaky: flakyTests([...(baseline ? [baseline] : []), ...records]),
+    ...(finalTree ? { finalTree } : {}),
+  };
+}
+
+
 
 /** The questions still waiting for the person: asked on a task and not answered yet. */
 export function openQuestions(tasks: Task[]): RunReport['requests'] {
@@ -75,8 +184,10 @@ export function openQuestions(tasks: Task[]): RunReport['requests'] {
 }
 
 /** The status note of a finished run. */
-export function doneNote(report: Pick<RunReport, 'tested' | 'notVerified'>): string {
+export function doneNote(report: Pick<RunReport, 'tested' | 'notVerified'> & Partial<Pick<RunReport, 'notes'>>): string {
   if (!report.tested) return 'Every task is done, but nobody ran the work or opened the page. Try it yourself before you rely on it.';
+  const n = report.notes?.length ?? 0;
+  if (n) return `Every task is done and the checks ran the work, with ${n} note${n === 1 ? '' : 's'} to read before you rely on it.`;
   if (report.notVerified.length) return `Every task is done. Some work was run or opened; ${report.notVerified.length} task${report.notVerified.length === 1 ? ' was' : 's were'} only read.`;
   return 'Every task is done, and the checks ran the work or opened the page.';
 }

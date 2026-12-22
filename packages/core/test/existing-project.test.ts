@@ -45,6 +45,8 @@ class Agentic implements Provider {
       return {
         text: '<report>{"status":"done","summary":"Ran the tests.","review":{"verdict":"approve","notes":""},"verified":{"method":"executed","how":"pytest passed"}}</report>',
         usage: { costUsd: 0.1 },
+        // The whole suite, on exactly the code under review: that is what makes the final check redundant.
+        steps: [{ tool: 'Bash', command: 'python3 -m pytest', failed: false, output: '2 passed in 0.01s' }],
         commandsRun: 1,
       };
     }
@@ -76,7 +78,8 @@ async function project() {
 
 test('a run in an existing project: planned against the code, built in a copy, handed back as a branch', async () => {
   const agentic = new Agentic();
-  const t = setup({ extra: [agentic] });
+  // The starting commit's tests pass in Orchez's sandbox (a stand-in for it, the same on every machine).
+  const t = setup({ extra: [agentic], suiteRunner: { run: async () => ({ ok: true, output: '1 passed in 0.01s', timedOut: false, ms: 5 }) } });
   const p = await project();
   try {
     const head = (await git(p.dir, ['rev-parse', 'HEAD'])).stdout.trim();
@@ -101,6 +104,7 @@ test('a run in an existing project: planned against the code, built in a copy, h
     assert.equal(existsSync(join(main, 'GOAL.md')), false);
     assert.equal((await git(main, ['rev-parse', 'HEAD~1'])).stdout.trim(), head, 'main is the project plus the team folder');
 
+    await t.engine.waitForBaseline(run.id);
     await t.engine.start(run.id);
     await t.engine.waitForLoop(run.id);
     const done = t.store.getRun(run.id)!;
@@ -135,9 +139,11 @@ test('a run in an existing project: planned against the code, built in a copy, h
     // Every cost, planning included, adds up.
     const u = runUsage(t.store, run.id);
     assert.equal(u.planning.costUsd, 0.05);
-    assert.equal(Number(u.costUsd!.toFixed(2)), 0.45);
-    assert.equal(u.turns, 3);
-    assert.deepEqual(u.agents.map((a) => `${a.agentId}:${a.turns}`), ['fixer:1', 'checker:2']);
+    // The review ran the tests on exactly this code, so the one-task job's final check was skipped.
+    assert.equal(Number(u.costUsd!.toFixed(2)), 0.35);
+    assert.equal(u.turns, 2);
+    assert.deepEqual(u.agents.map((a) => `${a.agentId}:${a.turns}`), ['fixer:1', 'checker:1']);
+    assert.match(t.store.getTask(run.id, 'T2')!.note!, /Skipped: Checker's review of T1 already ran the work on this exact code/);
   } finally {
     await t.cleanup();
     p.done();

@@ -36,7 +36,12 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
         running: [d.note ? s(d.note) : 'Run started', 'progress'],
         paused: [d.note ? `Paused: ${s(d.note)}` : `Paused${by}`, 'warning'],
         stopped: [d.reason === 'budget' ? 'Stopped: turn budget used up' : `Stopped${by}`, 'warning'],
-        done: d.tested === false ? ['Every task is done, but nobody ran the work or opened the page', 'warning'] : ['Every task is done', 'success'],
+        done:
+          d.tested === false
+            ? ['Every task is done, but nobody ran the work or opened the page', 'warning']
+            : Number(d.notes) > 0
+              ? [`Every task is done, with ${d.notes} note${d.notes === 1 ? '' : 's'} to read`, 'warning']
+              : ['Every task is done', 'success'],
         draft: ['Team ready for review', 'neutral'],
         planning: ['Planning the team again', 'progress'],
         failed: [`Failed: ${s(d.note)}`, 'danger'],
@@ -81,6 +86,7 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     case 'task.created':
       return { ...base, who: name(s(d.by) || null) ?? (d.by ? s(d.by) : null), text: `New task${task}: ${s(d.title)}`, tone: 'neutral', minor: !d.by };
     case 'task.updated':
+      if (typeof d.coveredBy === 'string') return { ...base, who: null, text: `${e.taskId} skipped: ${d.coveredBy}’s review already ran the work on this exact code`, tone: 'success' };
       return { ...base, who: null, text: `${e.taskId} is now ${s(d.status)}${d.reason ? ` (${s(d.reason)})` : ''}`, tone: 'neutral', minor: true };
     case 'message': {
       // Something the team asks of the person stands out: it needs them.
@@ -90,6 +96,12 @@ export function describeEvent(e: RunEvent, agents: Pick<Agent, 'id' | 'name'>[] 
     }
     case 'git.merged':
       return { ...base, text: `Merged ${Array.isArray(d.files) ? d.files.length : 0} file(s) into the shared result`, tone: 'neutral', minor: true };
+    case 'suite.baseline':
+      return d.outcome === 'error'
+        ? { ...base, who: 'Orchez', text: `Could not run \`${s(d.command)}\` on the starting commit: ${s(d.why)}`, tone: 'warning' }
+        : { ...base, who: 'Orchez', text: `Ran \`${s(d.command)}\` on the starting commit: ${countsLine(d.counts)}${d.outcome === 'failed' ? ' (already failing before this run)' : ''}`, tone: 'neutral' };
+    case 'suite.run':
+      return { ...base, text: `${d.by === 'orchez' ? 'Orchez ran' : 'Ran'} \`${s(d.command)}\` on ${d.by === 'orchez' ? 'the handed-over commit' : 'commit'} ${s(d.commit).slice(0, 7)}: ${d.outcome === 'error' ? `it did not run (${s(d.why)})` : countsLine(d.counts)}`, tone: 'neutral', minor: true };
     case 'git.conflict':
       return { ...base, text: `Merge conflict in ${Array.isArray(d.files) ? d.files.join(', ') : ''}`, tone: 'warning' };
     default:
@@ -108,4 +120,12 @@ function more(head: string, summary: unknown): string {
 export function verifiedLabel(v: unknown): string {
   const m = v && typeof v === 'object' ? (v as { method?: unknown }).method : null;
   return m === 'executed' ? ' (ran it)' : m === 'rendered' ? ' (looked at the page)' : m === 'read' ? ' (read only)' : '';
+}
+
+/** "9 passed, 1 failed" from a recorded suite run's counts. */
+function countsLine(c: unknown): string {
+  if (!c || typeof c !== 'object') return 'no counts printed';
+  const k = c as { passed?: number | null; failed?: number; errors?: number; skipped?: number };
+  const parts = [typeof k.passed === 'number' ? `${k.passed} passed` : '', k.failed ? `${k.failed} failed` : '', k.errors ? `${k.errors} error${k.errors === 1 ? '' : 's'}` : '', k.skipped ? `${k.skipped} skipped` : ''].filter(Boolean);
+  return parts.join(', ') || 'no tests';
 }

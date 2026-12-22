@@ -1,0 +1,31 @@
+Scope: 6 of 7 workspace projects
+packages/core test$ node --disable-warning=ExperimentalWarning --import tsx --test "test/*.test.ts"
+packages/core test: TAP version 13
+packages/core test: # tests 474
+packages/core test: # pass 471
+packages/core test: # fail 0
+packages/core test: # skipped 3
+apps/web test$ vite build --logLevel warn && node --disable-warning=ExperimentalWarning --import tsx --test "test/*.test.ts"
+apps/daemon test$ node --disable-warning=ExperimentalWarning --import tsx --test "test/*.test.ts"
+apps/daemon test: TAP version 13
+apps/web test: TAP version 13
+apps/daemon test: # tests 25
+apps/daemon test: # pass 25
+apps/daemon test: # fail 0
+apps/daemon test: # skipped 0
+apps/web test: # tests 37
+apps/web test: # pass 37
+apps/web test: # fail 0
+apps/web test: # skipped 0
+apps/cli test$ node --disable-warning=ExperimentalWarning --import tsx --test "test/*.test.ts"
+apps/desktop test$ node --disable-warning=ExperimentalWarning --import tsx --test "host/test/*.test.ts"
+apps/cli test: TAP version 13
+apps/desktop test: TAP version 13
+apps/desktop test: # tests 34
+apps/desktop test: # pass 34
+apps/desktop test: # fail 0
+apps/desktop test: # skipped 0
+apps/cli test: # tests 38
+apps/cli test: # pass 38
+apps/cli test: # fail 0
+apps/cli test: # skipped 0

@@ -85,7 +85,8 @@ Guidelines:
 - Do NOT create separate "review X" or "fix X" tasks. Reviewing and fixing happen automatically: when a task names a reviewer, the coordinator sends finished work to them and routes their requested changes back to the author.
 - Agents work at the same time. Add "dependsOn" only when a task really needs another task's result; tasks that can be done side by side must not wait for each other.
 - End with one final task that checks the whole result against the job ("check": true). Give it to the agent who reviewed the work, not to the one who built most of it (with a one-agent team, that agent does it).
-- Write for a non-technical reader: short, concrete sentences. No jargon, no hype.${budget}
+- Write for a non-technical reader: short, concrete sentences. No jargon, no hype.
+- Keep job cards short: at most 3 items in each list, one short sentence each. The agents read the job and the code themselves; the card only says who does what and when it is done.${budget}
 ${opts.abilities ? `\n${plannerAbilities(opts.abilities, { project: !!opts.project })}\n` : ''}
 Return exactly this JSON shape:
 {

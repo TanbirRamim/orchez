@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { createSocket } from 'node:dgram';
+import { spawnSync } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import { checkPage, findChrome, formatPageCheck } from '../src/index.ts';
+import { devToolsPorts, launchChrome } from '../src/chrome.ts';
 
 // Opens a real page in a real headless Chrome. Skipped where there is no Chrome (CI runners
 // on Linux have one; set ORCHEZ_CHROME to point at another).
@@ -141,4 +143,50 @@ test('alert() is answered, a slow page says it was too slow, and a stopped check
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('Orchez talks to its Chrome over a pipe: no DevTools port a test could find and drive, even one started later', { skip: (!chrome || process.platform === 'win32') && 'no Chrome on this machine, or Windows (a port there, and no Orchez test sandbox)' }, async () => {
+  let pid = 0;
+  const c = await launchChrome({ bin: chrome!, onSpawn: (n) => (pid = n) });
+  try {
+    assert.deepEqual(devToolsPorts(), []);
+    // The browser process listens on no TCP port at all.
+    const lsof = spawnSync('lsof', ['-a', '-p', String(pid), '-iTCP', '-sTCP:LISTEN', '-Fn'], { encoding: 'utf8' });
+    assert.ok(lsof.status !== null && !lsof.error, `lsof could not run: ${lsof.error?.message}`);
+    assert.equal(lsof.stdout.trim(), '', `Chrome listens on: ${lsof.stdout}`);
+    // ...and the page still works over the pipe.
+    assert.equal(await c.page.eval('1 + 1'), 2);
+  } finally {
+    await c.close();
+  }
+});
+
+test('on Windows, while Orchez drives a Chrome its DevTools port is known', { skip: (!chrome || process.platform !== 'win32') && 'Windows only' }, async () => {
+  const before = devToolsPorts();
+  const c = await launchChrome({ bin: chrome! });
+  try {
+    const open = devToolsPorts().filter((p) => !before.includes(p));
+    assert.equal(open.length, 1);
+    assert.ok(open[0] > 0);
+  } finally {
+    await c.close();
+  }
+  assert.deepEqual(devToolsPorts(), before);
+});
+
+test('messages from Chrome over the pipe are split at each NUL, and a large one costs its size, not its square', async () => {
+  const { nulFramer } = await import('../src/chrome.ts');
+  const got: string[] = [];
+  const push = nulFramer((m) => got.push(m));
+  for (const c of ['{"id":1}\0{"i', 'd":2}', '\0', '\0{"id":3}\0{"id"', ':4}\0']) push(c);
+  assert.deepEqual(got, ['{"id":1}', '{"id":2}', '{"id":3}', '{"id":4}']);
+  // 64 MB in 64 KB chunks: about 6 s when each chunk rescans what came before, well under one now.
+  const chunk = 'x'.repeat(64 * 1024);
+  let size = 0;
+  const big = nulFramer((m) => (size = m.length));
+  const started = Date.now();
+  for (let i = 0; i < 1024; i++) big(chunk);
+  big('\0');
+  assert.equal(size, 64 * 1024 * 1024);
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });

@@ -1323,3 +1323,51 @@ test('work in an existing project: the folder is checked as it is typed, and the
     rmSync(proj, { recursive: true, force: true });
   }
 });
+
+test('a run whose check passed with a reservation is amber "Done, with notes", and the Result screen shows the note and what already failed before', { skip }, async () => {
+  const { git } = await import('@orchez/core');
+  const proj = mkdtempSync(join(tmpdir(), 'orchez-ui-notes-'));
+  try {
+    writeFileSync(join(proj, 'app.py'), 'print("hi")\n');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(proj, 'tests'));
+    writeFileSync(join(proj, 'tests', 'test_app.py'), 'def test_ok():\n    assert True\n');
+    await git(proj, ['init', '-q', '-b', 'main']);
+    await git(proj, ['add', '-A']);
+    await git(proj, ['-c', 'user.name=P', '-c', 'user.email=p@p', 'commit', '-q', '-m', 'first']);
+    const engine = daemon.engine;
+    const store = engine.store;
+    const run = await engine.createRun({ task: 'Fix the greeting', providerId: 'mock', project: proj, teamSize: 2 });
+    await engine.waitForBaseline(run.id);
+    // What this machine's Python made of it doesn't matter here: say the starting commit had one failing test.
+    store.addEvent(run.id, 'suite.baseline', { command: 'python3 -m pytest', tree: 't0', commit: run.project!.base, by: 'orchez', taskId: null, outcome: 'failed', counts: { passed: 9, failed: 1, errors: 0, skipped: 0 }, failing: ['tests/test_app.py::test_old'], complete: true, at: Date.now() });
+    await engine.start(run.id);
+    assert.equal(store.getRun(run.id)!.status, 'done');
+    // The check approved T1 with a reservation.
+    const reviewer = store.getAgents(run.id).find((a) => a.id !== store.getTask(run.id, 'T1')!.assignee)!.id;
+    store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'ok', verified: { method: 'executed', how: 'Ran the tests.', stated: true }, concerns: ['At width 1 a wide character becomes a space.'] }, { agentId: reviewer, taskId: 'T1' });
+    store.updateRun(run.id, { tested: true, notes: 1 });
+
+    await page.goto(`${base()}/#/run/${run.id}`);
+    await page.until(`[...document.querySelectorAll('.pill')].some((p) => p.textContent.includes('Done, with notes'))`, 'the amber status pill');
+    await page.click('Result');
+    await page.until(`document.querySelector('.checks-head strong')?.textContent === 'Done, with notes'`, 'the amber verdict');
+    assert.ok(await page.eval<boolean>(`document.querySelector('.checks').classList.contains('warn')`));
+    // The note is on screen without opening anything.
+    const note = await page.eval<{ text: string; shown: boolean }>(`(() => { const p = document.querySelector('.notes .note-text'); return { text: p?.textContent ?? '', shown: !!p?.offsetParent }; })()`);
+    assert.deepEqual(note, { text: 'At width 1 a wide character becomes a space.', shown: true });
+    const facts = await page.eval<string>(`document.querySelector('.suite-facts').textContent`);
+    assert.match(facts, /Already failing before this run1/);
+    await page.shot('result-with-notes');
+    await page.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+    try {
+      await sleep(300);
+      assert.ok(await page.eval<boolean>(`document.documentElement.scrollWidth <= 390`), 'no sideways scroll at 390px');
+      await page.shot('result-with-notes-390');
+    } finally {
+      await page.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    }
+  } finally {
+    rmSync(proj, { recursive: true, force: true });
+  }
+});

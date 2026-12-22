@@ -527,7 +527,7 @@ test('Chrome that is missing, crashes or never starts: a clear error, and nothin
     const site = join(dir, 'site');
     mkdirSync(site);
     writeFileSync(join(site, 'index.html'), '<h1>hi</h1>');
-    await assert.rejects(launchChrome({ bin: join(dir, 'slow'), timeoutMs: 600 }), /Chrome did not start: no DevTools port/);
+    await assert.rejects(launchChrome({ bin: join(dir, 'slow'), timeoutMs: 600 }), /Chrome did not start: no DevTools connection/);
     const pid = Number(readFileSync(join(dir, 'slow.pid'), 'utf8'));
     assert.throws(() => process.kill(pid, 0), 'the stuck Chrome was stopped');
     // Stopping the turn while Chrome is still starting doesn't wait out the start allowance.

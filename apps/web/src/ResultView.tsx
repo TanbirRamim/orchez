@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
-import { api, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunUsage } from './api.ts';
+import { api, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunUsage, type SuiteRecord, type SuiteSummary } from './api.ts';
 import type { Toast } from './hooks.ts';
 import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
 import { ProjectResult, UsageLine } from './ProjectResult.tsx';
@@ -239,30 +239,35 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
  */
 function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report: RunCheckReport }) {
   const done = run.status === 'done';
-  if (!done && !report.verified.length && !report.requests.length) return null;
-  const agent = (id: string | null) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
+  const notes = report.notes ?? [];
+  if (!done && !report.verified.length && !report.requests.length && !notes.length) return null;
+  const agent = (id: string | null | undefined) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
   const notTested = done && !report.tested;
-  const partly = done && !notTested && report.notVerified.length > 0;
-  const tone = notTested || partly ? 'warn' : 'ok';
+  const withNotes = done && !notTested && notes.length > 0;
+  const partly = done && !notTested && !withNotes && report.notVerified.length > 0;
+  const tone = notTested || partly || withNotes ? 'warn' : 'ok';
+  const tasks = report.verified.length + report.notVerified.length;
   return (
     <section className={`checks ${done ? tone : ''}`} aria-label="How the work was checked">
       {done ? (
         // The verdict is one line; what was run or only read opens on demand. Not-tested results open by default.
-        <details className="checks-details" open={tone === 'warn' && report.verified.length + report.notVerified.length <= 3}>
+        <details className="checks-details" open={(notTested || partly) && tasks <= 3}>
           <summary className="checks-head">
             {tone === 'ok' ? <CircleCheck size={16} className="checks-icon" aria-hidden /> : <TriangleExclamationPoint size={16} className="checks-icon" aria-hidden />}
-            <strong>{notTested ? 'Done, not tested' : partly ? 'Partly tested' : 'Tested'}</strong>
+            <strong>{notTested ? 'Done, not tested' : withNotes ? 'Done, with notes' : partly ? 'Partly tested' : 'Tested'}</strong>
             <span className="checks-sum">
               {notTested
                 ? report.abilities?.checksRunCode === 'none' && !report.abilities.pageCheck
                   ? 'The checks could only read the files. Try the result yourself before you rely on it.'
                   : 'Nobody ran the work or opened the page. Try it yourself before you rely on it.'
-                : partly
-                  ? 'Some work was run or opened; the rest was only read.'
-                  : 'Every task was run or opened by a check.'}
+                : withNotes
+                  ? `The checks passed, with ${notes.length === 1 ? 'a note' : `${notes.length} notes`} to read before you rely on it.`
+                  : partly
+                    ? 'Some work was run or opened; the rest was only read.'
+                    : 'Every task was run or opened by a check.'}
             </span>
             <span className="checks-count">
-              {report.verified.length + report.notVerified.length} task{report.verified.length + report.notVerified.length === 1 ? '' : 's'}
+              {tasks} task{tasks === 1 ? '' : 's'}
             </span>
             <ChevronDown size={14} className="chev" aria-hidden />
           </summary>
@@ -278,6 +283,24 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
           </div>
         )
       )}
+      {notes.length > 0 && (
+        <div className="checks-group notes-group">
+          <h3 className="checks-title">Notes</h3>
+          <ul className="check-list notes">
+            {notes.map((n, i) => (
+              <li key={i}>
+                <span className="dot amber" aria-hidden />
+                <span className="check-id">{n.taskId ?? ''}</span>
+                <div className="check-body">
+                  <p className="note-text">{n.text}</p>
+                  <span className="check-how">{n.kind === 'concern' ? `${agent(n.by)?.name ?? n.by ?? 'The check'}, while approving` : 'Orchez, from the test runs'}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {report.suite && <SuiteLine suite={report.suite} agent={agent} />}
       {report.requests.length > 0 && (
         <div className="checks-group asks-group">
           <h3 className="checks-title">
@@ -301,6 +324,47 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
   );
 }
 
+const counts = (c: SuiteRecord['counts']) =>
+  !c ? 'no counts printed' : [c.passed !== null ? `${c.passed} passed` : '', c.failed ? `${c.failed} failed` : '', c.errors ? `${c.errors} error${c.errors === 1 ? '' : 's'}` : '', c.skipped ? `${c.skipped} skipped` : ''].filter(Boolean).join(', ') || 'no tests';
+
+/** The project's tests: on the final code, and what already failed before the run. One quiet row. */
+function SuiteLine({ suite, agent }: { suite: SuiteSummary; agent: (id: string | null | undefined) => Agent | null }) {
+  const b = suite.baseline;
+  const final = suite.final;
+  const failingBefore = b?.outcome === 'failed' ? Math.max(suite.alreadyFailing.length, (b.counts?.failed ?? 0) + (b.counts?.errors ?? 0)) : 0;
+  return (
+    <div className="checks-group suite-group">
+      <h3 className="checks-title">
+        Tests <code className="suite-cmd">{suite.command}</code>
+      </h3>
+      <dl className="suite-facts">
+        <div>
+          <dt>Final code</dt>
+          <dd>
+            {final ? (
+              <>
+                {counts(final.record.counts)}
+                <span className="suite-by">
+                  {' '}
+                  · run by {final.record.by === 'orchez' ? 'Orchez' : (agent(final.record.by)?.name ?? final.record.by)} on {final.record.commit.slice(0, 7)}
+                </span>
+              </>
+            ) : (
+              <span className="suite-by">No full run recorded on the final code</span>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Already failing before this run</dt>
+          <dd title={suite.alreadyFailing.join('\n') || undefined}>
+            {!b ? <span className="suite-by">Still being checked</span> : b.outcome === 'error' ? <span className="suite-by">Unknown: Orchez could not run the tests on the starting commit ({b.why})</span> : failingBefore}
+          </dd>
+        </div>
+      </dl>
+    </div>
+  );
+}
+
 function CheckList({ title, tone, items, agent }: { title: string; tone: string; items: CheckedTask[]; agent: (id: string | null) => Agent | null }) {
   return (
     <div className="checks-group">
@@ -314,11 +378,16 @@ function CheckList({ title, tone, items, agent }: { title: string; tone: string;
               <div>
                 <span className="check-name">{t.title}</span>
                 <span className="check-how">
-                  {METHOD[t.method]}
-                  {agent(t.by) ? `, by ${agent(t.by)!.name}` : ''}
+                  {t.coveredBy ? `Covered by ${t.coveredBy}` : METHOD[t.method]}
+                  {!t.coveredBy && agent(t.by) ? `, by ${agent(t.by)!.name}` : ''}
                 </span>
               </div>
               {(t.downgraded || t.how) && <p>{t.downgraded ? `Not counted: ${t.downgraded}.` : t.how}</p>}
+              {t.reused && (
+                <p className="check-reused">
+                  Used {agent(t.reused.by)?.name ?? t.reused.by}’s run of <code>{t.reused.command}</code> on {t.reused.commit.slice(0, 7)} ({t.reused.counts}), the same code, instead of running it again.
+                </p>
+              )}
             </div>
           </li>
         ))}

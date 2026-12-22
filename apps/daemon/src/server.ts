@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fileManagerCommand } from '@orchez/core';
+import { clearServedPorts, fileManagerCommand, writeServedPorts } from '@orchez/core';
 import { Hono, type Context } from 'hono';
 import { streamSSE } from 'hono/streaming';
 import { serve } from '@hono/node-server';
@@ -128,12 +128,26 @@ export function openFolder(path: string): Promise<void> {
  */
 export class SiteServers {
   private servers = new Map<string, Promise<SiteServer>>();
+  private bound = new Map<string, number>();
+
+  /** `onChange` hears when a server starts or stops listening. */
+  constructor(private onChange: () => void = () => undefined) {}
+
+  /** The ports of the page servers that are up. */
+  ports(): number[] {
+    return [...this.bound.values()];
+  }
 
   open(runId: string, folder: string): Promise<SiteServer> {
     let s = this.servers.get(runId);
     if (!s) {
       s = startSiteServer(folder);
-      s.catch(() => this.servers.delete(runId));
+      const started = s;
+      started.then((x) => {
+        if (this.servers.get(runId) !== started) return;
+        this.bound.set(runId, x.port);
+        this.onChange();
+      }, () => this.servers.delete(runId));
       this.servers.set(runId, s);
     }
     return s;
@@ -144,6 +158,7 @@ export class SiteServers {
     for (const id of ids) {
       const s = this.servers.get(id);
       this.servers.delete(id);
+      if (this.bound.delete(id)) this.onChange();
       await s?.then((x) => x.close()).catch(() => undefined);
     }
   }
@@ -546,12 +561,20 @@ export async function startDaemon(
 ): Promise<DaemonHandle> {
   const home = opts.home ?? orchezHome();
   const store = new Store(dbPath(home));
-  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots });
-  const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
-  const sites = new SiteServers();
-  const streams = new EventStreams();
-  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites, streams });
   const port = opts.port ?? Number(process.env.ORCHEZ_PORT ?? DEFAULT_PORT);
+  let boundPort = port;
+  let listening = false;
+  // The test sandbox closes these: a project's tests must never reach Orchez's own API or pages.
+  // Written to the home too, for an engine in another process there (`orchez run`).
+  const protectedPorts = () => [boundPort, ...sites.ports()];
+  const announce = () => {
+    if (listening) writeServedPorts(home, protectedPorts());
+  };
+  const sites = new SiteServers(announce);
+  const streams = new EventStreams();
+  const engine = new Engine({ store, providers: opts.providers ?? defaultRegistry(), home, projectRoots: opts.projectRoots, protectedPorts });
+  const webDist = opts.webDist === undefined ? defaultWebDist() : opts.webDist;
+  const app = createApp(engine, { webDist, version: opts.version, allowShell: opts.allowShell, opener: opts.opener, sites, streams });
   const server = await new Promise<ReturnType<typeof serve>>((res, rej) => {
     const s = serve({ fetch: app.fetch, port, hostname: '127.0.0.1' }, () => res(s));
     s.on('error', rej);
@@ -562,6 +585,9 @@ export async function startDaemon(
     throw err;
   });
   const bound = server.address() as { address: string; port: number };
+  boundPort = bound.port;
+  listening = true;
+  announce();
   // Job-card and planner folders left in the temp folder by a daemon that was killed.
   sweepTempDirs();
   const resumed = engine.recover();
@@ -586,6 +612,7 @@ export async function startDaemon(
     engine,
     close: async () => {
       clearInterval(sweep);
+      listening = false;
       await sites.close();
       await engine.shutdown();
       // An open run page holds an event stream, and server.close() waits for every
@@ -597,6 +624,8 @@ export async function startDaemon(
       if ('closeAllConnections' in server) server.closeAllConnections();
       await streams.ended();
       await closing;
+      // Only now that nothing listens: until then a test run starting must still keep off its ports.
+      clearServedPorts(home);
       store.close();
     },
   };

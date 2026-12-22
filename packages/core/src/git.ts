@@ -92,9 +92,11 @@ export function git(
     execFile(
       GIT(),
       // No hooks, no file-system monitor, no transports: nothing in a repository's config or
-      // folders gets to start a program. Orchez never fetches or pushes. gitPlatformConfig adds
-      // the empty hooks folder, no line-ending conversion and long paths on Windows.
-      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', ...gitPlatformConfig(), ...args],
+      // folders gets to start a program. Orchez never fetches or pushes. No background upkeep
+      // either: a commit or merge would otherwise leave a detached `git maintenance` running,
+      // whose lock in .git/objects can break deleting a run or copying a project. gitPlatformConfig
+      // adds the empty hooks folder, no line-ending conversion and long paths on Windows.
+      ['-c', 'commit.gpgsign=false', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never', '-c', 'maintenance.auto=false', '-c', 'gc.auto=0', ...gitPlatformConfig(), ...args],
       {
         cwd,
         maxBuffer: 32 * 1024 * 1024,
@@ -290,6 +292,43 @@ export class Workspace {
     }
     if (existsSync(wt)) rmSync(wt, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+  }
+
+  /**
+   * A throwaway checkout of `rev` at `dir`, detached, so something can run on exactly that commit
+   * and nothing else: no ignored files, no leftovers. One left by a crash is replaced.
+   */
+  async addDetached(dir: string, rev: string) {
+    await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+    if (existsSync(dir)) await git(this.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    rmSync(dir, { recursive: true, force: true });
+    mkdirSync(dirname(dir), { recursive: true });
+    await git(this.repo, ['worktree', 'add', '-q', '--detach', dir, rev]);
+  }
+
+  /** Forget checkouts whose folder is gone. */
+  async pruneWorktrees() {
+    if (existsSync(this.repo)) await git(this.repo, ['worktree', 'prune'], { allowFail: true });
+  }
+
+    async removeDetached(dir: string) {
+    if (existsSync(this.repo)) await git(this.repo, ['worktree', 'remove', '--force', dir], { allowFail: true });
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * What is in an agent's folder besides its commit: files git ignores there, other than `fine`
+   * (patterns, as in .gitignore). A folder is listed once (`build/`). Call it right after
+   * `commitAll`, when every file that isn't ignored is committed.
+   */
+  async ignoredExtras(agentId: string, fine: string[] = []): Promise<string[]> {
+    const r = await this.wtGit(agentId, ['ls-files', '--others', '--directory', '--no-empty-directory', ...fine.map((p) => `--exclude=${p}`)]);
+    return r.stdout.split('\n').filter(Boolean);
+  }
+
+  /** Files that differ between two commits (or trees). */
+  async changedBetween(from: string, to: string): Promise<string[]> {
+    return (await git(this.repo, ['diff', '--name-only', '-z', from, to])).stdout.split('\0').filter(Boolean);
   }
 
   async head(ref = 'main'): Promise<string> {

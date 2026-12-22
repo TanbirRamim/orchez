@@ -37,7 +37,7 @@ export function Avatar({ agent, size = 'sm' }: { agent: Pick<Agent, 'id' | 'name
 
 /* ----------------------------------------------------------------- statuses */
 
-type RunLike = Pick<Run, 'status'> & Partial<Pick<Run, 'tested'>>;
+type RunLike = Pick<Run, 'status'> & Partial<Pick<Run, 'tested' | 'notes'>>;
 
 const RUN_STATUS: Record<RunStatus, { label: string; tone: string }> = {
   planning: { label: 'Planning', tone: 'blue' },
@@ -51,9 +51,18 @@ const RUN_STATUS: Record<RunStatus, { label: string; tone: string }> = {
 
 /** A finished run whose checks never ran the work or opened the page is not a green "Done". */
 const NOT_TESTED = { label: 'Done, not tested', tone: 'amber' };
+/** Nor is one whose checks passed with reservations, or whose tests are flaky or newly failing. */
+const WITH_NOTES = { label: 'Done, with notes', tone: 'amber' };
+
+/** A finished run that isn't plain green: not tested, or done with notes to read. */
+export function doneWarning(run: RunLike): boolean {
+  return run.status === 'done' && (run.tested === false || (run.notes ?? 0) > 0);
+}
 
 export function runStatusOf(run: RunLike) {
-  return run.status === 'done' && run.tested === false ? NOT_TESTED : RUN_STATUS[run.status];
+  if (run.status === 'done' && run.tested === false) return NOT_TESTED;
+  if (run.status === 'done' && (run.notes ?? 0) > 0) return WITH_NOTES;
+  return RUN_STATUS[run.status];
 }
 
 type GlyphKind = 'todo' | 'planning' | 'running' | 'review' | 'changes' | 'paused' | 'done' | 'done-untested' | 'stopped' | 'failed' | 'blocked';
@@ -69,7 +78,7 @@ export function RunStatusIcon({ run, size = 14 }: { run: RunLike; size?: number 
     stopped: 'stopped',
     failed: 'failed',
   };
-  const kind = run.status === 'done' && run.tested === false ? 'done-untested' : map[run.status];
+  const kind = doneWarning(run) ? 'done-untested' : map[run.status];
   return <Glyph kind={kind} size={size} />;
 }
 

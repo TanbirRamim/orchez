@@ -1,4 +1,5 @@
 import type { CodeAccess, SandboxPolicy } from '../sandbox.ts';
+import type { ToolStep } from '../suite.ts';
 export type { CodeAccess, SandboxPolicy } from '../sandbox.ts';
 
 /**
@@ -54,6 +55,8 @@ export interface ProviderResult {
   usage?: ProviderUsage;
   /** Shell commands the agent ran, when the provider can tell. Used to check a review that says it ran something. */
   commandsRun?: number;
+  /** Every tool call of the turn in order, when the provider can tell (test runs are recognised in them). */
+  steps?: ToolStep[];
 }
 
 /**

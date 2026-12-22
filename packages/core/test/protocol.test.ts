@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseFileBlocks, parseLooseJson, parseReport } from '../src/protocol.ts';
+import { parseFileBlocks, parseLooseJson, parseReport, protocolInstructions } from '../src/protocol.ts';
 
 test('parses a normal report', () => {
   const r = parseReport('did stuff\n<report>\n{"status":"done","summary":"ok","messages":[{"to":"ui","body":"ready"}]}\n</report>');
@@ -50,4 +50,13 @@ test('salvages a report with unescaped quotes in the summary (seen in a real run
   assert.equal(r.review?.verdict, 'approve');
   assert.equal(r.summary, 'The status line "Player X\'s turn" is there.');
   assert.equal(r.review?.notes, 'Looks "good".');
+});
+
+test('a check can approve and still name concerns for the person', () => {
+  const r = parseReport('<report>{"status":"done","summary":"ok","review":{"verdict":"approve","notes":""},"concerns":["At width 1 a wide character becomes a space.", "  ", 3]}</report>');
+  assert.deepEqual(r.concerns, ['At width 1 a wide character becomes a space.', '3']);
+  assert.deepEqual(parseReport('<report>{"status":"done","summary":"ok","concerns":"Only one"}</report>').concerns, ['Only one']);
+  assert.deepEqual(parseReport('<report>{"status":"done","summary":"ok"}</report>').concerns, []);
+  assert.match(protocolInstructions('agentic', { verifying: true }), /"concerns"/);
+  assert.doesNotMatch(protocolInstructions('agentic', {}), /"concerns"/);
 });

@@ -510,6 +510,30 @@ export const CACHE_EXCLUDES = [
   '.DS_Store',
 ];
 
+/**
+ * What test runs and tools leave that can't decide what the next run shows: bytecode and tools'
+ * own caches (each checks its sources again), never build output (.next/, .turbo/, *.tsbuildinfo)
+ * a test could be reading. A maker's run in a folder that holds anything else ignored isn't
+ * evidence for its commit.
+ */
+export function passiveLeftovers(project: ProjectRef): string[] {
+  return [
+    ...project.envs.map((e) => `/${e.name}`),
+    '__pycache__/',
+    '*.py[cod]',
+    '.pytest_cache/',
+    '.mypy_cache/',
+    '.ruff_cache/',
+    '.hypothesis/',
+    '.coverage',
+    '.coverage.*',
+    '.eslintcache',
+    '.DS_Store',
+    // cargo rebuilds whatever changed before it tests, by its own fingerprints.
+    ...(project.testCommand === 'cargo test' ? ['/target/'] : []),
+  ];
+}
+
 /** Names the team's copy must never commit: the linked environments and test caches. Added to the clone's info/exclude. */
 export function envExcludes(project: ProjectRef): string[] {
   return [...project.envs.map((e) => `/${e.name}`), ...CACHE_EXCLUDES, ...(project.testCommand === 'cargo test' ? ['/target/'] : [])];
@@ -671,14 +695,16 @@ export async function projectOverview(project: ProjectRef, repo: string): Promis
 }
 
 /** The part of every agent's system prompt that is about working in someone's project. */
-export function projectRules(project: ProjectRef, opts: { linked?: boolean } = { linked: true }): string {
+export function projectRules(project: ProjectRef, opts: { linked?: boolean; orchezRunsSuite?: boolean } = { linked: true }): string {
   const lines = [
     '## Working in an existing project',
     `Your folder is a copy of the person's project ${project.name}. Read the code around a change before you make it, and follow the project's own style.`,
     '- Change only what your task needs. Don’t reformat files, rename things or tidy up code you aren’t asked to touch: the person reviews every changed line.',
     '- Add or update a test for every change in behaviour, next to the project’s existing tests.',
     project.testCommand
-      ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change before you report.`
+      ? opts.orchezRunsSuite
+        ? `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Orchez runs the whole suite (\`${project.testCommand}\`) on the code you hand over and shows the result to the reviewer, so you don't need to run all of it yourself.`
+        : `- The project's tests run with \`${project.testCommand}\`. When you can run code, run the tests that cover your change while you work. Then, after your last change and before you report, run the whole suite once with exactly \`${project.testCommand}\` (nothing added, no pipe). Orchez records that run for the code you hand over, and the reviewer uses it instead of running everything again.`
       : '- Find out how the project runs its tests (README, build files) and use that.',
     '- Don’t commit build output, caches or installed dependencies.',
   ];

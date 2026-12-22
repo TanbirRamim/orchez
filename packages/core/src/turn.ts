@@ -9,14 +9,16 @@ import { scrubSecrets } from './providers/api/common.ts';
 import type { Store } from './store.ts';
 import { isRecordedProcess, type Lock } from './lease.ts';
 import type { WorkPick } from './scheduler.ts';
-import { TURN_FOLDER, Workspace, dirtyMainNote } from './git.ts';
+import { TURN_FOLDER, Workspace, dirtyMainNote, git } from './git.ts';
 import { slugify } from './prompt.ts';
 import { buildBriefing, parseFileBlocks, parseReport, protocolInstructions, type TurnKind, type TurnReport, type Verification } from './protocol.ts';
 import { turnAbilities } from './abilities.ts';
 import { formatPageCheck, type PageRenderer } from './render.ts';
 import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
-import { linkEnvs, projectRules, unlinkEnvs } from './project.ts';
+import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.ts';
+import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
+import { suiteBaseline, suiteRecords } from './report.ts';
 
 export interface TurnContext {
   store: Store;
@@ -29,6 +31,24 @@ export interface TurnContext {
   home: string;
   /** Opens web pages for checks; null when there is no Chrome. */
   renderer: PageRenderer | null;
+  /** True while Orchez is still running the test suite on the run's starting commit. */
+  baselinePending?: (runId: string) => boolean;
+  /** Orchez's own sandbox for test runs (suite.ts), or null where it has none. */
+  suiteRunner?: SuiteRunner | null;
+  /** Ports Orchez's test runs must not reach (the daemon's, its page servers', Chrome's DevTools). */
+  closedPorts?: () => number[];
+}
+
+/** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
+export const QUICK_SUITE_MS = 120_000;
+
+/**
+ * Does Orchez run the project's suite itself on the code a maker hands over? Only where it has a
+ * sandbox, checks are on, and the suite ran on the starting commit, in under two minutes.
+ */
+function orchezRunsSuite(ctx: TurnContext, run: Run, baseline: SuiteRecord | null): boolean {
+  // With the plain shell (allowShell) the maker's folder has no links to installed dependencies.
+  return !!ctx.suiteRunner && run.settings.verify && !run.settings.allowShell && !!run.project?.testCommand && !!baseline && baseline.outcome !== 'error' && (baseline.ms ?? Infinity) <= QUICK_SUITE_MS;
 }
 
 /**
@@ -48,9 +68,14 @@ export function sandboxPolicy(home: string, ws: Workspace, agentId: string, read
  */
 export function checkClaim(
   claimed: Verification | null,
-  facts: { code: CodeAccess; commandsRun?: number; pageChecked: boolean },
-): { verified: Verification; stated: boolean; downgraded: string | null } {
+  facts: { code: CodeAccess; commandsRun?: number; pageChecked: boolean; reusable?: SuiteRecord | null },
+): { verified: Verification; stated: boolean; downgraded: string | null; reused?: SuiteRecord } {
   if (!claimed) return { verified: { method: 'read', how: '' }, stated: false, downgraded: null };
+  // Running nothing is fine when Orchez recorded a passing run of the suite on exactly this code
+  // and showed it to the check: that run is the execution, and it says whose it was.
+  if (claimed.method === 'executed' && facts.reusable && (facts.code === 'none' || !facts.commandsRun)) {
+    return { verified: claimed, stated: true, downgraded: null, reused: facts.reusable };
+  }
   if (claimed.method === 'executed' && (facts.code === 'none' || facts.commandsRun === 0)) {
     return {
       verified: { method: 'read', how: claimed.how },
@@ -134,9 +159,12 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
   let pid: number | null = null;
   const startedAt = Date.now();
   try {
-    const { conflicts } = await ctx.gitLock.run(async () => {
+    const { conflicts, startTree } = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
-      return ws.syncFromMain(agent.id);
+      const synced = await ws.syncFromMain(agent.id);
+      // The code this turn starts from, by content: a recorded test run counts for it only if it ran
+      // on the same tree. Only a project with a test command has runs to match (and git is slow on Windows).
+      return { ...synced, startTree: synced.conflicts.length || !run.project?.testCommand ? null : await ws.head(`${ws.branch(agent.id)}^{tree}`) };
     });
     const wt = ws.worktree(agent.id);
     // Agents that can't open files themselves (chat models, Codex with its shell off) get
@@ -202,6 +230,24 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         }
       }
     }
+    // The project's test suite: how it stood before the run, and for a check a recorded run of
+    // exactly this code it may rely on instead of running everything again.
+    const testCommand = run.project?.testCommand ?? null;
+    let tests: string | null = null;
+    let reusable: SuiteRecord | null = null;
+    if (testCommand) {
+      const baseline = suiteBaseline(store, runId);
+      const parts = [baselineBriefing(testCommand, baseline, !!ctx.baselinePending?.(runId))];
+      if (verifying) {
+        const records = suiteRecords(store, runId);
+        const evidence = startTree ? reusableEvidence(records, startTree, testCommand, baseline) : null;
+        reusable = evidence?.record ?? null;
+        const latest = startTree ? records.filter((r) => r.tree === startTree && r.command === testCommand).at(-1) : undefined;
+        const byName = (id: string) => (id === 'orchez' ? 'Orchez' : (store.getAgent(runId, id)?.name ?? id));
+        parts.push(evidenceBriefing(testCommand, evidence, byName, pick.kind === 'review' ? 'reviewing' : 'checking', latest ? { record: latest, verdict: judgeSuite(latest, baseline) } : null));
+      }
+      tests = parts.filter(Boolean).join('\n\n') || null;
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -215,6 +261,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       previousSummary: statusBefore === 'todo' && task.note ? task.note : null,
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
       pageCheck,
+      tests,
     });
     let result;
     try {
@@ -223,7 +270,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
           filesInBriefing,
           verifying,
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox })}` : ''}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
@@ -247,10 +294,6 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     if (signal.aborted) throw new ProviderError('Stopped', provider.id);
 
     const report = parseReport(result.text);
-    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given' }) : null;
-    if (claim?.downgraded) {
-      emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
-    }
     if (!report.wellFormed) {
       emit(runId, 'run.warning', { message: `${agent.name} did not send a readable report; treating the turn as unfinished.` }, ref);
     }
@@ -258,12 +301,66 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       for (const f of ws.writeFiles(agent.id, parseFileBlocks(result.text))) emit(runId, 'turn.activity', { kind: 'tool', summary: `Wrote ${f}` }, ref);
     }
 
+    // A run of the exact test command with no change after it tells about the code this turn
+    // hands over: the tree of the commit made from its folder.
+    const suiteStep = testCommand && result.steps ? finalSuiteStep(result.steps, testCommand, wt) : null;
+    let suiteRun: SuiteRecord | null = null;
+    let endTree: string | null = null;
+    let ignoredBySuite: string[] = [];
     const merge = await ctx.gitLock.run(async () => {
       if (!owns()) throw new LeaseLost();
       const subject = report.summary.split('\n')[0].slice(0, 72) || 'work';
       await ws.commitAll(agent.id, `${task.id}: ${subject}`, `${agent.name} <${agent.id}@agents.local>`);
+      if (startTree) endTree = await ws.head(`${ws.branch(agent.id)}^{tree}`);
+      // The run saw the folder, not the commit: files git ignores there (a build, generated code,
+      // a .env.test) could have decided it. Then it says nothing for sure about the commit.
+      if (suiteStep && testCommand && run.project) ignoredBySuite = await ws.ignoredExtras(agent.id, [...passiveLeftovers(run.project), ...TEST_LEFTOVERS]);
+      if (suiteStep && testCommand && !ignoredBySuite.length) {
+        const branch = ws.branch(agent.id);
+        const commit = await ws.head(branch);
+        const settingsChanged = run.project ? testSettingsFiles(await ws.changedBetween(run.project.base, commit)) : [];
+        suiteRun = {
+          command: testCommand,
+          tree: await ws.head(`${branch}^{tree}`),
+          commit,
+          by: agent.id,
+          taskId: task.id,
+          ...suiteOutcome(suiteStep.output ?? '', !suiteStep.failed, { timedOut: suiteStep.interrupted }),
+          ...(settingsChanged.length ? { settingsChanged } : {}),
+          at: Date.now(),
+        };
+      }
       return ws.integrate(agent.id);
     });
+    if (suiteRun) emit(runId, 'suite.run', suiteRun as unknown as Record<string, unknown>, ref);
+    if (ignoredBySuite.length) {
+      const list = ignoredBySuite.slice(0, 3).join(', ') + (ignoredBySuite.length > 3 ? ` and ${ignoredBySuite.length - 3} more` : '');
+      emit(runId, 'turn.activity', { kind: 'status', summary: `${agent.name}’s run of \`${testCommand}\` isn’t counted for the commit: its folder has files git ignores (${list})` }, ref);
+    }
+    // A recorded run stands in for running the work only if this turn left the code exactly as it
+    // found it: a check that changed it (with Edit, say) checked other code than the run did.
+    const claim = verifying ? checkClaim(report.verified, { code, commandsRun: result.commandsRun, pageChecked: pageState === 'given', reusable: startTree && endTree === startTree ? reusable : null }) : null;
+    if (claim?.downgraded) {
+      emit(runId, 'run.warning', { message: `${agent.name}'s check of ${task.id} counts as reading only: ${claim.downgraded}.` }, ref);
+    }
+    // A maker handed work over without a run of the whole suite on it: Orchez runs it once, on
+    // exactly that code, so the review can rely on it instead of running everything itself.
+    if (testCommand && pick.kind !== 'review' && task.kind === 'work' && report.status === 'done' && !merge.conflicts.length && !merge.markers.length && !signal.aborted) {
+      const baseline = suiteBaseline(store, runId);
+      if (orchezRunsSuite(ctx, run, baseline)) {
+        const branch = ws.branch(agent.id);
+        const [tree, commit, settingsChanged] = await ctx.gitLock.run(async () => {
+          const c = await ws.head(branch);
+          return [await ws.head(`${branch}^{tree}`), c, testSettingsFiles(await ws.changedBetween(run.project!.base, c))] as const;
+        });
+        if (!suiteRecords(store, runId).some((r) => r.tree === tree && r.command === testCommand)) {
+          emit(runId, 'turn.activity', { kind: 'status', summary: `Orchez is running \`${testCommand}\` on the handed-over code` }, ref);
+          const rec = await orchezSuiteRun(ctx, run, ws, agent.id, commit, testCommand, baseline!, signal);
+          if (!owns()) throw new LeaseLost();
+          if (rec) emit(runId, 'suite.run', { ...rec, tree, commit, taskId: task.id, ...(settingsChanged.length ? { settingsChanged } : {}) } as unknown as Record<string, unknown>, ref);
+        }
+      }
+    }
     if (!owns()) throw new LeaseLost();
     if (ws.repaired.has(agent.id)) {
       emit(runId, 'run.warning', { message: `${agent.name} changed its worktree's .git link. Orchez put it back; nothing was committed anywhere else.` }, ref);
@@ -316,7 +413,19 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         summary: report.summary,
         ms: Date.now() - startedAt,
         usage: result.usage ?? null,
-        ...(claim ? { verified: { ...claim.verified, stated: claim.stated, ...(claim.downgraded ? { downgraded: claim.downgraded } : {}) }, check: task.kind === 'check' } : {}),
+        ...(claim
+          ? {
+              verified: {
+                ...claim.verified,
+                stated: claim.stated,
+                ...(claim.downgraded ? { downgraded: claim.downgraded } : {}),
+                ...(claim.reused ? { reused: { by: claim.reused.by, command: claim.reused.command, commit: claim.reused.commit, counts: countsText(claim.reused.counts) } } : {}),
+              },
+              check: task.kind === 'check',
+              ...(report.concerns.length ? { concerns: report.concerns } : {}),
+            }
+          : {}),
+        ...(pick.kind === 'review' ? { reviewedTree: startTree, merged: merge.merged } : {}),
         ...(result.commandsRun !== undefined ? { commands: result.commandsRun } : {}),
       },
       ref,
@@ -346,6 +455,53 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       // A removed agent's folder is taken away only now that nothing runs in it.
       if (latest?.status === 'removed') await ctx.gitLock.run(() => ws.removeWorktree(agent.id)).catch(() => undefined);
     }
+  }
+}
+
+/** What test runs leave in a folder that can't change what the next run shows: coverage reports. */
+const TEST_LEFTOVERS = ['coverage/', 'htmlcov/', '.nyc_output/'];
+
+/**
+ * Orchez's own run of the suite on an agent's commit, in its sandbox. It runs in a fresh checkout
+ * of exactly that commit (plus the linked environments), never in the agent's folder: files git
+ * ignores there don't decide the result, and whatever the tests write goes with the checkout.
+ * Null when it was stopped.
+ */
+async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId: string, commit: string, command: string, baseline: SuiteRecord, signal: AbortSignal): Promise<Omit<SuiteRecord, 'tree' | 'commit' | 'taskId'> | null> {
+  const dir = join(run.workspace, 'suite', agentId);
+  const tmp = join(run.workspace, 'suite-tmp', agentId);
+  // Recorded like an agent's process, so a restarted Orchez or deleting the run stops it.
+  const procId = `orchez:suite:${agentId}`;
+  let pid: number | null = null;
+  try {
+    await ctx.gitLock.run(() => ws.addDetached(dir, commit));
+    if (signal.aborted) return null;
+    linkEnvs(dir, run.project?.envs ?? []);
+    const res = await ctx.suiteRunner!.run({
+      command,
+      cwd: dir,
+      tmp,
+      allowRead: [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))],
+      denyRead: [ctx.home],
+      denyWrite: [join(dir, '.git'), ws.repo],
+      denyPorts: ctx.closedPorts?.() ?? [],
+      // A few times what the starting commit took, at least a minute, at most ten.
+      timeoutMs: Math.min(600_000, Math.max(60_000, (baseline.ms ?? 0) * 3)),
+      signal,
+      onSpawn: (p) => {
+        pid = p;
+        ctx.store.setProcess({ runId: run.id, agentId: procId, pid: p, host: hostname(), owner: ctx.owner, startedAt: Date.now() });
+      },
+    });
+    if (signal.aborted) return null;
+    return { command, by: 'orchez', ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
+  } catch (err) {
+    if (signal.aborted) return null;
+    return { command, by: 'orchez', outcome: 'error', counts: null, failing: [], complete: false, why: `it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`, at: Date.now() };
+  } finally {
+    if (pid !== null) ctx.store.clearProcess(run.id, procId, pid);
+    rmSync(tmp, { recursive: true, force: true });
+    await ctx.gitLock.run(() => ws.removeDetached(dir)).catch(() => undefined);
   }
 }
 

@@ -6,6 +6,22 @@ import { ProviderError } from './types.ts';
 import { runProcess, shorten, which } from './util.ts';
 import { claudeSandboxSettings } from '../sandbox.ts';
 import { makeTempDir } from '../temp.ts';
+import type { ToolStep } from '../suite.ts';
+
+/** What a command printed, as Claude Code reported it: its own stdout/stderr when given, else the result text. */
+function toolOutput(result: unknown, content: unknown): string {
+  let text = '';
+  if (result && typeof result === 'object') {
+    const r = result as Record<string, unknown>;
+    text = [r.stdout, r.stderr].filter((x) => typeof x === 'string' && x).join('\n');
+  } else if (typeof result === 'string') text = result;
+  if (!text) {
+    if (typeof content === 'string') text = content;
+    else if (Array.isArray(content)) text = content.map((c) => (c && typeof c === 'object' && typeof (c as Record<string, unknown>).text === 'string' ? (c as Record<string, string>).text : '')).join('\n');
+  }
+  // The end is where test runners print their summary.
+  return text.length > 200_000 ? text.slice(-200_000) : text;
+}
 
 /**
  * Claude Code's sandbox needs Seatbelt (`sandbox-exec`, part of macOS) or, on Linux and WSL2,
@@ -128,6 +144,8 @@ export class ClaudeCliProvider implements Provider {
   async run(req: ProviderRequest): Promise<ProviderResult> {
     const texts: string[] = [];
     let commands = 0;
+    const steps: ToolStep[] = [];
+    const byId = new Map<string, ToolStep>();
     let result: Record<string, unknown> | null = null;
     let apiKeyWarning = false;
     const emit = (a: ProviderActivity) => req.onActivity?.(a);
@@ -172,8 +190,25 @@ export class ClaudeCliProvider implements Provider {
               if (visible) emit({ kind: 'text', summary: shorten(visible), detail: visible });
             } else if (block.type === 'tool_use') {
               if (block.name === 'Bash') commands++;
+              const input = (block.input ?? {}) as Record<string, unknown>;
+              const step: ToolStep = { tool: String(block.name), ...(block.name === 'Bash' ? { command: String(input.command ?? ''), ...(input.run_in_background === true ? { background: true } : {}) } : {}) };
+              steps.push(step);
+              if (typeof block.id === 'string') byId.set(block.id, step);
               emit({ kind: 'tool', ...describeToolUse(String(block.name), (block.input ?? {}) as Record<string, unknown>) });
             }
+          }
+        } else if (ev.type === 'user') {
+          const content = ((ev.message as Record<string, unknown>)?.content ?? []) as Record<string, unknown>[];
+          const blocks = Array.isArray(content) ? content : [];
+          // tool_use_result is for the event as a whole: it belongs to a result only when it is the only one.
+          const single = blocks.filter((b) => b.type === 'tool_result').length === 1;
+          for (const block of blocks) {
+            const step = block.type === 'tool_result' && typeof block.tool_use_id === 'string' ? byId.get(block.tool_use_id) : undefined;
+            if (!step || step.tool !== 'Bash') continue;
+            const tur = single ? (ev.tool_use_result as Record<string, unknown> | string | undefined) : undefined;
+            step.failed = block.is_error === true;
+            step.output = toolOutput(tur, block.content);
+            if (tur && typeof tur === 'object' && tur.interrupted === true) step.interrupted = true;
           }
         } else if (ev.type === 'result') {
           result = ev;
@@ -211,6 +246,7 @@ export class ClaudeCliProvider implements Provider {
     return {
       text,
       commandsRun: commands,
+      steps,
       usage: {
         inputTokens: usage.input_tokens,
         outputTokens: usage.output_tokens,

@@ -27,8 +27,9 @@ function make(opts: Parameters<typeof createApp>[1] = {}) {
   return { home, store, engine, req, done: async () => { await engine.shutdown(); store.close(); rmSync(home, { recursive: true, force: true }); } };
 }
 
-// Generous: git is several times slower on the Windows runners. Only a failure waits this long.
-const until = async (fn: () => boolean, ms = 20_000) => {
+// Generous: git is several times slower on the Windows runners (a mock run there takes 12 to 19 s,
+// and has taken 23). Only a failure waits this long.
+const until = async (fn: () => boolean, ms = process.platform === 'win32' ? 60_000 : 20_000) => {
   const end = Date.now() + ms;
   while (!fn()) {
     if (Date.now() > end) throw new Error('timed out');
@@ -70,7 +71,7 @@ test('the finish over the API: what was checked, the page, and a read-only serve
     // no page yet
     assert.equal((await t.req(`/api/runs/${run.id}/site`, { method: 'POST' })).status, 404);
     await t.req(`/api/runs/${run.id}/start`, { method: 'POST' });
-    await until(() => t.store.getRun(run.id)!.status === 'done', 15_000);
+    await until(() => t.store.getRun(run.id)!.status === 'done');
     const report = await (await t.req(`/api/runs/${run.id}/report`)).json();
     assert.equal(report.tested, false);
     assert.equal(report.page, null);
@@ -155,6 +156,7 @@ test('the event stream replays history and follows new events', async () => {
 test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-d-'));
   const providers = new ProviderRegistry([new MockProvider({ latencyMs: 0 })]);
+  let d: Awaited<ReturnType<typeof startDaemon>> | null = null;
   try {
     // A run left "running" by a crashed process.
     const store = new Store(join(home, 'state.db'));
@@ -163,15 +165,57 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
     store.updateRun(run.id, { status: 'running' });
     store.close();
 
-    const d = await startDaemon({ home, port: 0, providers, quiet: true }).catch(() => null);
+    d = await startDaemon({ home, port: 0, providers, quiet: true }).catch(() => null);
     assert.ok(d);
     assert.equal(d.host, '127.0.0.1', 'bound to loopback only');
     assert.ok(d.port > 0);
     assert.equal((await fetch(`http://127.0.0.1:${d.port}/api/health`)).status, 200);
+    // A project's tests, run in Orchez's sandbox, may never reach this API.
+    assert.ok(d.engine.closedPorts().includes(d.port));
+    // So may the tests of a run another Orchez process drives on the same home (`orchez run`):
+    // the daemon says where it listens, and every engine there closes that port.
+    const cli = new Engine({ store: d.engine.store, providers, home, renderer: null });
+    assert.ok(cli.closedPorts().includes(d.port), `${cli.closedPorts()} lacks ${d.port}`);
     await until(() => d!.engine.store.getRun(run.id)!.status === 'done');
-    await d!.close();
+    const port = d.port;
+    await d.close();
+    d = null;
+    assert.ok(!cli.closedPorts().includes(port) || port === Number(process.env.ORCHEZ_PORT ?? 4317), 'not once it has stopped');
+  } finally {
+    // A failed wait must not leave the daemon listening: the test file would never exit.
+    await d?.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a stopping daemon keeps its ports announced until it no longer listens', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'orchez-d-'));
+  const d = await startDaemon({ home, port: 0, providers: new ProviderRegistry([new MockProvider({ latencyMs: 0 })]), quiet: true, webDist: null });
+  const announced = join(home, 'ports', `${process.pid}.json`);
+  try {
+    assert.ok(existsSync(announced));
+    const closing = d.close();
+    // Still listening while it shuts down: a test run starting now must still be kept off its port.
+    assert.ok(existsSync(announced), 'announced while it still listens');
+    await closing;
+    assert.ok(!existsSync(announced), 'taken back once it has stopped');
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('page servers say which ports they listen on while they are up, so test runs can be kept off them', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orchez-site-'));
+  const sites = new SiteServers();
+  try {
+    writeFileSync(join(dir, 'index.html'), '<p>hi</p>');
+    const s = await sites.open('r1', dir);
+    assert.deepEqual(sites.ports(), [s.port]);
+    await sites.close('r1');
+    assert.deepEqual(sites.ports(), []);
+  } finally {
+    await sites.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 

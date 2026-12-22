@@ -1,5 +1,5 @@
 import { hostname } from 'node:os';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type { Agent, Run, RunSettings, Task, TeamPlan } from './types.ts';
@@ -14,13 +14,17 @@ import { runTurn } from './turn.ts';
 import { scrubSecrets } from './providers/api/common.ts';
 import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
-import { doneNote, runReport } from './report.ts';
+import { devToolsPorts } from './chrome.ts';
+import { configuredDaemonPort, servedPorts } from './ports.ts';
+import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
+import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
 import {
   ProjectError,
   cloneProject,
   envExcludes,
   handBackProject,
+  linkEnvs,
   inspectProject,
   projectChanges,
   projectFileDiff,
@@ -52,7 +56,23 @@ export interface EngineOptions {
   renderer?: PageRenderer | null;
   /** Folders a run's project may be in. Default: the home folder. */
   projectRoots?: string[];
+  /**
+   * Runs the project's tests on the starting commit, in a sandbox. Default: Orchez's own sandbox
+   * where it has one (macOS). Null: no baseline (the reason is recorded).
+   */
+  suiteRunner?: SuiteRunner | null;
+  /**
+   * Ports on this computer that Orchez's test runs must never reach: the daemon's own and its
+   * page servers'. Read at every test run, since they are only known once the servers listen.
+   */
+  protectedPorts?: () => number[];
 }
+
+/** How the baseline's test process is recorded in the process list (it belongs to no agent). */
+const BASELINE_PROCESS = 'orchez:baseline';
+
+/** How long the suite may take on the starting commit. */
+const BASELINE_TIMEOUT_MS = 10 * 60_000;
 
 /**
  * The coordinator. It plans a team, then loops: pick the next piece of work for each idle
@@ -76,6 +96,10 @@ export class Engine {
   private shuttingDown = false;
   readonly renderer: PageRenderer | null;
   private projectRoots: string[] | undefined;
+  private suiteRunner: SuiteRunner | null;
+  private protectedPorts: () => number[];
+  /** Baseline test runs in flight, with a way to stop them. */
+  private baselines = new Map<string, { ac: AbortController; done: Promise<void> }>();
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
@@ -84,6 +108,8 @@ export class Engine {
     this.projectRoots = opts.projectRoots;
     this.pollMs = opts.pollMs ?? 400;
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
+    this.suiteRunner = opts.suiteRunner === undefined ? defaultSuiteRunner() : opts.suiteRunner;
+    this.protectedPorts = opts.protectedPorts ?? (() => []);
   }
 
   /** What agents of a run on this provider can do: the planner and the app show it. */
@@ -230,6 +256,8 @@ export class Engine {
         const project = run.project;
         this.store.updateRun(runId, { statusNote: `Copying ${project.name} from its last commit` });
         await ws.initFrom((repo) => cloneProject(project, repo), envExcludes(project));
+        // The tests run on the starting commit while the planner thinks, so they add no wait.
+        this.startBaseline(runId);
         overview = await projectOverview(project, ws.repo);
       } else {
         await ws.init(run.task);
@@ -277,6 +305,153 @@ export class Engine {
       this.planning.delete(runId);
       this.store.releaseLease(runId, this.ownerId);
     }
+  }
+
+  /**
+   * Run the project's test command once on the commit the run started from, in a sandbox, so
+   * failures that were there before are known and never blamed on the team. In the background:
+   * nothing waits for it, and a turn that starts before it ends is told so.
+   */
+  private startBaseline(runId: string) {
+    const run = this.store.getRun(runId);
+    const command = run?.project?.testCommand;
+    if (!run?.project || !command) return;
+    const current = this.baselines.get(runId);
+    if (current) {
+      // Stopped, and still cleaning up (a Stop and a quick Resume): once it has ended, start again
+      // if the run is still going on, or it would stay "stopped" for the rest of the session.
+      if (current.ac.signal.aborted) {
+        void current.done.then(() => {
+          const now = this.store.getRun(runId);
+          if (now && (now.status === 'running' || now.status === 'planning') && !this.shuttingDown && this.store.ownsRun(runId, this.ownerId)) this.startBaseline(runId);
+        });
+      }
+      return;
+    }
+    // One record per run, unless the last one was cut short by a stop or a shutdown.
+    const last = suiteBaseline(this.store, runId);
+    if (last && !last.stopped) return;
+    const project = run.project;
+    const skip = (why: string) => {
+      const rec: SuiteRecord = { command, tree: '', commit: project.base, by: 'orchez', taskId: null, outcome: 'error', counts: null, failing: [], complete: false, why, at: Date.now() };
+      this.emit(runId, 'suite.baseline', rec as unknown as Record<string, unknown>);
+    };
+    if (!run.settings.verify) return skip('checks that run code are turned off for this run');
+    const runner = this.suiteRunner;
+    if (!runner) return skip('Orchez can run the tests by itself only on macOS so far');
+    // A baseline an Orchez that crashed left running (while planning, say): stop it before its
+    // record is replaced by this one's, or nothing would ever stop it. One whose Orchez is alive
+    // is that Orchez's to stop; it runs in a folder of its own.
+    for (const p of this.store.processes(runId)) {
+      if (p.agentId !== BASELINE_PROCESS || p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
+      if (isRecordedProcess(p)) killGroupSync(p.pid);
+      this.store.clearProcess(runId, p.agentId, p.pid);
+    }
+    const ac = new AbortController();
+    // Stopped with a reason (the run stopped or finished, Orchez shut down): say so, so no screen
+    // shows it as still running. Deleting the run gives none.
+    const stopped = () => {
+      const why = typeof ac.signal.reason === 'string' ? ac.signal.reason : null;
+      if (!why || !this.store.getRun(runId)) return;
+      try {
+        this.emit(runId, 'suite.baseline', { command, tree: '', commit: project.base, by: 'orchez', taskId: null, outcome: 'error', counts: null, failing: [], complete: false, why, stopped: true, at: Date.now() });
+      } catch {
+        // the database is already closed
+      }
+    };
+    // A folder per attempt, named for this Orchez's process: a baseline still stopping (or another
+    // Orchez's) cleans up only its own, and one whose Orchez died is swept (removeDeadBaselines).
+    const attempt = `${process.pid}-${randomBytes(4).toString('hex')}`;
+    const dir = join(run.workspace, `baseline-${attempt}`);
+    const tmp = join(run.workspace, `baseline-tmp-${attempt}`);
+    const ws = this.ws(run);
+    const work = async () => {
+      try {
+        const tree = await this.lock(runId).run(async () => {
+          await this.removeDeadBaselines(run);
+          await ws.addDetached(dir, project.base);
+          return ws.head(`${project.base}^{tree}`);
+        });
+        if (ac.signal.aborted) return stopped();
+        linkEnvs(dir, project.envs);
+        let pid: number | null = null;
+        const res = await runner.run({
+          command,
+          cwd: dir,
+          tmp,
+          allowRead: [...new Set(project.envs.flatMap((e) => e.readPaths))],
+          denyRead: [this.home],
+          denyWrite: [join(dir, '.git'), ws.repo],
+          denyPorts: this.closedPorts(),
+          timeoutMs: BASELINE_TIMEOUT_MS,
+          signal: ac.signal,
+          // Recorded like an agent's process: a restarted Orchez, or deleting the run, stops it.
+          onSpawn: (p) => {
+            if (!this.store.getRun(runId)) return;
+            pid = p;
+            this.store.setProcess({ runId, agentId: BASELINE_PROCESS, pid: p, host: hostname(), owner: this.ownerId, startedAt: Date.now() });
+          },
+        }).finally(() => {
+          if (pid !== null && this.store.getRun(runId)) this.store.clearProcess(runId, BASELINE_PROCESS, pid);
+        });
+        if (ac.signal.aborted) return stopped();
+        const rec: SuiteRecord = { command, tree, commit: project.base, by: 'orchez', taskId: null, ...suiteOutcome(res.output, res.ok, { timedOut: res.timedOut }), ms: res.ms, at: Date.now() };
+        if (res.timedOut) rec.why = `it took longer than ${Math.round(BASELINE_TIMEOUT_MS / 60_000)} minutes`;
+        if (this.store.getRun(runId)) this.emit(runId, 'suite.baseline', rec as unknown as Record<string, unknown>);
+      } catch (err) {
+        if (ac.signal.aborted) stopped();
+        else if (this.store.getRun(runId)) skip(`it could not start: ${scrubSecrets((err as Error).message).split('\n')[0].slice(0, 200)}`);
+      } finally {
+        if (existsSync(run.workspace)) await this.lock(runId).run(() => ws.removeDetached(dir)).catch(() => undefined);
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    };
+    const done = work().finally(() => this.baselines.delete(runId));
+    this.baselines.set(runId, { ac, done });
+  }
+
+  /**
+   * The ports Orchez's test runs may not connect to right now: the daemon's, its page servers',
+   * live Chromes' DevTools. An engine without a daemon of its own (the CLI's) still closes the
+   * daemon's usual port and whatever a daemon on this home announced: one may be running.
+   */
+  closedPorts(): number[] {
+    return [...new Set([...this.protectedPorts(), configuredDaemonPort(), ...servedPorts(this.home), ...devToolsPorts()])].filter((p) => p > 0);
+  }
+
+  /**
+   * The checkouts and temp folders of baselines whose Orchez died (`baseline-<pid>-<nonce>`): nothing
+   * else would ever remove them, or their registration in the run's repository. Call under the lock.
+   */
+  private async removeDeadBaselines(run: Run) {
+    let names: string[];
+    try {
+      names = readdirSync(run.workspace);
+    } catch {
+      return;
+    }
+    const ws = this.ws(run);
+    let removed = false;
+    for (const name of names) {
+      const m = /^baseline-(tmp-)?(\d+)-[0-9a-f]+$/.exec(name);
+      if (!m || !leaseOwnerIsDead(`${hostname()}:${m[2]}`)) continue;
+      const dir = join(run.workspace, name);
+      if (m[1]) rmSync(dir, { recursive: true, force: true });
+      else await ws.removeDetached(dir).catch(() => rmSync(dir, { recursive: true, force: true }));
+      removed = true;
+    }
+    if (removed) await ws.pruneWorktrees();
+  }
+
+  /** Resolves once the run's baseline test run (if any) has ended. */
+  async waitForBaseline(runId: string) {
+    await this.baselines.get(runId)?.done;
+  }
+
+  /** Stop the baseline; `why` is recorded ("the run was stopped before it finished"). */
+  private stopBaseline(runId: string, why?: string) {
+    this.baselines.get(runId)?.ac.abort(why);
   }
 
   private async applyPlan(runId: string, plan: TeamPlan) {
@@ -649,7 +824,7 @@ export class Engine {
       const verb = run.status === 'draft' ? 'Starting' : 'Continuing';
       const capped = opts.addTurns !== undefined && add < opts.addTurns ? `, all that fit under ${MAX_BUDGET}` : '';
       const note = add > 0 ? `${verb} with ${add} more turn${add === 1 ? '' : 's'}${capped} (budget ${settings!.maxTurns}).` : null;
-      this.store.updateRun(runId, { status: 'running', statusNote: null, tested: null, ...(settings ? { settings } : {}) });
+      this.store.updateRun(runId, { status: 'running', statusNote: null, tested: null, notes: null, ...(settings ? { settings } : {}) });
       this.emit(runId, 'run.status', { status: 'running', ...(note ? { note, addedTurns: add } : {}) });
     }
     return this.ensureLoop(runId);
@@ -673,6 +848,7 @@ export class Engine {
     this.mustRun(runId);
     const r = this.store.updateRun(runId, { status: 'stopped', statusNote: 'Stopped by you.' });
     for (const ac of this.aborts.get(runId)?.values() ?? []) ac.abort();
+    this.stopBaseline(runId, 'the run was stopped before it finished');
     this.emit(runId, 'run.status', { status: 'stopped', by: 'user' });
     this.wake(runId);
     return r;
@@ -687,11 +863,15 @@ export class Engine {
     if (run.status === 'running' || run.status === 'planning') throw new Error('Stop the run before deleting it.');
     const held = run.owner && run.heartbeatAt && Date.now() - run.heartbeatAt < LEASE_STALE_MS && !leaseOwnerIsDead(run.owner);
     if (this.loops.has(runId) || held) throw new Error('Stop the run before deleting it: agents are still finishing their last step.');
+    this.stopBaseline(runId);
     for (const p of this.store.processes(runId)) if (isRecordedProcess(p)) killGroupSync(p.pid);
     // Only ever delete the folder Orchez made for this run.
     const expected = resolve(this.home, 'runs', runId);
     const folderRemoved = resolve(run.workspace) === expected && existsSync(expected);
     if (folderRemoved) rmSync(expected, { recursive: true, force: true });
+    // A baseline still stopping can write for a moment longer: remove what it left once it has.
+    const baseline = this.baselines.get(runId);
+    if (folderRemoved && baseline) void baseline.done.finally(() => rmSync(expected, { recursive: true, force: true }));
     this.store.deleteRun(runId);
     this.locks.delete(runId);
     return { folderRemoved };
@@ -710,6 +890,13 @@ export class Engine {
   recover(): string[] {
     const resumed: string[] = [];
     for (const run of this.store.listRuns()) {
+      // A run nobody drives now (a draft, or planning that crashed): processes an Orchez that died
+      // left for it (its baseline test run) have nobody to stop them. A running run's are stopped
+      // when it is picked up again.
+      if (run.status !== 'running' && !this.loops.has(run.id) && !this.planning.has(run.id)) {
+        this.stopOrphans(run.id);
+        if (existsSync(run.workspace)) void this.lock(run.id).run(() => this.removeDeadBaselines(run)).catch(() => undefined);
+      }
       if (run.status === 'planning') {
         if (this.planning.has(run.id)) continue;
         const stale = !run.owner || !run.heartbeatAt || Date.now() - run.heartbeatAt > LEASE_STALE_MS || leaseOwnerIsDead(run.owner);
@@ -728,6 +915,16 @@ export class Engine {
     return resumed;
   }
 
+  /** Stop the recorded processes of a run whose owner (an Orchez on this computer) has died. */
+  private stopOrphans(runId: string) {
+    for (const p of this.store.processes(runId)) {
+      if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
+      if (p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
+      if (isRecordedProcess(p) && !killGroupSync(p.pid)) continue; // try again at the next sweep
+      this.store.clearProcess(runId, p.agentId, p.pid);
+    }
+  }
+
   /**
    * We hold the lease and no loop of ours drives the run, so anything still marked as in
    * flight was left by a process that died or lost the run: stop its agent processes, put
@@ -735,12 +932,15 @@ export class Engine {
    */
   private adopt(runId: string): string[] {
     for (const p of this.store.processes(runId)) {
+      // Our own baseline, still running from before the run started: not a leftover.
+      if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
       if (isRecordedProcess(p)) {
-        const name = this.store.getAgent(runId, p.agentId)?.name ?? p.agentId;
+        const ours = p.agentId.startsWith('orchez:');
+        const what = ours ? 'Orchez’s test run' : `${this.store.getAgent(runId, p.agentId)?.name ?? p.agentId}'s agent process`;
         if (!killGroupSync(p.pid)) {
-          throw new Error(`${name}'s agent process from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
+          throw new Error(`${what} from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
         }
-        this.emit(runId, 'run.warning', { message: `Stopped ${name}'s agent process left over from before (pid ${p.pid}).` }, { agentId: p.agentId });
+        this.emit(runId, 'run.warning', { message: `Stopped ${what} left over from before (pid ${p.pid}).` }, ours ? {} : { agentId: p.agentId });
       }
       this.store.clearProcess(runId, p.agentId, p.pid);
     }
@@ -764,6 +964,7 @@ export class Engine {
   async shutdown(opts: { timeoutMs?: number } = {}) {
     this.shuttingDown = true;
     for (const ac of this.planning.values()) ac.abort();
+    for (const b of this.baselines.values()) b.ac.abort('Orchez was shut down before it finished');
     for (const [runId, m] of this.aborts) {
       for (const ac of m.values()) ac.abort();
       this.wake(runId);
@@ -773,7 +974,7 @@ export class Engine {
     // A planner CLI gets its stop signal above; the wait is capped in case one ignores it.
     let timer: NodeJS.Timeout | undefined;
     const cap = new Promise<void>((res) => (timer = setTimeout(res, opts.timeoutMs ?? 15_000)));
-    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners]), cap])]);
+    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners, ...[...this.baselines.values()].map((b) => b.done)]), cap])]);
     clearTimeout(timer);
   }
 
@@ -822,12 +1023,16 @@ export class Engine {
     const loseRun = () => {
       lost = true;
       for (const ac of controllers.values()) ac.abort();
+      // The new owner runs its own baseline; this one would only add a late record after it.
+      this.stopBaseline(runId);
       this.wake(runId);
     };
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer };
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts() };
+    // A baseline cut short by a stop or a shutdown runs again now.
+    this.startBaseline(runId);
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {
@@ -837,16 +1042,25 @@ export class Engine {
         }
         const run = this.store.getRun(runId);
         if (!run || run.status !== 'running') break;
+        if (!inflight.size) await this.coverFinalCheck(runId);
         const tasks = this.store.getTasks(runId);
         const agents = this.store.getAgents(runId);
 
         if (tasks.length && tasks.every((t) => t.status === 'done')) {
           if (!inflight.size) {
-            // Done says what was really checked: a run where nothing was run or opened is "not tested".
-            const report = runReport(this.store, runId);
+            // Done says what was really checked: a run where nothing was run or opened is "not tested",
+            // and one whose checks left reservations, or whose tests are flaky or newly failing, has notes.
+            // Still testing the starting commit: the run doesn't wait for it, and says so.
+            // (Again until none is left: one stopped by a Stop just before may restart as it ends.)
+            while (this.baselines.has(runId)) {
+              this.stopBaseline(runId, 'the run finished before it did');
+              await this.waitForBaseline(runId);
+            }
+            const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
+            const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
-            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested });
-            this.emit(runId, 'run.status', { status: 'done', tested: report.tested });
+            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: report.notes.length });
+            this.emit(runId, 'run.status', { status: 'done', tested: report.tested, notes: report.notes.length, tree });
             break;
           }
         } else {
@@ -922,6 +1136,56 @@ export class Engine {
       }
       clearInterval(hb);
       this.aborts.delete(runId);
+    }
+  }
+
+  /**
+   * A one-task job doesn't need a separate final check when the task's review approved exactly the
+   * code the run ends with and the whole test suite passed on that code, run by Orchez or by the
+   * reviewer itself: the check would run the same again. Old failures keep the check.
+   * Orchez marks it done without a turn and says why. Anything else (more tasks, no test command,
+   * a review that only relied on the maker's own run or ran some other command, a change since the
+   * review, a check the person added) keeps the check.
+   */
+  private async coverFinalCheck(runId: string) {
+    const tasks = this.store.getTasks(runId);
+    const work = tasks.filter((t) => t.kind === 'work');
+    if (work.length !== 1) return;
+    const w = work[0];
+    if (w.status !== 'done' || !w.reviewer) return;
+    const checks = tasks.filter((t) => t.kind === 'check' && t.status === 'todo' && t.createdBy === 'planner' && !t.question && t.dependsOn.every((d) => tasks.find((x) => x.id === d)?.status === 'done'));
+    if (!checks.length) return;
+    // The approval must be the last turn on the task, and must have run the work without changing it.
+    const last = this.store.lastTaskEvent(runId, w.id, 'turn.end');
+    const v = last?.data.verified as { method?: string } | undefined;
+    if (!last || last.data.kind !== 'review' || last.data.verdict !== 'approve' || last.data.merged || typeof last.data.reviewedTree !== 'string') return;
+    if (v?.method !== 'executed') return;
+    const run = this.mustRun(runId);
+    const command = run.project?.testCommand;
+    if (!command) return;
+    const tree = last.data.reviewedTree;
+    // "Executed" alone can mean any command at all. What counts is a recorded run of the whole
+    // suite on exactly the reviewed code, not the maker's own, that every run there agrees with.
+    const records = suiteRecords(this.store, runId);
+    const baseline = suiteBaseline(this.store, runId);
+    if (!reusableEvidence(records, tree, command, baseline)) return;
+    const ran = records.filter((r) => r.tree === tree && r.command === command && r.counts && (r.by === 'orchez' || r.by === last.agentId)).at(-1);
+    // Only a fully passing run (with old failures in it, a runner that stops at the first failure
+    // never ran the tests after them), by a runner Orchez reads in full, at least as big as a fully
+    // known run on the starting commit.
+    if (!ran || !provesWholeSuite(ran, baseline)) return;
+    const now = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
+    if (now !== tree) return;
+    const reviewer = this.store.getAgent(runId, w.reviewer)?.name ?? w.reviewer;
+    for (const c of checks) {
+      const fresh = this.store.getTask(runId, c.id);
+      if (fresh?.status !== 'todo') continue;
+      const note =
+        ran.by === 'orchez'
+          ? `Skipped: Orchez ran the tests on this exact code and ${reviewer} reviewed ${w.id} with them, so a separate final check would repeat it.`
+          : `Skipped: ${reviewer}'s review of ${w.id} already ran the work on this exact code, so a separate final check would repeat it.`;
+      const nt = this.store.updateTask(runId, c.id, { status: 'done', note });
+      this.emit(runId, 'task.updated', { status: 'done', assignee: nt.assignee, note, coveredBy: w.id, by: 'orchez' }, { taskId: c.id });
     }
   }
 
