@@ -176,7 +176,8 @@ export function runProcess(opts: {
 
 /** Every process below `pid`, children first found by walking `ps`. POSIX only; empty when `ps` fails. */
 export function descendants(pid: number): number[] {
-  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000 });
+  if (process.platform === 'win32') return [];
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, windowsHide: true });
   if (r.status !== 0 || !r.stdout) return [];
   const kids = new Map<number, number[]>();
   for (const line of r.stdout.split('\n')) {
