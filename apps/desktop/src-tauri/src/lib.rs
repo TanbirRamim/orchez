@@ -158,13 +158,13 @@ fn web_dir_beside_exe(exe: &std::path::Path) -> Option<PathBuf> {
 /// Start (or find) the engine, then show it. A running engine of ours is stopped first; the
 /// engine makes sure two starts never overlap. Blocking: runs on its own thread.
 fn start_engine(app: &AppHandle) {
-    let phase = state(app).engine.start(start_options(app));
+    let phase = state(app).engine.start(|| start_options(app));
     after_start(app, phase);
 }
 
 /// The crash restart: start the engine unless a retry or restart already brought it back.
 fn start_engine_if_stopped(app: &AppHandle) {
-    match state(app).engine.start_if_stopped(start_options(app)) {
+    match state(app).engine.start_if_stopped(|| start_options(app)) {
         Some(phase) => after_start(app, phase),
         None => log(app, "engine already running again: no restart needed"),
     }
@@ -526,13 +526,20 @@ struct KeyChange {
     external: bool,
 }
 
+/// Whether a saved or deleted key restarts the engine: ours, running or still starting, with no
+/// job it would pause. A start under way may have read the keys before this change, and the
+/// restart reads them once that start is done.
+fn restart_for_key_change(phase: &Phase, active: usize) -> bool {
+    active == 0 && matches!(phase, Phase::Starting | Phase::Ready { owned: true, .. })
+}
+
 /// Apply changed keys: restart our engine if no job is running; otherwise say so.
 fn after_key_change(app: &AppHandle) -> KeyChange {
     let st = state(app);
     let active = st.summary.lock().unwrap().active;
-    let owned = st.engine.owns_child();
-    let external = matches!(st.engine.phase(), Phase::Ready { owned: false, .. });
-    let restarted = owned && active == 0;
+    let phase = st.engine.phase();
+    let external = matches!(phase, Phase::Ready { owned: false, .. });
+    let restarted = restart_for_key_change(&phase, active);
     if restarted {
         let a = app.clone();
         std::thread::spawn(move || {
@@ -976,6 +983,17 @@ mod tests {
         assert_eq!(navigation(&u("https://github.com/TanbirRamim/orchez"), Some(4317)), Nav::Browser);
         assert_eq!(navigation(&u("http://example.com/"), Some(4317)), Nav::Block);
         assert_eq!(navigation(&u("file:///etc/passwd"), Some(4317)), Nav::Block);
+    }
+
+    #[test]
+    fn a_key_change_restarts_our_engine_even_while_it_is_starting() {
+        let ready = |owned| Phase::Ready { port: 4317, owned, version: "0".into(), note: None, ms: 1 };
+        assert!(restart_for_key_change(&ready(true), 0));
+        assert!(restart_for_key_change(&Phase::Starting, 0), "a restart under way may have read the keys before this one was saved");
+        assert!(!restart_for_key_change(&ready(true), 2), "running jobs are not paused for a key");
+        assert!(!restart_for_key_change(&Phase::Starting, 1));
+        assert!(!restart_for_key_change(&ready(false), 0), "a terminal's `orchez serve` is not ours to restart");
+        assert!(!restart_for_key_change(&Phase::Failed { message: "x".into() }, 0), "a failed engine waits for Try Again, which reads the keys");
     }
 
     #[test]

@@ -142,9 +142,11 @@ impl Engine {
     }
 
     /// Stops our engine if one runs, then starts the host and waits for its first line.
-    /// Blocking: call off the main thread.
-    pub fn start(&self, opts: StartOptions) -> Phase {
+    /// `opts` is called once the start before this one is done, so the keys it reads include
+    /// any saved while that one ran. Blocking: call off the main thread.
+    pub fn start(&self, opts: impl FnOnce() -> StartOptions) -> Phase {
         let _g = self.lifecycle.lock().unwrap();
+        let opts = opts();
         if let Some(c) = self.child.lock().unwrap().take() {
             stop_child(c, &*opts.log);
         }
@@ -153,7 +155,7 @@ impl Engine {
 
     /// Like `start`, but leaves a running engine of ours alone (someone else already
     /// restarted it): returns None then. For the crash restart.
-    pub fn start_if_stopped(&self, opts: StartOptions) -> Option<Phase> {
+    pub fn start_if_stopped(&self, opts: impl FnOnce() -> StartOptions) -> Option<Phase> {
         let _g = self.lifecycle.lock().unwrap();
         {
             let mut child = self.child.lock().unwrap();
@@ -163,7 +165,7 @@ impl Engine {
                 None => {}
             }
         }
-        Some(self.start_locked(opts))
+        Some(self.start_locked(opts()))
     }
 
     fn start_locked(&self, opts: StartOptions) -> Phase {
@@ -345,7 +347,7 @@ mod tests {
     fn a_missing_host_binary_fails_cleanly() {
         let e = Engine::default();
         // In `cargo test` there is no orchez-host next to the test binary.
-        let phase = e.start(StartOptions { web_dir: PathBuf::from("/nonexistent"), version: "0".into(), env: vec![], log: Box::new(|_| {}) });
+        let phase = e.start(|| StartOptions { web_dir: PathBuf::from("/nonexistent"), version: "0".into(), env: vec![], log: Box::new(|_| {}) });
         assert!(matches!(phase, Phase::Failed { ref message } if message.contains("Could not start the Orchez engine")), "{phase:?}");
         assert!(!e.owns_child());
         e.stop(&|_| {});
@@ -422,8 +424,8 @@ mod tests {
     fn starting_again_stops_the_engine_that_is_running() {
         let fake = FakeHost::new("again");
         let e = fake.engine(Duration::from_secs(10));
-        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { owned: true, .. }));
-        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { owned: true, .. }));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { owned: true, .. }));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { owned: true, .. }));
         let pids = fake.pids();
         assert_eq!(pids.len(), 2);
         assert!(wait_dead(pids[0]), "the first host was stopped, not orphaned");
@@ -445,7 +447,7 @@ mod tests {
                     if i % 3 == 2 {
                         e.stop(&|_| {});
                     } else {
-                        e.start(opts);
+                        e.start(move || opts);
                     }
                 })
             })
@@ -478,7 +480,7 @@ mod tests {
     fn a_host_that_never_answers_is_reported_as_a_timeout_and_stopped() {
         let fake = FakeHost::new("silent");
         let e = fake.engine(Duration::from_millis(500));
-        let phase = e.start(fake.opts("silent"));
+        let phase = e.start(|| fake.opts("silent"));
         assert!(matches!(phase, Phase::Failed { ref message } if message.contains("did not start within")), "{phase:?}");
         assert!(!e.owns_child());
         let pids = fake.pids();
@@ -491,11 +493,45 @@ mod tests {
     fn a_closed_engine_does_not_start_again() {
         let fake = FakeHost::new("closed");
         let e = fake.engine(Duration::from_secs(10));
-        assert!(matches!(e.start(fake.opts("ready")), Phase::Ready { .. }));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
         e.close(&|_| {});
-        assert!(matches!(e.start(fake.opts("ready")), Phase::Failed { .. }));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Failed { .. }));
         assert_eq!(fake.pids().len(), 1);
         assert!(!e.owns_child());
+    }
+
+    /// A key saved while a restart is under way must reach the engine: the next start reads
+    /// the keys (its options) only once the start before it is done, never while it waits.
+    #[cfg(unix)]
+    #[test]
+    fn a_start_reads_its_options_only_after_the_start_before_it() {
+        let fake = std::sync::Arc::new(FakeHost::new("order"));
+        let e = std::sync::Arc::new(fake.engine(Duration::from_millis(600)));
+        let first = {
+            let (e, fake) = (e.clone(), fake.clone());
+            std::thread::spawn(move || e.start(|| fake.opts("silent")))
+        };
+        std::thread::sleep(Duration::from_millis(150));
+        assert_eq!(e.phase(), Phase::Starting, "the first start is still waiting for its host");
+        let mut seen = None;
+        let second = e.start(|| {
+            seen = Some(e.phase());
+            fake.opts("ready")
+        });
+        assert!(matches!(first.join().unwrap(), Phase::Failed { .. }));
+        assert!(matches!(seen, Some(Phase::Failed { .. })), "options were read before the first start ended: {seen:?}");
+        assert!(matches!(second, Phase::Ready { .. }));
+        e.stop(&|_| {});
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_crash_restart_reads_no_options_when_the_engine_runs() {
+        let fake = FakeHost::new("ifstopped");
+        let e = fake.engine(Duration::from_secs(10));
+        assert!(matches!(e.start(|| fake.opts("ready")), Phase::Ready { .. }));
+        assert_eq!(e.start_if_stopped(|| panic!("the keychain was read for nothing")), None);
+        e.stop(&|_| {});
     }
 
     #[test]
