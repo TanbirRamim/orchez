@@ -156,6 +156,7 @@ test('the event stream replays history and follows new events', async () => {
 test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', async () => {
   const home = mkdtempSync(join(tmpdir(), 'orchez-d-'));
   const providers = new ProviderRegistry([new MockProvider({ latencyMs: 0 })]);
+  let d: Awaited<ReturnType<typeof startDaemon>> | null = null;
   try {
     // A run left "running" by a crashed process.
     const store = new Store(join(home, 'state.db'));
@@ -164,7 +165,7 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
     store.updateRun(run.id, { status: 'running' });
     store.close();
 
-    const d = await startDaemon({ home, port: 0, providers, quiet: true }).catch(() => null);
+    d = await startDaemon({ home, port: 0, providers, quiet: true }).catch(() => null);
     assert.ok(d);
     assert.equal(d.host, '127.0.0.1', 'bound to loopback only');
     assert.ok(d.port > 0);
@@ -176,9 +177,13 @@ test('the daemon listens on 127.0.0.1 and resumes interrupted runs on start', as
     const cli = new Engine({ store: d.engine.store, providers, home, renderer: null });
     assert.ok(cli.closedPorts().includes(d.port), `${cli.closedPorts()} lacks ${d.port}`);
     await until(() => d!.engine.store.getRun(run.id)!.status === 'done');
-    await d!.close();
-    assert.ok(!cli.closedPorts().includes(d.port) || d.port === Number(process.env.ORCHEZ_PORT ?? 4317), 'not once it has stopped');
+    const port = d.port;
+    await d.close();
+    d = null;
+    assert.ok(!cli.closedPorts().includes(port) || port === Number(process.env.ORCHEZ_PORT ?? 4317), 'not once it has stopped');
   } finally {
+    // A failed wait must not leave the daemon listening: the test file would never exit.
+    await d?.close();
     rmSync(home, { recursive: true, force: true });
   }
 });
