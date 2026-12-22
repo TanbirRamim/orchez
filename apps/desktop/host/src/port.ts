@@ -21,12 +21,19 @@ export function isFree(port: number, host = '127.0.0.1'): Promise<boolean> {
 /** An Orchez daemon answers /api/health with { ok: true, version }; anything else is "busy". */
 export async function probePort(port: number, host = '127.0.0.1', timeoutMs = 800): Promise<PortState> {
   if (await isFree(port, host)) return { state: 'free' };
+  // Our own timer, and a referenced one: AbortSignal.timeout's is unref'd, so a fetch left with
+  // no open socket (a program that resets the connection, seen on Windows with Node 22) let the
+  // host's event loop run dry, and it exited with code 13 before choosing a port.
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
-    const r = await fetch(`http://${host}:${port}/api/health`, { signal: AbortSignal.timeout(timeoutMs) });
+    const r = await fetch(`http://${host}:${port}/api/health`, { signal: ac.signal });
     const j = (await r.json()) as { ok?: unknown; version?: unknown };
     if (j && j.ok === true && typeof j.version === 'string') return { state: 'orchez', version: j.version };
   } catch {
     // not an Orchez daemon, or one too busy to answer: either way, not ours to use
+  } finally {
+    clearTimeout(timer);
   }
   return { state: 'busy' };
 }

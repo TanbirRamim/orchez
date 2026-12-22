@@ -73,3 +73,21 @@ test('isFree is false for a bound port and true after it closes', async () => {
   await close(s);
   assert.equal(await isFree(port), true);
 });
+
+test('probePort: a program that resets the connection, or never answers, is "busy" within the time limit', async () => {
+  const reset = createServer((c) => c.destroy());
+  const open = new Set<import('node:net').Socket>();
+  const silent = createServer((c) => void open.add(c)); // accepts and says nothing
+  try {
+    for (const s of [reset, silent]) {
+      const port = await listen(s);
+      const t0 = Date.now();
+      assert.deepEqual(await probePort(port, '127.0.0.1', 300), { state: 'busy' });
+      assert.ok(Date.now() - t0 < 3000, `answered in ${Date.now() - t0} ms`);
+    }
+  } finally {
+    await close(reset);
+    for (const c of open) c.destroy();
+    await close(silent);
+  }
+});
