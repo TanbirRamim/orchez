@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ClaudeCliProvider, PLANNER_READ_STEPS, acceptanceBriefing, lintCriteria, normalizePlan, parityWording, planTeam } from '../src/index.ts';
+import { ClaudeCliProvider, PLANNER_READ_STEPS, acceptanceBriefing, lintCriteria, normalizePlan, parityWording, planTeam, protocolInstructions } from '../src/index.ts';
 import { GOOD_CRITERIA, PlannerScript, Q1, Q2, Q4, S0_CRITERIA, planWith } from './s0b-helpers.ts';
 
 // Acceptance criteria that name the reference and compare against it. In the S0 benchmark every
@@ -235,13 +235,35 @@ test('a final check given to an agent the plan never defined gets that agent, no
   assert.deepEqual(work.plan.agents.map((a) => a.id), ['a', 'b']);
 });
 
-test('a check that can’t run code ticks criteria from reading, and never fails one only for not running it', () => {
+// A turn that can't run code (Windows without the Claude Code sandbox, Linux without bubblewrap,
+// checks turned off) can't see a criterion work. Reading alone never ticks it met (met means a
+// check saw it work, report.ts), and not being able to run it never makes it not met: it stays
+// open, which the report shows as "No check confirmed".
+test('a check that can’t run code leaves open what only running could confirm, and the system prompt and the briefing say the same', () => {
   const criteria = [{ id: 'A1', text: 'The bar shows 50% at half way' }];
+  const system = protocolInstructions('agentic', { verifying: true, acceptance: true, canRunCode: false });
+  assert.match(system, /reading alone never makes a criterion met/);
+  assert.match(system, /Leave out every criterion only running could confirm: it stays open for the person/);
+  assert.doesNotMatch(system, /otherwise false/, 'no rule that turns an unrun criterion into "not met"');
   for (const role of ['review', 'check'] as const) {
     const blind = acceptanceBriefing(criteria, role, { canRunCode: false });
-    assert.match(blind, /can’t run code, so tick each criterion from reading/);
-    assert.match(blind, /Never mark a criterion not met only because you couldn’t run it/);
+    assert.match(blind, /Leave out of "acceptance" each one only running could confirm: it stays open for the person/);
+    assert.match(blind, /Mark one not met only when the code or its tests clearly don’t do it, never only because you couldn’t run it/);
+    assert.doesNotMatch(blind, /tick each criterion from reading|with what you ran and saw|Approve only when every criterion this task covers is met/);
     assert.doesNotMatch(acceptanceBriefing(criteria, role, { canRunCode: true }), /can’t run code/);
   }
+  assert.match(acceptanceBriefing(criteria, 'review', { canRunCode: false }), /Approve when reading shows the code does what each criterion this task covers asks/);
   assert.doesNotMatch(acceptanceBriefing(criteria, 'make', { canRunCode: false }), /can’t run code/);
+  // A criterion with a reference is compared by reading, not by running both.
+  const parity = [{ id: 'A1', text: 'Options show (deprecated) like arguments', reference: 'click/core.py Option.get_help_record' }];
+  const read = acceptanceBriefing(parity, 'check', { canRunCode: false });
+  assert.match(read, /read the new code and the reference’s code side by side/);
+  assert.doesNotMatch(read, /run the new thing and the reference/);
+  assert.match(acceptanceBriefing(parity, 'check', { canRunCode: true }), /run the new thing and the reference/);
+  // A turn that can run code keeps the rule as it was.
+  for (const canRunCode of [true, undefined]) {
+    const runs = protocolInstructions('agentic', { verifying: true, acceptance: true, canRunCode });
+    assert.match(runs, /"met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false/);
+    assert.doesNotMatch(runs, /reading alone never makes a criterion met/);
+  }
 });

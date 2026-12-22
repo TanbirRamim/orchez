@@ -221,6 +221,29 @@ test('acceptance: every turn sees the criteria; the final check is not skipped w
   }
 });
 
+test('acceptance on turns that can’t run code: the system prompt and the briefing both leave what only running could confirm open', async () => {
+  class Blind extends Scripted {
+    override codeAccess(): CodeAccess {
+      return 'none';
+    }
+  }
+  const agent = new Blind({ review: [], check: [] });
+  const t = setup({ extra: [agent] });
+  const p = await project();
+  try {
+    const run = await t.engine.createRun({ task: 'Add help to arguments', providerId: 'scripted', project: p.dir });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const review = agent.requests.find((r) => /## Your turn: REVIEW/.test(r.prompt))!;
+    assert.match(review.system, /reading alone never makes a criterion met/);
+    assert.match(review.prompt, /Leave out of "acceptance" each one only running could confirm/);
+    assert.doesNotMatch(`${review.system}\n${review.prompt}`, /otherwise false|Approve only when every criterion this task covers is met/);
+  } finally {
+    await t.cleanup();
+    p.done();
+  }
+});
+
 test('acceptance: a criterion no check ticked is a note; one the review saw met lets the final check be skipped', async () => {
   const both = [
     { id: 'A1', met: true, evidence: 'saw it' },

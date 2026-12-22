@@ -92,6 +92,8 @@ export function protocolInstructions(
     verifying?: boolean;
     /** The run has acceptance criteria, which checks tick in their report. */
     acceptance?: boolean;
+    /** Whether this turn can run code: when it can't, reading alone never ticks a criterion met. */
+    canRunCode?: boolean;
   } = {},
 ): string {
   const files =
@@ -138,7 +140,10 @@ export function protocolInstructions(
           '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
           ...(opts.acceptance
             ? [
-                '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
+                opts.canRunCode === false
+                  ? // "met" means a check saw it work (report.ts). Not being able to run it isn't "not met" either.
+                    '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": false, "evidence": "what you read or what a recorded run showed, and what you saw"}]. This turn can\'t run code, so reading alone never makes a criterion met: "met" is true only when a run Orchez recorded on exactly this code shows it work. Mark it false when the code, its tests or that run clearly show it isn\'t done, with what you saw. Leave out every criterion only running could confirm: it stays open for the person.'
+                  : '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
               ]
             : []),
           '- concerns: when the work passes but something is still worth the person\'s attention, list each as one short sentence with a level: "concerns": [{"text": "...", "level": "blocking" | "worth-a-look" | "info"}]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
@@ -278,6 +283,16 @@ export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review
         'Before you build, read the code of each reference above and confirm what it does today in each case. Where a criterion says less than the reference does (or says it wrong), follow the reference, test that case too, and tell your reviewer in a message.',
       );
     }
+  } else if (opts.canRunCode === false) {
+    // Windows (no Claude Code sandbox), Linux without bubblewrap, or checks turned off: nobody can
+    // see a criterion work on this turn. Read-only isn't "met" (a check saw it work), and couldn't
+    // run isn't "not met" (the run would turn amber-blocking for the computer's sake): it stays open.
+    lines.push(
+      role === 'review'
+        ? 'Go through each criterion this task covers by reading the code and its tests. Approve when reading shows the code does what each criterion this task covers asks; for one it clearly doesn’t, ask for changes and say which criterion fails and how.'
+        : 'This is the final check: go through every criterion by reading the code and its tests. If one is clearly not met and the fix is small, fix it and say so; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
+      'This turn can’t run code, so you can’t see a criterion work. Leave out of "acceptance" each one only running could confirm: it stays open for the person, which is not a failure. Mark one not met only when the code or its tests clearly don’t do it, never only because you couldn’t run it.',
+    );
   } else if (role === 'review') {
     lines.push(
       'Try each criterion this task covers, by running its check where you can, and tick it in your report ("acceptance"). Approve only when every criterion this task covers is met; for one that is not, ask for changes and say which criterion fails and how.',
@@ -287,14 +302,11 @@ export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review
       'This is the final check: try every criterion and tick each one in your report ("acceptance"), with what you ran and saw. If one is not met and the fix is small, fix it, test it and tick it; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
     );
   }
-  if (role !== 'make' && opts.canRunCode === false) {
-    // Windows (no Claude Code sandbox), Linux without bubblewrap, or checks turned off: a criterion
-    // nobody could run is unconfirmed, not failed, or the run turns amber for the computer's sake.
+  if (role !== 'make' && parity && opts.canRunCode === false) {
     lines.push(
-      'This turn can’t run code, so tick each criterion from reading the code and its tests, and say in "evidence" that you read it. Never mark a criterion not met only because you couldn’t run it: not met means the code doesn’t do it.',
+      'For a criterion with a reference: read the new code and the reference’s code side by side, in every case the reference covers (with and without the optional values), and work out what each would show. Mark it not met when they clearly differ and the job doesn’t ask for the difference; otherwise leave it open, as above. If the reference does something the criterion leaves out, that case counts too.',
     );
-  }
-  if (role !== 'make' && parity) {
+  } else if (role !== 'make' && parity) {
     lines.push(
       'For a criterion with a reference: run the new thing and the reference set up the same way, side by side, in every case the reference covers (with and without the optional values), and compare what they show. It is met only when they match, or when the job asks for the difference. If the reference does something the criterion leaves out, that case counts too.',
     );
