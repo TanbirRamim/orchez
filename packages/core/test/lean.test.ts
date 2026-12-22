@@ -576,6 +576,76 @@ test('an engine started without a daemon (the CLI) still closes the daemon’s p
   }
 });
 
+/** A process standing in for a test run that an Orchez which crashed left behind: not our child. */
+function orphanProcess() {
+  const pid = Number(
+    spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
+  );
+  assert.ok(Number.isInteger(pid) && pid > 0, `no pid from the orphan's starter: ${pid}`);
+  const alive = () => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  return { pid, alive, kill: () => alive() && process.kill(pid, 'SIGKILL') };
+}
+/** The lease owner of an Orchez on this computer that has exited. */
+const DEAD_OWNER = `${hostname()}:9999999:dead`;
+
+test('a baseline left running by an Orchez that crashed while planning is stopped by the next Orchez, even if the run never runs', async () => {
+  const p = new Scripted({ fix: [], review: [] });
+  const t = await setupLean(p);
+  const orphan = orphanProcess();
+  try {
+    const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
+    await t.engine.waitForBaseline(run.id);
+    assert.equal(run.status, 'draft');
+    t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan.pid, host: hostname(), owner: DEAD_OWNER, startedAt: processStartedAt(orphan.pid)! });
+    t.engine.recover();
+    assert.equal(orphan.alive(), false, 'the orphan was stopped');
+    assert.deepEqual(t.store.processes(run.id), []);
+    assert.equal(t.store.getRun(run.id)?.status, 'draft', 'and the draft is left as it was');
+  } finally {
+    orphan.kill();
+    await t.cleanup();
+  }
+});
+
+test('planning again stops a baseline that a crashed Orchez left, instead of losing track of it', async () => {
+  // The planner fails the first time; the next plan works.
+  class FailsOnce extends Scripted {
+    failed = false;
+    override async run(req: ProviderRequest): Promise<ProviderResult> {
+      if (req.system.includes(PLANNER_MARKER) && !this.failed) {
+        this.failed = true;
+        throw new Error('the planner is down');
+      }
+      return super.run(req);
+    }
+  }
+  const t = await setupLean(new FailsOnce({ fix: [], review: [] }));
+  const orphan = orphanProcess();
+  try {
+    await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir }).catch(() => undefined);
+    const run = t.store.listRuns()[0];
+    await t.engine.waitForBaseline(run.id);
+    assert.equal(t.store.getRun(run.id)?.status, 'failed');
+    // As after a crash during that baseline: nothing recorded, the test process still running.
+    t.store.db.prepare("DELETE FROM events WHERE run_id = ? AND type = 'suite.baseline'").run(run.id);
+    t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan.pid, host: hostname(), owner: DEAD_OWNER, startedAt: processStartedAt(orphan.pid)! });
+    await t.engine.replan(run.id);
+    await t.engine.waitForBaseline(run.id);
+    assert.equal(orphan.alive(), false, 'the orphan was stopped before a new baseline started');
+    assert.deepEqual(t.store.processes(run.id), []);
+  } finally {
+    orphan.kill();
+    await t.cleanup();
+  }
+});
+
 test('a slow suite isn’t run after every turn: the starting commit took over two minutes', async () => {
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [pytest(PASS_WITH_OLD, true)] })] });
   const runner = new FakeRunner({ ms: 150_000 }, { ok: false, output: PASS_WITH_OLD });

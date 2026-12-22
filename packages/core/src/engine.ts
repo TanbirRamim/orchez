@@ -327,6 +327,13 @@ export class Engine {
     if (!run.settings.verify) return skip('checks that run code are turned off for this run');
     const runner = this.suiteRunner;
     if (!runner) return skip('Orchez can run the tests by itself only on macOS so far');
+    // A baseline an Orchez that crashed left running (while planning, say): stop it before its
+    // record is replaced by this one's, or nothing would ever stop it.
+    for (const p of this.store.processes(runId)) {
+      if (p.agentId !== BASELINE_PROCESS || p.owner === this.ownerId) continue;
+      if (isRecordedProcess(p)) killGroupSync(p.pid);
+      this.store.clearProcess(runId, p.agentId, p.pid);
+    }
     const ac = new AbortController();
     // Stopped with a reason (the run stopped or finished, Orchez shut down): say so, so no screen
     // shows it as still running. Deleting the run gives none.
@@ -842,6 +849,10 @@ export class Engine {
   recover(): string[] {
     const resumed: string[] = [];
     for (const run of this.store.listRuns()) {
+      // A run nobody drives now (a draft, or planning that crashed): processes an Orchez that died
+      // left for it (its baseline test run) have nobody to stop them. A running run's are stopped
+      // when it is picked up again.
+      if (run.status !== 'running' && !this.loops.has(run.id) && !this.planning.has(run.id)) this.stopOrphans(run.id);
       if (run.status === 'planning') {
         if (this.planning.has(run.id)) continue;
         const stale = !run.owner || !run.heartbeatAt || Date.now() - run.heartbeatAt > LEASE_STALE_MS || leaseOwnerIsDead(run.owner);
@@ -858,6 +869,16 @@ export class Engine {
       resumed.push(run.id);
     }
     return resumed;
+  }
+
+  /** Stop the recorded processes of a run whose owner (an Orchez on this computer) has died. */
+  private stopOrphans(runId: string) {
+    for (const p of this.store.processes(runId)) {
+      if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
+      if (p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
+      if (isRecordedProcess(p) && !killGroupSync(p.pid)) continue; // try again at the next sweep
+      this.store.clearProcess(runId, p.agentId, p.pid);
+    }
   }
 
   /**
