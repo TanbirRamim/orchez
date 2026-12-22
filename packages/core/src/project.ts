@@ -332,9 +332,9 @@ export function findEnvs(root: string, tracked: Set<string> = new Set(), opts: {
   const home = real(homedir());
   const top = real(root);
   const forbidden = (opts.forbidden ?? []).map(real);
-  // A folder the sandbox opens for reading must hold only dependencies: never the home folder
-  // or anything around it, the project itself, or Orchez's own data (in either direction).
-  const tooWide = (p: string) => inside(home, p) || inside(top, p) || forbidden.some((f) => inside(f, p) || inside(p, f));
+  // A folder the sandbox opens for reading must hold only dependencies: never a whole drive, the
+  // home folder or anything around it, the project itself, or Orchez's own data (either way).
+  const tooWide = (p: string) => dirname(p) === p || inside(home, p) || inside(top, p) || forbidden.some((f) => inside(f, p) || inside(p, f));
   const dirAt = (name: string): string | null => {
     if (tracked.has(name)) return null;
     const p = join(root, name);
