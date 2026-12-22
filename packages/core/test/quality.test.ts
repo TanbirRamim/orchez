@@ -29,6 +29,9 @@ test('no lost work: a maker that leaves `sleep 9999` running still hands its wor
   const pidDir = mkdtempSync(join(tmpdir(), 'oz-linger-'));
   process.env.FAKE_CLAUDE_MODE = 'linger';
   process.env.FAKE_CLAUDE_PIDS = join(pidDir, 'pids.json');
+  // The fake writes hello.txt where it runs; planning runs it without a folder of its own.
+  const cwd = process.cwd();
+  process.chdir(pidDir);
   // A turn limit far longer than the test: the turn has to end because the agent answered.
   const t = setup({ extra: [new ClaudeCliProvider(FAKE, 120_000, () => false, 1000)] });
   try {
@@ -48,6 +51,7 @@ test('no lost work: a maker that leaves `sleep 9999` running still hands its wor
     while (pids.some(alive) && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
     for (const pid of pids) assert.ok(!alive(pid), `the leftover sleep ${pid} still runs`);
   } finally {
+    process.chdir(cwd);
     delete process.env.FAKE_CLAUDE_MODE;
     delete process.env.FAKE_CLAUDE_PIDS;
     await t.cleanup();
