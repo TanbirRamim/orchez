@@ -160,7 +160,7 @@ test('claude-cli: an answer is kept when a background command it left running wo
     // Both background commands are gone: the one in Claude Code's group and the one that left it.
     const t0 = Date.now();
     while (pids.some(alive) && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
-    for (const pid of pids) assert.ok(!alive(pid), `sleep ${pid} still runs`);
+    for (const pid of pids) assert.ok(!alive(pid), `left-over process ${pid} still runs`);
   } finally {
     delete process.env.FAKE_CLAUDE_MODE;
     delete process.env.FAKE_CLAUDE_PIDS;

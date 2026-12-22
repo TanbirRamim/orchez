@@ -234,3 +234,14 @@ test('a final check given to an agent the plan never defined gets that agent, no
   const work = normalizePlan({ agents: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], tasks: [{ title: 'Build', assignee: 'nobody' }] }, 'goal');
   assert.deepEqual(work.plan.agents.map((a) => a.id), ['a', 'b']);
 });
+
+test('a check that can’t run code ticks criteria from reading, and never fails one only for not running it', () => {
+  const criteria = [{ id: 'A1', text: 'The bar shows 50% at half way' }];
+  for (const role of ['review', 'check'] as const) {
+    const blind = acceptanceBriefing(criteria, role, { canRunCode: false });
+    assert.match(blind, /can’t run code, so tick each criterion from reading/);
+    assert.match(blind, /Never mark a criterion not met only because you couldn’t run it/);
+    assert.doesNotMatch(acceptanceBriefing(criteria, role, { canRunCode: true }), /can’t run code/);
+  }
+  assert.doesNotMatch(acceptanceBriefing(criteria, 'make', { canRunCode: false }), /can’t run code/);
+});

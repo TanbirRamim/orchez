@@ -349,7 +349,9 @@ export async function provisionToolchain(spec: ToolchainSpec, opts: ProvisionOpt
   mkdirSync(envsDir, { recursive: true });
   const env: NodeJS.ProcessEnv = { ...process.env, UV_PYTHON_INSTALL_DIR: pythonsDir, UV_PYTHON_PREFERENCE: 'only-managed', UV_NO_PROGRESS: '1', UV_NO_CONFIG: '1' };
   delete env.VIRTUAL_ENV;
-  const uvRun = (args: string[]) => runProcess({ cmd: uv, args, env, signal: opts.signal, timeoutMs: opts.stepTimeoutMs ?? 10 * 60_000, cwd: root });
+  // A uv that can't even be started is a failed step with its reason, like any other: this never throws.
+  const uvRun = (args: string[]) =>
+    runProcess({ cmd: uv, args, env, signal: opts.signal, timeoutMs: opts.stepTimeoutMs ?? 10 * 60_000, cwd: root }).catch((err: Error) => ({ code: null, stdout: '', stderr: `uv couldn't be started: ${err.message}`, aborted: false, ended: false }));
   const said = (r: { stderr: string; stdout: string }) => (r.stderr || r.stdout).trim().split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200) ?? 'no reason given';
 
   opts.onStatus?.(`Preparing Python ${range(spec.pythons)}`);

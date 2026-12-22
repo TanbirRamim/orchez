@@ -280,8 +280,9 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     let secondLook: string | null = null;
     if (verifying && run.project && !conflicts.length) {
       const project = run.project;
-      const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id)).catch(() => []);
-      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check');
+      let importsChecked: boolean | undefined;
+      const findings = await diffHygiene(ws.repo, project.base, ws.branch(agent.id), { onImports: (ok) => (importsChecked = ok) }).catch(() => []);
+      secondLook = secondLookBriefing(findings, pick.kind === 'review' ? 'review' : 'check', { importsChecked });
     }
     // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
     if (verifying && secondLook !== null) {
@@ -313,6 +314,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       pageCheck,
       tests,
       acceptance: run.acceptance,
+      canRunCode: code !== 'none',
       secondLook,
       approach,
     });

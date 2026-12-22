@@ -180,6 +180,8 @@ export function buildBriefing(input: {
   tests?: string | null;
   /** The job's acceptance criteria. */
   acceptance?: Criterion[];
+  /** Whether this turn can run code (for how checks tick the criteria). */
+  canRunCode?: boolean;
   /** For a review or check of code: Orchez's maintainability look at the change (hygiene.ts). */
   secondLook?: string | null;
   /** When the job suggests how to do it: weigh that approach (approach.ts). */
@@ -233,7 +235,7 @@ export function buildBriefing(input: {
     );
   }
   if (input.approach) out.push('', input.approach);
-  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make'));
+  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make', { canRunCode: input.canRunCode }));
   out.push('', '## Board', boardTable(tasks, agents));
   // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
   const answered = tasks
@@ -261,7 +263,7 @@ export function buildBriefing(input: {
 }
 
 /** The job's acceptance criteria, and what this turn does with them. */
-export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check'): string {
+export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check', opts: { canRunCode?: boolean } = {}): string {
   const lines = ['## Acceptance criteria for the whole job'];
   for (const c of criteria) {
     lines.push(`- ${c.id}: ${c.text}`);
@@ -283,6 +285,13 @@ export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review
   } else {
     lines.push(
       'This is the final check: try every criterion and tick each one in your report ("acceptance"), with what you ran and saw. If one is not met and the fix is small, fix it, test it and tick it; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
+    );
+  }
+  if (role !== 'make' && opts.canRunCode === false) {
+    // Windows (no Claude Code sandbox), Linux without bubblewrap, or checks turned off: a criterion
+    // nobody could run is unconfirmed, not failed, or the run turns amber for the computer's sake.
+    lines.push(
+      'This turn can’t run code, so tick each criterion from reading the code and its tests, and say in "evidence" that you read it. Never mark a criterion not met only because you couldn’t run it: not met means the code doesn’t do it.',
     );
   }
   if (role !== 'make' && parity) {

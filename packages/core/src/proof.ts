@@ -101,7 +101,7 @@ export async function proveTests(opts: {
     const own = await attempt(`${project.testCommand} ${args}`, []);
     if (opts.signal?.aborted) return null;
     if (proofState(own) !== 'proven' && opts.older) {
-      const old = await attempt(`${shellQuote(opts.older.python)} -m pytest ${args}`, opts.older.readPaths);
+      const old = await attempt(`${shellQuote(opts.older.python, 'linux')} -m pytest ${args}`, opts.older.readPaths);
       if (opts.signal?.aborted) return null;
       if (proofState(old) === 'proven') return { ...old, python: opts.older.version };
     }

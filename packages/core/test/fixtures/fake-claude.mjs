@@ -97,8 +97,10 @@ out({ type: 'result', subtype: 'success', is_error: false, result: `All set.\n${
 if (process.env.FAKE_CLAUDE_MODE === 'linger') {
   // Like Claude Code with a hung background command: the answer is out, but the CLI stays alive
   // for it. One command stays in the CLI's process group, one moved to a group of its own.
-  const same = spawn('sleep', ['9999'], { stdio: 'ignore' });
-  const own = spawn('sleep', ['9999'], { stdio: 'ignore', detached: true });
+  // Node, not `sleep`: Windows has no sleep unless Git's usr/bin is on PATH.
+  const hang = ['-e', 'setInterval(() => {}, 1e9)'];
+  const same = spawn(process.execPath, hang, { stdio: 'ignore', windowsHide: true });
+  const own = spawn(process.execPath, hang, { stdio: 'ignore', detached: true, windowsHide: true });
   if (process.env.FAKE_CLAUDE_PIDS) writeFileSync(process.env.FAKE_CLAUDE_PIDS, JSON.stringify([same.pid, own.pid]));
   setInterval(() => {}, 1000);
   await new Promise(() => {});
