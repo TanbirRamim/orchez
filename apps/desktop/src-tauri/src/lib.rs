@@ -357,6 +357,24 @@ fn quit(app: &AppHandle) {
     }
 }
 
+#[derive(Debug, PartialEq)]
+enum Close {
+    Hide,
+    Quit,
+    Close,
+}
+
+/// Closing the main window keeps Orchez in the menu bar; jobs keep running. With no menu bar
+/// icon there would be no way back, so it quits instead, asking first like Quit does.
+fn on_close(label: &str, has_tray: bool, quitting: bool) -> Close {
+    match (label, has_tray, quitting) {
+        (_, _, true) => Close::Close,
+        ("main", true, _) => Close::Hide,
+        ("main", false, _) => Close::Quit,
+        _ => Close::Close,
+    }
+}
+
 fn shutdown(app: &AppHandle) {
     let st = state(app);
     {
@@ -919,14 +937,20 @@ pub fn run() {
         ])
         .on_menu_event(|app, e| on_menu(app, e.id().as_ref()))
         .on_window_event(|w, e| {
-            // Closing the main window keeps Orchez in the menu bar; jobs keep running. With no
-            // menu bar icon there would be no way back, so it quits instead.
             if let WindowEvent::CloseRequested { api, .. } = e {
                 let st = state(w.app_handle());
                 let has_tray = st.tray.lock().unwrap().is_some();
-                if w.label() == "main" && has_tray && !*st.quitting.lock().unwrap() {
-                    api.prevent_close();
-                    let _ = w.hide();
+                let quitting = *st.quitting.lock().unwrap();
+                match on_close(w.label(), has_tray, quitting) {
+                    Close::Hide => {
+                        api.prevent_close();
+                        let _ = w.hide();
+                    }
+                    Close::Quit => {
+                        api.prevent_close();
+                        quit(w.app_handle());
+                    }
+                    Close::Close => {}
                 }
             }
         })
@@ -1051,6 +1075,15 @@ mod tests {
         assert_eq!(window_daemon_port(Some(4317), &Phase::Failed { message: "x".into() }), Some(4317));
         assert_eq!(window_daemon_port(None, &ready(4318)), Some(4318), "the first-run page may open the daemon's");
         assert_eq!(window_daemon_port(None, &Phase::Starting), None);
+    }
+
+    #[test]
+    fn closing_the_main_window_without_a_tray_asks_like_quit_does() {
+        assert_eq!(on_close("main", true, false), Close::Hide, "the menu bar icon brings it back");
+        assert_eq!(on_close("main", false, false), Close::Quit, "through quit(), which asks while jobs run");
+        assert_eq!(on_close("main", false, true), Close::Close, "already quitting");
+        assert_eq!(on_close("main", true, true), Close::Close);
+        assert_eq!(on_close("settings", false, false), Close::Close);
     }
 
     #[test]
