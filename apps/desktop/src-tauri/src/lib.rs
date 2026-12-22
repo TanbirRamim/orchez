@@ -795,17 +795,21 @@ enum Nav {
     Block,
 }
 
-/// Where a navigation in the main window goes. Only the daemon's own port loads in the window
-/// (it is the page the window's capability is for); other local servers open in the browser.
-fn navigation(url: &Url, daemon_port: Option<u16>) -> Nav {
+/// Where a navigation in the main window goes. Only the app's own origin (`app`, see
+/// local_url) and the daemon's (http://127.0.0.1 on its port, the page the window's capability
+/// is for) load in the window, matched exactly: other ports and other local servers open in the
+/// browser.
+fn navigation(url: &Url, app: &Url, daemon_port: Option<u16>) -> Nav {
     let host = url.host_str();
-    if matches!(url.scheme(), "tauri" | "about") || host == Some("tauri.localhost") {
+    let app_origin = url.scheme() == app.scheme() && host == app.host_str() && url.port() == app.port();
+    if app_origin || url.scheme() == "about" {
+        return Nav::Stay;
+    }
+    let daemon = url.scheme() == "http" && host == Some("127.0.0.1") && daemon_port.is_some() && url.port() == daemon_port;
+    if daemon {
         return Nav::Stay;
     }
     let local = matches!(host, Some("127.0.0.1" | "localhost"));
-    if local && url.scheme() == "http" && daemon_port.is_some() && url.port() == daemon_port {
-        return Nav::Stay;
-    }
     match url.scheme() {
         "https" => Nav::Browser,
         "http" if local => Nav::Browser,
@@ -827,7 +831,7 @@ fn build_main_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 Phase::Ready { port, .. } => Some(port),
                 _ => None,
             };
-            match navigation(url, port) {
+            match navigation(url, &local_url(""), port) {
                 Nav::Stay => true,
                 Nav::Browser => {
                     let _ = nav.opener().open_url(url.as_str(), None::<&str>);
@@ -973,16 +977,37 @@ mod tests {
     #[test]
     fn only_the_daemons_port_loads_in_the_window() {
         let u = |s: &str| Url::parse(s).unwrap();
-        assert_eq!(navigation(&u("http://127.0.0.1:4317/#/runs/x"), Some(4317)), Nav::Stay);
-        assert_eq!(navigation(&u("tauri://localhost/index.html"), Some(4317)), Nav::Stay);
-        assert_eq!(navigation(&u("http://tauri.localhost/index.html"), None), Nav::Stay);
+        let app = u("tauri://localhost/");
+        assert_eq!(navigation(&u("http://127.0.0.1:4317/#/runs/x"), &app, Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("tauri://localhost/index.html"), &app, Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("about:blank"), &app, Some(4317)), Nav::Stay);
         // a run's page on its own server, or anything else on this computer: the browser
-        assert_eq!(navigation(&u("http://127.0.0.1:51234/index.html"), Some(4317)), Nav::Browser);
-        assert_eq!(navigation(&u("http://localhost:3000/"), Some(4317)), Nav::Browser);
-        assert_eq!(navigation(&u("http://127.0.0.1:4317/"), None), Nav::Browser, "no engine: nothing local is ours");
-        assert_eq!(navigation(&u("https://github.com/TanbirRamim/orchez"), Some(4317)), Nav::Browser);
-        assert_eq!(navigation(&u("http://example.com/"), Some(4317)), Nav::Block);
-        assert_eq!(navigation(&u("file:///etc/passwd"), Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("http://127.0.0.1:51234/index.html"), &app, Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://localhost:3000/"), &app, Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://127.0.0.1:4317/"), &app, None), Nav::Browser, "no engine: nothing local is ours");
+        assert_eq!(navigation(&u("https://github.com/TanbirRamim/orchez"), &app, Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://example.com/"), &app, Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("file:///etc/passwd"), &app, Some(4317)), Nav::Block);
+    }
+
+    #[test]
+    fn only_the_exact_app_and_daemon_origins_load_in_the_window() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let mac = u("tauri://localhost/");
+        let win = u("http://tauri.localhost/");
+        // The daemon binds 127.0.0.1 only; `localhost` may be ::1, where anyone can listen.
+        assert_eq!(navigation(&u("http://localhost:4317/"), &mac, Some(4317)), Nav::Browser);
+        assert_eq!(navigation(&u("http://[::1]:4317/"), &mac, Some(4317)), Nav::Block);
+        assert_ne!(navigation(&u("https://127.0.0.1:4317/"), &mac, Some(4317)), Nav::Stay);
+        // The app's own origin, and nothing that only looks like it.
+        assert_eq!(navigation(&u("http://tauri.localhost/index.html"), &win, Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("http://tauri.localhost/index.html"), &mac, Some(4317)), Nav::Block, "on macOS and Linux this is a loopback server");
+        assert_eq!(navigation(&u("http://tauri.localhost:8080/"), &win, Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("http://tauri.localhost:4317/"), &mac, Some(4317)), Nav::Block);
+        assert_ne!(navigation(&u("https://tauri.localhost/"), &win, Some(4317)), Nav::Stay);
+        assert_eq!(navigation(&u("tauri://localhost/index.html"), &win, Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("tauri://localhost:9000/"), &mac, Some(4317)), Nav::Block);
+        assert_eq!(navigation(&u("tauri://evil/"), &mac, Some(4317)), Nav::Block);
     }
 
     #[test]
