@@ -1,6 +1,6 @@
 {
   "name": "orchez-workspace",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Describe the job, meet your team: a local app that runs a small team of AI agents on a shared task board.",
   "license": "MIT",

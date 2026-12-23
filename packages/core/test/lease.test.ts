@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { Engine, MockProvider, ProviderRegistry, isRecordedProcess, parseProcStat, processStartedAt, type Provider, type ProviderRequest } from '../src/index.ts';
+import { Engine, MockProvider, ProviderRegistry, isRecordedProcess, killGroupSync, parseProcStat, processStartedAt, recordedProcess, type Provider, type ProviderRequest } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -213,9 +213,30 @@ test('without `ps` on the PATH (slim Linux images), checking a recorded process 
       // Nowhere to read it from: unknown, so never treated as ours (and never killed).
       assert.equal(started, null);
       assert.equal(isRecordedProcess(rec), false);
+      assert.equal(recordedProcess(rec), 'unknown', 'something runs under the pid, but whether it is ours can’t be told');
     }
   } finally {
     process.env.PATH = old;
+    child.kill('SIGKILL');
+  }
+});
+
+test('stopping a recorded process never escalates to a later process that got its pid', { skip: process.platform === 'win32' && 'Windows ends the tree at the first signal' }, async () => {
+  // Stands in for a pid that went to another process after the recorded one ended: it ignores
+  // SIGTERM, and its start time is not the recorded one. Not a group leader, so only the pid is
+  // signalled.
+  const child = spawn(process.execPath, ['-e', `process.on('SIGTERM', () => {}); console.log('ready'); setTimeout(() => {}, 30000);`], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    await new Promise<void>((res) => child.stdout!.once('data', () => res()));
+    const started = processStartedAt(child.pid!);
+    assert.ok(started !== null);
+    const rec = { pid: child.pid!, host: hostname(), startedAt: started - 60_000 };
+    assert.equal(recordedProcess(rec), 'other');
+    assert.equal(killGroupSync(rec, 200), true, 'the recorded process is gone');
+    await new Promise((r) => setTimeout(r, 500)); // a signal would show up by now
+    assert.equal(child.exitCode, null, 'and the later one was not killed');
+    assert.equal(child.signalCode, null);
+  } finally {
     child.kill('SIGKILL');
   }
 });

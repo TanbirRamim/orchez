@@ -252,13 +252,15 @@ for (const s of SPECS) {
     });
 
     test('a long reply that keeps streaming is not cut off: the timeout is for silence, not for the whole reply', async () => {
-      // 12 text pieces 120 ms apart take well over the 400 ms timeout, but nothing is ever quiet for that long.
+      // 12 text pieces 150 ms apart take longer than the 1500 ms timeout, but nothing is ever quiet
+      // for that long. The gap is wide on purpose: a busy machine can stall a 150 ms timer by a
+      // second and the test still means what it says.
       const pieces = ['<file path="index.html">\n', ...Array.from({ length: 10 }, (_, i) => `<p>line ${i}</p>\n`), '</file>\n<report>{"status":"done","summary":"Slow but fine."}</report>'];
       const ok = s.ok(pieces) as { sse: string };
-      api.on(s.gen.method, s.gen.path, { sse: ok.sse, chunkDelayMs: 120 });
+      api.on(s.gen.method, s.gen.path, { sse: ok.sse, chunkDelayMs: 150 });
       const started = Date.now();
-      const res = await s.make(api, env(), { timeoutMs: 400 }).run(req());
-      assert.ok(Date.now() - started > 1000, 'the reply really took longer than the timeout');
+      const res = await s.make(api, env(), { timeoutMs: 1500 }).run(req());
+      assert.ok(Date.now() - started > 1500, 'the reply really took longer than the timeout');
       assert.match(res.text, /<p>line 9<\/p>/);
       assert.match(res.text, /Slow but fine/);
     });

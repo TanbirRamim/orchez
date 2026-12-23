@@ -4,15 +4,16 @@ Where Orchez is going, roughly in order. Nothing here has a date. Plans change w
 
 Items with an issue link are ready to work on: comment `/claim` there. Items without one aren't broken down yet. If you want to take one, start a thread in Ideas and we'll write the issue together.
 
-## Now: v0.2 (released)
+## Now: v0.3 (released)
 
-Checks that run the work in a sandbox, Orchez's own look at the result's web page, an honest finish ("Done, not tested" when nothing was run or opened), "Open the page", plans sized to the job and the turn budget, the turn budget in the web app, and Node 22 and 24 on macOS and Linux. See the [changelog](CHANGELOG.md) and [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+Work in your own git repository, with the result handed back as a branch. Checks click, type and press keys in the page. Each run adds a regression test and runs the suite on the starting commit, so old failures aren't blamed on the run. "Done, with notes" when a check had reservations. The run's cost per agent. A desktop app (beta) for macOS, Windows and Linux. Windows and Linux are tested in CI with Node 22 and 24. See the [changelog](CHANGELOG.md) and [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
 
-## Next: v0.2.x, work on your own things
+## Next: v0.3.x, rough edges
 
-- **Start from an existing folder or repo**, and hand the result back as a branch. Today a run always starts from an empty folder.
 - **Web access for research jobs**, off by default and clearly labelled, so trip and research plans can use current facts.
-- **Checks that click through a page**: fill a form, press the buttons, and report what happened.
+- **Flaky tests caught at the start.** Re-run a test that fails on the starting commit once before calling it an old failure, so a chance failure can't hide a regression.
+- **A per-launch token for the daemon's API**, as defence in depth next to the test sandbox's port block.
+- **Signed desktop builds**, so macOS and Windows open the app without a warning.
 - Keyboard focus stays inside the agent drawer: [#1](https://github.com/TanbirRamim/orchez/issues/1)
 - Editing the summary updates the card's `description`: [#3](https://github.com/TanbirRamim/orchez/issues/3)
 - Renaming an agent updates the other cards: [#6](https://github.com/TanbirRamim/orchez/issues/6)
@@ -20,11 +21,11 @@ Checks that run the work in a sandbox, Orchez's own look at the result's web pag
 - A usable phone layout for the board and the feed.
 - Translatable UI: move the app's strings into one place, so translations can follow. Issue to come.
 
-## v0.3: spend you can see and cap
+## Then: spend you can cap
 
 Milestone: [v0.3](https://github.com/TanbirRamim/orchez/milestone/2)
 
-- **Cost meter.** Tokens and cost per run and per agent, live: [#5](https://github.com/TanbirRamim/orchez/issues/5)
+- **Live cost meter.** 0.3 shows tokens and cost per run and per agent when a run ends. Next is showing them while it runs: [#5](https://github.com/TanbirRamim/orchez/issues/5)
 - **Budget caps.** Stop or pause a run at a dollar or token limit, not only at a turn count. Today the turn budget is the only limit.
 - **Stall detection.** Notice when agents go in circles (the same review sent back again and again, messages with no progress) and pause with a sentence saying why.
 - **Approval gate.** Ask a person before risky steps, such as turning on shell access for one task or merging a large deletion.

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { spawn, spawnSync } from 'node:child_process';
+import { createServer, type AddressInfo, type Socket } from 'node:net';
 import { join } from 'node:path';
 import { Engine, MockProvider, PLANNER_MARKER, writeServedPorts, clearServedPorts, ProviderRegistry, Store, git, processStartedAt, runReport, describeEvent, type CodeAccess, type Provider, type ProviderRequest, type ProviderResult } from '../src/index.ts';
 import type { SuiteRunRequest, SuiteRunResult, SuiteRunner, ToolStep } from '../src/suite.ts';
@@ -594,29 +595,15 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
     assert.deepEqual(t.store.processes(run.id), [], 'and forgotten once they end');
 
     // One left by an Orchez that died: stopped when the run is picked up again, and the feed says whose it was.
-    // (Not a child of this process, like a real orphan: its parent has exited. Started by Node,
-    // not sh, so on Windows its pid is a Windows one and not Git Bash's own.)
-    const orphan = Number(
-      spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
-    );
-    // A pid of 0 or NaN would make the kills below signal this test's own process group.
-    assert.ok(Number.isInteger(orphan) && orphan > 0, `no pid from the orphan's starter: ${orphan}`);
-    const alive = () => {
-      try {
-        process.kill(orphan, 0);
-        return true;
-      } catch {
-        return false;
-      }
-    };
+    const orphan = await orphanProcess();
     try {
-      t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan, host: hostname(), owner: 'gone:1', startedAt: processStartedAt(orphan)! });
+      t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan.pid, host: hostname(), owner: 'gone:1', startedAt: processStartedAt(orphan.pid)! });
       t.store.updateRun(run.id, { status: 'running' });
       t.engine.recover();
       await t.engine.waitForLoop(run.id);
-      assert.equal(alive(), false);
+      assert.ok(await orphan.ended(), 'the orphan was stopped');
     } finally {
-      if (alive()) process.kill(orphan, 'SIGKILL');
+      await orphan.stop();
     }
     const warned = t.store.eventsOfType(run.id, 'run.warning').map((e) => String(e.data.message));
     assert.ok(warned.some((m) => /Stopped Orchez’s test run left over from before/.test(m)), warned.join('\n'));
@@ -665,21 +652,53 @@ test('an engine started without a daemon (the CLI) still closes the daemon’s p
   }
 });
 
-/** A process standing in for a test run that an Orchez which crashed left behind: not our child. */
-function orphanProcess() {
+/**
+ * A process standing in for a test run that an Orchez which crashed left behind: not our child
+ * (its starter has exited), and started by Node, not sh, so on Windows its pid is a Windows one
+ * and not Git Bash's own. It keeps a connection to this test open, and the test tells it has
+ * ended by that connection closing, never by its pid: Windows gives a freed pid to a new process
+ * within moments (the run's own git calls, say), so "is that pid alive?" can be answered by some
+ * other process, and killing by pid could hit it.
+ */
+async function orphanProcess() {
+  const server = createServer();
+  await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+  const connected = new Promise<Socket>((res) => server.once('connection', res));
+  const { port } = server.address() as AddressInfo;
+  // It exits when asked (any data), when the test's end of the connection goes, or after a minute.
+  const code = `const s = require('node:net').connect(${port}, '127.0.0.1'); const bye = () => process.exit(); s.on('data', bye); s.on('error', bye); s.on('close', bye); setTimeout(bye, 60000);`;
   const pid = Number(
-    spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
+    spawnSync(process.execPath, ['-e', `const c = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(code)}], { detached: true, stdio: 'ignore' }); c.unref(); console.log(c.pid);`], { encoding: 'utf8' }).stdout.trim(),
   );
+  // A pid of 0 or NaN would make a kill signal this test's own process group.
   assert.ok(Number.isInteger(pid) && pid > 0, `no pid from the orphan's starter: ${pid}`);
-  const alive = () => {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
+  let timer: NodeJS.Timeout | undefined;
+  const socket = await Promise.race([connected, new Promise<null>((res) => (timer = setTimeout(res, 20_000, null)))]);
+  clearTimeout(timer);
+  if (!socket) {
+    server.close();
+    assert.fail(`the orphan (pid ${pid}) never connected`);
+  }
+  socket.on('error', () => undefined); // a killed process resets the connection
+  const closed = new Promise<true>((res) => socket.once('close', () => res(true)));
+  /** Waits up to `ms` for the process to end; true if it did. */
+  const ended = async (ms = 10_000) => {
+    let t: NodeJS.Timeout | undefined;
+    const done = await Promise.race([closed, new Promise<false>((res) => (t = setTimeout(res, ms, false)))]);
+    clearTimeout(t);
+    return done;
   };
-  return { pid, alive, kill: () => alive() && process.kill(pid, 'SIGKILL') };
+  return {
+    pid,
+    ended,
+    /** Asks it to exit, if it hasn't. */
+    stop: async () => {
+      if (!socket.destroyed) socket.end('exit');
+      await ended(5_000);
+      socket.destroy();
+      server.close();
+    },
+  };
 }
 /** The lease owner of an Orchez on this computer that has exited. */
 const DEAD_OWNER = `${hostname()}:9999999:dead`;
@@ -687,18 +706,18 @@ const DEAD_OWNER = `${hostname()}:9999999:dead`;
 test('a baseline left running by an Orchez that crashed while planning is stopped by the next Orchez, even if the run never runs', async () => {
   const p = new Scripted({ fix: [], review: [] });
   const t = await setupLean(p);
-  const orphan = orphanProcess();
+  const orphan = await orphanProcess();
   try {
     const run = await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir });
     await t.engine.waitForBaseline(run.id);
     assert.equal(run.status, 'draft');
     t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan.pid, host: hostname(), owner: DEAD_OWNER, startedAt: processStartedAt(orphan.pid)! });
     t.engine.recover();
-    assert.equal(orphan.alive(), false, 'the orphan was stopped');
+    assert.ok(await orphan.ended(), 'the orphan was stopped');
     assert.deepEqual(t.store.processes(run.id), []);
     assert.equal(t.store.getRun(run.id)?.status, 'draft', 'and the draft is left as it was');
   } finally {
-    orphan.kill();
+    await orphan.stop();
     await t.cleanup();
   }
 });
@@ -716,7 +735,7 @@ test('planning again stops a baseline that a crashed Orchez left, instead of los
     }
   }
   const t = await setupLean(new FailsOnce({ fix: [], review: [] }));
-  const orphan = orphanProcess();
+  const orphan = await orphanProcess();
   try {
     await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir }).catch(() => undefined);
     const run = t.store.listRuns()[0];
@@ -727,10 +746,10 @@ test('planning again stops a baseline that a crashed Orchez left, instead of los
     t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: orphan.pid, host: hostname(), owner: DEAD_OWNER, startedAt: processStartedAt(orphan.pid)! });
     await t.engine.replan(run.id);
     await t.engine.waitForBaseline(run.id);
-    assert.equal(orphan.alive(), false, 'the orphan was stopped before a new baseline started');
+    assert.ok(await orphan.ended(), 'the orphan was stopped before a new baseline started');
     assert.deepEqual(t.store.processes(run.id), []);
   } finally {
-    orphan.kill();
+    await orphan.stop();
     await t.cleanup();
   }
 });
@@ -748,7 +767,7 @@ test('planning again leaves alone a baseline whose Orchez is still alive, and ne
   }
   const runner = new FakeRunner();
   const t = await setupLean(new FailsOnce({ fix: [], review: [] }), runner);
-  const other = orphanProcess();
+  const other = await orphanProcess();
   try {
     await t.engine.createRun({ task: 'The greeting should say hello', providerId: 'scripted', project: t.dir }).catch(() => undefined);
     const run = t.store.listRuns()[0];
@@ -758,12 +777,12 @@ test('planning again leaves alone a baseline whose Orchez is still alive, and ne
     t.store.setProcess({ runId: run.id, agentId: 'orchez:baseline', pid: other.pid, host: hostname(), owner: `${hostname()}:${process.pid}:another`, startedAt: processStartedAt(other.pid)! });
     await t.engine.replan(run.id);
     await t.engine.waitForBaseline(run.id);
-    assert.equal(other.alive(), true, 'a live Orchez’s test run is not ours to stop');
+    assert.equal(await other.ended(500), false, 'a live Orchez’s test run is not ours to stop');
     assert.equal(runner.calls.length, 2);
     assert.notEqual(runner.calls[1].cwd, runner.calls[0].cwd, 'each baseline has a folder of its own');
     assert.notEqual(runner.calls[1].tmp, runner.calls[0].tmp);
   } finally {
-    other.kill();
+    await other.stop();
     await t.cleanup();
   }
 });

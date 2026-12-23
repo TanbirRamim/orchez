@@ -23,11 +23,11 @@ Needs Node 22.13 or newer and git. Then open http://localhost:4317. Orchez uses 
 3. Agents pick up tasks from a shared board and message each other. Each one works in its own git worktree, and finished work is merged into one result folder.
 4. A reviewer on the team checks finished tasks and sends them back with notes until they pass. A task that still fails after two rounds of fixes (you can change the limit), or a question for you, waits under "Needs you".
 5. Checks run the work. With Claude Code, reviewers run commands in a sandbox, and Orchez opens web pages in a headless Chrome for them (Chrome or Chromium has to be installed). Each check says whether it ran the work, looked at the page or only read it.
-6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how.
+6. The run ends as "Tested", "Partly tested" or "Done, not tested", with a list of what was checked and how. A check that passed with a reservation, or tests that fail now but passed before, make it "Done, with notes", with each note listed.
 
 A run can start from an empty folder to build something new, or from a git repository of yours: the team works on a copy and hands the change back as a branch, and your checkout isn't touched. See [Work in an existing project](#work-in-an-existing-project).
 
-A team is slower and costs more than one agent. On six small bug fixes taken from a real project (copied into an empty run folder), an Orchez run with Claude Code took about 5 times as long and cost about 4 times as much as a single Claude Code prompt, and the fixes passed the same tests. What the extra time bought: every run added a regression test, and a separate checker ran the work before calling it tested. For a quick fix you'll check yourself, one agent is the better tool.
+A team is slower and costs more than one agent. An Orchez run with Claude Code cost about twice as much as plain Claude Code on small bug fixes in the rich library, taking two to four times as long, and about six times as much on harder multi-file tasks. What the extra time bought on those small fixes: every run passed the upstream fix's hidden test, broke nothing that worked before and added a regression test, and a separate checker ran the work before calling it tested. For a quick fix you'll check yourself, one agent is the better tool.
 
 Orchez does not promise a good result. What it gives you is work you can see: who is doing what, what got reviewed, what was sent back and why. You can pause, step in with a message, edit a job card, add or remove an agent, and resume.
 
@@ -37,14 +37,14 @@ Claude Code (your subscription) is tested end to end. Codex, Antigravity, Ollama
 
 ## Status
 
-Early and local only. 0.2 is the first version where a finished run tells you what was actually tested. See "Not done yet" below before you rely on anything.
+Early and local only. 0.3 works in your own git repository and checks the work by clicking and typing in the page as well as running it. See "Not done yet" below before you rely on anything.
 
 ## Quick start
 
 Orchez needs the built-in `node:sqlite`, which is why it wants Node 22.13 or newer. `npx orchez serve` prints where it is running and which AI providers are ready:
 
 ```text
-  Orchez 0.2.0
+  Orchez 0.3.0
 
   Local      http://localhost:4317
   Runs       ~/.orchez
@@ -335,9 +335,9 @@ node scripts/smoke/check-tictactoe.mjs ~/.orchez/runs/<run>/main/index.html
   - Antigravity: that it reads the job card from stdin as its headless docs describe (`--input-format stream-json`), the parameter names of its file tools (the docs only show `run_command`), the wording of its sign-in, quota and permission messages (the docs promise them but don't quote them), and whether a worktree counts as a trusted workspace without a prompt.
   - Antigravity: if a CLI prints plain text instead of JSON events, Orchez uses that text as the reply. An exit with no output at all is treated as a failure, because before version 1.1.1 that is how a failed request (often a used-up quota) looked.
   - Antigravity's `auto` mode needs its terminal sandbox and a personal account. Where it isn't available, the CLI falls back to its default mode, and with `--allow-shell` file edits may then be refused.
-- Checks open a page and look at it, but they don't click through it yet. Agents can't use the internet, so research jobs rely on what the model already knows.
+- Agents can't use the internet, so research jobs rely on what the model already knows.
 - The sandboxed checks were tried on macOS (Claude Code 2.1). On Linux they rely on Claude Code's bubblewrap sandbox, which hasn't been tried with Orchez yet.
-- There's no desktop app yet (Tauri is planned). For now it runs from npm or from a clone.
+- The desktop app is still a beta, and its builds aren't signed yet. [desktop-v0.3.0-beta.1](https://github.com/TanbirRamim/orchez/releases/tag/desktop-v0.3.0-beta.1) says how to open them.
 - Tested on Node 22 and 24, on macOS, Linux and Windows (CI runs all six). An older Node stops with a message saying which version is needed. On Windows, checks read the work and open the page but don't run it, because Claude Code's sandbox is macOS and Linux only, and nobody has done a real run there yet.
 
 Smaller known problems are listed in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
