@@ -1,3 +1,5 @@
+> **Archived (December 2026).** Orchez is no longer developed. I tested whether a team of agents writes better code than one well-prompted Claude Code session: on held-out bug fixes, on a 10-issue backlog, and on two large multi-file changes. It didn't. One good session matched or beat it at about half the cost. v0.3.0 stays on npm and still works, but for most work I'd use your agent CLI directly.
+
 # Orchez
 
 Describe the job, meet your team. Orchez is a local app that plans a small team of AI agents for it and runs them on one shared board, where a teammate reviews the work (and with Claude Code, runs it) before it counts as done.
