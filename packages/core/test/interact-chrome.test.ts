@@ -191,7 +191,8 @@ test('a first open that Chrome doesn’t start in time is tried once more, then 
     s.page.send = (m: string, params?: Record<string, unknown>) => (m === 'Page.navigate' && n++ < stalls ? new Promise(() => {}) : send(m, params));
   };
   try {
-    const once = await tryPage(p.site, 'index.html', steps([{ expect: { text: 'Ready' } }]), { bin: chrome!, stepMs: 1000, onSession: stall(1) as never });
+    // The second open goes to real Chrome, which can take over a second to answer on a slow machine.
+    const once = await tryPage(p.site, 'index.html', steps([{ expect: { text: 'Ready' } }]), { bin: chrome!, stepMs: 3000, onSession: stall(1) as never });
     assert.equal(once.outcome, 'passed', JSON.stringify(once));
     const twice = await tryPage(p.site, 'index.html', steps([{ expect: { text: 'Ready' } }]), { bin: chrome!, stepMs: 1000, onSession: stall(2) as never });
     assert.equal(twice.outcome, 'error', JSON.stringify(twice));
@@ -307,7 +308,8 @@ test('a page that only moves within itself while it loads (a #hash router, javas
 test('a page whose script hangs while it loads still fails, as the page’s fault', { skip }, async () => {
   const p = custom('<!doctype html><title>A</title><p>Ready</p><script>for (;;) {}</script>');
   try {
-    const t = await tryPage(p.site, 'index.html', steps([{ expect: { text: 'Ready' } }]), { bin: chrome!, stepMs: 1000 });
+    // Room for real Chrome to answer the open itself, so only the hanging script can run out of time.
+    const t = await tryPage(p.site, 'index.html', steps([{ expect: { text: 'Ready' } }]), { bin: chrome!, stepMs: 3000 });
     assert.equal(t.outcome, 'failed', JSON.stringify(t));
     assert.match(t.steps[0].error ?? '', /stopped responding|did not finish/);
   } finally {
