@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ChevronDown, CircleCheck, Copy, ExternalLink, File, FileCode, FileText, FolderOpen, MessageSquare, TriangleExclamationPoint } from 'lucide-react';
 import type { Agent, Run } from '@orchez/core/types';
-import { api, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunUsage, type SuiteRecord, type SuiteSummary } from './api.ts';
+import { api, type AcceptanceItem, type CheckedTask, type ProjectChanges, type ResultFile, type ResultFilePreview, type RunCheckReport, type RunNote, type RunUsage, type SuiteRecord, type SuiteSummary, type Toolchain } from './api.ts';
 import type { Toast } from './hooks.ts';
 import { Avatar, EmptyState, Skeleton, Spinner, Tip } from './ui.tsx';
 import { ProjectResult, UsageLine } from './ProjectResult.tsx';
@@ -239,11 +239,17 @@ export function ResultView({ run, agents, lastSeq, toast, onOpen }: { run: Run; 
  */
 function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report: RunCheckReport }) {
   const done = run.status === 'done';
-  const notes = report.notes ?? [];
-  if (!done && !report.verified.length && !report.requests.length && !notes.length) return null;
+  const acceptance = report.acceptance ?? [];
+  // Info notes don't make the result amber: they are folded away under the amber ones.
+  const all = report.notes ?? [];
+  const amber = [...all.filter((n) => n.level === 'blocking'), ...all.filter((n) => n.level !== 'blocking' && n.level !== 'info')];
+  // An unmet criterion shows in the checklist; it still makes the result amber.
+  const notes = acceptance.length ? amber.filter((n) => n.kind !== 'acceptance') : amber;
+  const info = all.filter((n) => n.level === 'info');
+  if (!done && !report.verified.length && !report.requests.length && !notes.length && !info.length) return null;
   const agent = (id: string | null | undefined) => (id ? (agents.find((a) => a.id === id) ?? null) : null);
   const notTested = done && !report.tested;
-  const withNotes = done && !notTested && notes.length > 0;
+  const withNotes = done && !notTested && amber.length > 0;
   const partly = done && !notTested && !withNotes && report.notVerified.length > 0;
   const tone = notTested || partly || withNotes ? 'warn' : 'ok';
   const tasks = report.verified.length + report.notVerified.length;
@@ -261,7 +267,7 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
                   ? 'The checks could only read the files. Try the result yourself before you rely on it.'
                   : 'Nobody ran the work or opened the page. Try it yourself before you rely on it.'
                 : withNotes
-                  ? `The checks passed, with ${notes.length === 1 ? 'a note' : `${notes.length} notes`} to read before you rely on it.`
+                  ? `The checks passed, with ${amber.length === 1 ? 'a note' : `${amber.length} notes`} to read before you rely on it.`
                   : partly
                     ? 'Some work was run or opened; the rest was only read.'
                     : 'Every task was run or opened by a check.'}
@@ -283,24 +289,23 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
           </div>
         )
       )}
+      {acceptance.length > 0 && <AcceptanceList items={acceptance} agent={agent} />}
       {notes.length > 0 && (
         <div className="checks-group notes-group">
           <h3 className="checks-title">Notes</h3>
-          <ul className="check-list notes">
-            {notes.map((n, i) => (
-              <li key={i}>
-                <span className="dot amber" aria-hidden />
-                <span className="check-id">{n.taskId ?? ''}</span>
-                <div className="check-body">
-                  <p className="note-text">{n.text}</p>
-                  <span className="check-how">{n.kind === 'concern' ? `${agent(n.by)?.name ?? n.by ?? 'The check'}, while approving` : 'Orchez, from the test runs'}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
+          <NoteList notes={notes} agent={agent} />
         </div>
       )}
+      {info.length > 0 && (
+        <details className="checks-group notes-group info-notes">
+          <summary className="checks-title">
+            {info.length} note{info.length === 1 ? '' : 's'} for information <ChevronDown size={12} className="chev" aria-hidden />
+          </summary>
+          <NoteList notes={info} agent={agent} />
+        </details>
+      )}
       {report.suite && <SuiteLine suite={report.suite} agent={agent} />}
+      {report.toolchain && <ToolsLine toolchain={report.toolchain} />}
       {report.requests.length > 0 && (
         <div className="checks-group asks-group">
           <h3 className="checks-title">
@@ -321,6 +326,111 @@ function CheckCard({ run, agents, report }: { run: Run; agents: Agent[]; report:
         </div>
       )}
     </section>
+  );
+}
+
+function NoteList({ notes, agent }: { notes: RunNote[]; agent: (id: string | null | undefined) => Agent | null }) {
+  return (
+    <ul className="check-list notes">
+      {notes.map((n, i) => (
+        <li key={i}>
+          <span className={`dot ${n.level === 'info' ? '' : 'amber'}`} aria-hidden />
+          <span className="check-id">{n.taskId ?? ''}</span>
+          <div className="check-body">
+            <p className="note-text">
+              {n.level === 'blocking' && <strong className="note-level">Blocking: </strong>}
+              {n.text}
+            </p>
+            <span className="check-how">{noteSource(n, agent)}</span>
+          </div>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function noteSource(n: RunNote, agent: (id: string | null | undefined) => Agent | null): string {
+  switch (n.kind) {
+    case 'concern':
+      return `${agent(n.by)?.name ?? n.by ?? 'The check'}, while approving`;
+    case 'acceptance':
+      return 'No check confirmed it';
+    case 'hygiene':
+      return 'Orchez, from the diff';
+    case 'proof':
+      return 'Orchez, from the new tests on the starting code';
+    default:
+      return 'Orchez, from the test runs';
+  }
+}
+
+/** What the finished job must do, as the planner read it from the job, and what the checks found. */
+function AcceptanceList({ items, agent }: { items: AcceptanceItem[]; agent: (id: string | null | undefined) => Agent | null }) {
+  return (
+    <div className="checks-group acceptance-group">
+      <h3 className="checks-title">Done when</h3>
+      <ul className="check-list">
+        {items.map((a) => (
+          <li key={a.id}>
+            <span className={`dot ${a.state === 'met' ? 'green' : a.state === 'not-met' ? 'amber' : ''}`} aria-hidden />
+            <span className="check-id">{a.id}</span>
+            <div className="check-body">
+              <div>
+                <span className="check-name">{a.text}</span>
+                <span className="check-how">
+                  {a.state === 'open' ? 'No check confirmed it' : a.state === 'met' ? 'Met' : 'Not met'}
+                  {a.state !== 'open' && agent(a.by) ? `, by ${agent(a.by)!.name}` : ''}
+                </span>
+              </div>
+              {a.evidence && <p>{a.evidence}</p>}
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** "3.8–3.10" for consecutive versions, else a list. */
+function pythonRange(versions: string[]): string {
+  if (versions.length < 3) return versions.join(' and ');
+  const minor = versions.map((v) => Number(v.split('.')[1]));
+  const consecutive = minor.every((m, i) => i === 0 || m === minor[i - 1] + 1);
+  return consecutive ? `${versions[0]}–${versions.at(-1)}` : versions.join(', ');
+}
+
+/** The Python versions and checkers Orchez prepared, and what it couldn't. One quiet row. */
+function ToolsLine({ toolchain }: { toolchain: Toolchain }) {
+  const withDeps = toolchain.pythons.filter((p) => p.packages).map((p) => p.version);
+  const bare = toolchain.pythons.filter((p) => !p.packages).map((p) => p.version);
+  return (
+    <div className="checks-group suite-group">
+      <h3 className="checks-title">Tools Orchez prepared</h3>
+      <dl className="suite-facts">
+        {toolchain.pythons.length > 0 && (
+          <div>
+            <dt>Python</dt>
+            <dd>
+              {withDeps.length > 0 && `${pythonRange(withDeps)} with the project’s dependencies`}
+              {withDeps.length > 0 && bare.length > 0 && '; '}
+              {bare.length > 0 && `${pythonRange(bare)} without them`}
+            </dd>
+          </div>
+        )}
+        {toolchain.tools.length > 0 && (
+          <div>
+            <dt>Checkers</dt>
+            <dd>{toolchain.tools.join(', ')}</dd>
+          </div>
+        )}
+        {toolchain.notes.length > 0 && (
+          <div>
+            <dt>Not prepared</dt>
+            <dd className="suite-by">{toolchain.notes.join(' ')}</dd>
+          </div>
+        )}
+      </dl>
+    </div>
   );
 }
 

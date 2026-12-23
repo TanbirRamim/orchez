@@ -2718,16 +2718,29 @@ details[open] > summary .chev {
   line-height: 1.45;
 }
 .notes-group,
+.acceptance-group,
 .suite-group {
   border-top: 1px solid var(--line);
 }
-.checks > .notes-group:first-child {
+.checks > .notes-group:first-child,
+.checks > .acceptance-group:first-child {
   border-top: 0;
 }
 .notes .note-text {
   margin-top: 0;
   color: var(--text);
   font-size: var(--fs-body);
+}
+.note-level {
+  font-weight: var(--fw-medium);
+}
+/* Info notes: folded away, and quieter than the ones that make the result amber. */
+.info-notes:not([open]) > summary {
+  margin-bottom: 0;
+}
+.info-notes .note-text {
+  color: var(--text-2);
+  font-size: var(--fs-small);
 }
 .suite-cmd {
   font-size: var(--fs-micro);

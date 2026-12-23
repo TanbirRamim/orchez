@@ -10,10 +10,13 @@ import {
   findEntryPage,
   moreTurns,
   runReport,
+  amberNotes,
   countsText,
   openQuestions,
   toJobCard,
+  toolchainSummary,
   type Agent,
+  type RunNote,
   type DescribedEvent,
   type Engine,
   type Run,
@@ -116,6 +119,16 @@ export function printTeam(ctx: Ctx, runId: string) {
   }
   p.line();
   printBoard(ctx, runId);
+  // What the finished job must do, as the planner read it from the job; the checks tick these.
+  if (run.acceptance.length && run.status !== 'done') {
+    p.line();
+    p.line(p.c.bold('Done when'));
+    const idW = Math.max(...run.acceptance.map((c) => c.id.length));
+    for (const c of run.acceptance) {
+      p.line(`  ${p.c.dim(c.id.padEnd(idW))}  ${wrap(c.text, p.width - 1, idW + 4)}`);
+      if (c.reference) p.line(`  ${' '.repeat(idW)}  ${p.c.dim(wrap(`Reference today: ${c.reference}`, p.width - 1, idW + 4))}`);
+    }
+  }
 }
 
 export function printBoard(ctx: Ctx, runId: string) {
@@ -261,7 +274,7 @@ export async function runHere(ctx: Ctx, runId: string, opts: { verbose: boolean;
     off();
   }
   const run = engine.store.getRun(runId)!;
-  printSummary(ctx, run, { elapsedMs: Date.now() - startedAt });
+  printSummary(ctx, run, { elapsedMs: Date.now() - startedAt, verbose: opts.verbose });
   if (interrupts) return 130;
   return run.status === 'done' ? 0 : 1;
 }
@@ -284,7 +297,12 @@ export async function followLog(ctx: Ctx, runId: string, opts: { verbose: boolea
   };
   drain();
   const run0 = store.getRun(runId)!;
-  if (!opts.follow || ENDED.has(run0.status)) return 0;
+  if (!opts.follow || ENDED.has(run0.status)) {
+    // `log --verbose` of a finished run ends with its summary, info notes included: the summary
+    // folds them away and points here.
+    if (opts.verbose && !opts.json && run0.status === 'done') printSummary(ctx, run0, { elapsedMs: null, verbose: true });
+    return 0;
+  }
   if (!opts.json) status.start();
   const code = await new Promise<number>((resolve) => {
     const tick = setInterval(() => {
@@ -304,7 +322,7 @@ export async function followLog(ctx: Ctx, runId: string, opts: { verbose: boolea
   });
   status.stop();
   const run = store.getRun(runId);
-  if (code === 0 && run && !opts.json) printSummary(ctx, run, { elapsedMs: null });
+  if (code === 0 && run && !opts.json) printSummary(ctx, run, { elapsedMs: null, verbose: opts.verbose });
   return code;
 }
 
@@ -332,7 +350,7 @@ const HEAD: Record<Run['status'], { word: string; mark: (p: Printer) => string }
  *   Result  ~/.orchez/runs/r09a0735eb4/main
  * ```
  */
-export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null }) {
+export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | null; verbose?: boolean }) {
   const { ui, engine } = ctx;
   const p = ui.out;
   const report = run.status === 'done' ? runReport(engine.store, run.id) : null;
@@ -370,12 +388,17 @@ export function printSummary(ctx: Ctx, run: Run, opts: { elapsedMs: number | nul
   if (run.project) rows.push(['Project', tildify(run.project.root)]);
   const suite = report?.suite;
   if (suite) rows.push(['Tests', suiteRow(suite)]);
+  if (report?.toolchain) rows.push(['Tools', toolchainSummary(report.toolchain)]);
   if (hb) rows.push(['Branch', `${hb.branch} (${hb.files} changed file${hb.files === 1 ? '' : 's'}; your checked-out branch wasn't touched)`]);
   rows.push(['Result', tildify(join(run.workspace, 'main'))]);
-  for (const [k, v] of rows) p.line(`  ${p.c.dim(k.padStart(6))}  ${v}`);
+  for (const [k, v] of rows) {
+    p.line(`  ${p.c.dim(k.padStart(6))}  ${p.tty ? wrap(v, p.width - 1, 10) : v}`);
+    // What Orchez couldn't prepare is about this computer, not the work: dim, not a note.
+    if (k === 'Tools') for (const n of report?.toolchain?.notes ?? []) p.line(`          ${p.c.dim(p.tty ? wrap(n, p.width - 1, 10) : n)}`);
+  }
   // Before 0.2 nobody recorded how a check was done, so only the requests are worth listing.
   const known = report && run.tested !== null ? report : null;
-  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null });
+  printChecks(ctx, run, known ?? { tested: false, verified: [], notVerified: [], requests: requestsOf(ctx, run), notes: [], suite: null, acceptance: [], toolchain: null }, !!opts.verbose);
   if (hb && run.project) {
     p.line();
     p.line(p.c.bold('Review it and merge it yourself'));
@@ -410,7 +433,7 @@ function requestsOf(ctx: Ctx, run: Run) {
 }
 
 /** What was checked and how, what wasn't, and what the team asks of the person. */
-function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
+function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>, verbose = false) {
   const p = ctx.ui.out;
   const agents = ctx.engine.store.getAgents(run.id, { includeRemoved: true });
   const style = agentStyler(p, agents);
@@ -434,13 +457,37 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
     p.line(p.c.bold('Not run or opened'));
     for (const t of report.notVerified) line(p.c.dim(p.sym.idle), t);
   }
-  if (report.notes.length) {
+  if (report.acceptance.length) {
+    p.line();
+    p.line(p.c.bold('Done when'));
+    const aw = Math.max(idW, ...report.acceptance.map((a) => a.id.length));
+    for (const a of report.acceptance) {
+      const mark = a.state === 'met' ? p.c.green(p.sym.ok) : a.state === 'not-met' ? p.c.yellow(p.sym.warn) : p.c.dim(p.sym.idle);
+      const detail = a.state === 'open' ? 'no check confirmed it' : `${a.state === 'met' ? 'met' : 'not met'}${a.by ? `, ${nm(a.by)}` : ''}${a.evidence ? `: ${flat(a.evidence)}` : ''}`;
+      const text = `${a.text} ${p.c.dim(`${p.sym.dot} ${detail}`)}`;
+      p.line(`  ${mark} ${p.c.dim(a.id.padEnd(aw))}  ${p.tty ? wrap(text, p.width - 1, aw + 6) : text}`);
+    }
+  }
+  // Unmet criteria are already in the list above. Info notes are folded into one line, unless asked for.
+  const notes = amberNotes(report.notes).filter((n) => !(n.kind === 'acceptance' && report.acceptance.length));
+  const info = report.notes.filter((n) => n.level === 'info');
+  const noteLine = (n: RunNote, mark: string) => {
+    const who = noteSource(n, nm);
+    const text = `${n.level === 'blocking' ? `${p.c.bold('Blocking:')} ` : ''}${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
+    p.line(`  ${mark} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+  };
+  if (notes.length) {
     p.line();
     p.line(p.c.bold('Notes'));
-    for (const n of report.notes) {
-      const who = n.kind === 'concern' ? `${n.by ? nm(n.by) : 'the check'}, while approving` : 'Orchez, from the test runs';
-      const text = `${flat(n.text)} ${p.c.dim(`${p.sym.dot} ${who}`)}`;
-      p.line(`  ${p.c.yellow(p.sym.warn)} ${p.c.dim((n.taskId ?? '').padEnd(idW))}  ${p.tty ? wrap(text, p.width - 1, idW + 6) : text}`);
+    for (const n of notes) noteLine(n, p.c.yellow(p.sym.warn));
+  }
+  if (info.length) {
+    p.line();
+    if (verbose) {
+      p.line(p.c.bold('For information'));
+      for (const n of info) noteLine(n, p.c.dim(p.sym.idle));
+    } else {
+      p.line(p.c.dim(`${p.sym.idle} ${info.length} note${info.length === 1 ? '' : 's'} for information, folded away: \`${ctx.ui.bin} log ${run.id} --verbose\` shows them`));
     }
   }
   if (report.requests.length) {
@@ -450,6 +497,22 @@ function printChecks(ctx: Ctx, run: Run, report: ReturnType<typeof runReport>) {
       const text = `${style(nm(r.from))(nm(r.from))}: ${flat(r.body)}`;
       p.line(`  ${p.c.yellow(p.sym.warn)} ${p.tty ? wrap(text, p.width - 1, 4) : text}`);
     }
+  }
+}
+
+/** Who a note comes from, in a few words. */
+export function noteSource(n: RunNote, name: (id: string | null) => string): string {
+  switch (n.kind) {
+    case 'concern':
+      return `${n.by ? name(n.by) : 'the check'}, while approving`;
+    case 'acceptance':
+      return n.by ? `${name(n.by)}'s check` : 'no check confirmed it';
+    case 'hygiene':
+      return 'Orchez, from the diff';
+    case 'proof':
+      return 'Orchez, from the new tests on the starting code';
+    default:
+      return 'Orchez, from the test runs';
   }
 }
 

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { signalGroup } from '../lease.ts';
 import { findExecutable, planSpawn, sweepTree } from '../platform/index.ts';
 
@@ -17,6 +17,8 @@ export interface ProcessResult {
   stdout: string;
   stderr: string;
   aborted: boolean;
+  /** Orchez ended it through `end` because it had finished its work (not a stop or a timeout). */
+  ended: boolean;
 }
 
 /**
@@ -42,6 +44,11 @@ export function runProcess(opts: {
   stdin?: string;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  /**
+   * The process has given its answer and only what it left running keeps it alive (a hung
+   * background test run): end it and everything in its group, without calling that a stop.
+   */
+  end?: AbortSignal;
   timeoutMs?: number;
   /** Time between SIGTERM and SIGKILL. Default 3s. */
   killGraceMs?: number;
@@ -50,7 +57,7 @@ export function runProcess(opts: {
 }): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
-      resolve({ code: null, stdout: '', stderr: '', aborted: true });
+      resolve({ code: null, stdout: '', stderr: '', aborted: true, ended: false });
       return;
     }
     const group = process.platform !== 'win32';
@@ -75,20 +82,40 @@ export function runProcess(opts: {
     let stderr = '';
     let buf = '';
     let aborted = false;
+    let ended = false;
     let killTimer: NodeJS.Timeout | undefined;
+    // Processes the CLI started that moved to a group of their own (a background command can):
+    // found before the first signal, while they are still its descendants, and signalled too.
+    let strays: number[] = [];
     const signal = (sig: NodeJS.Signals) => {
+      if (sig === 'SIGTERM' && group && child.pid) strays = descendants(child.pid);
       if (child.pid) signalGroup(child.pid, sig);
       else child.kill(sig);
+      for (const p of strays) {
+        try {
+          process.kill(p, sig);
+        } catch {
+          // gone already
+        }
+      }
     };
     const kill = () => {
-      if (aborted) return;
+      if (aborted || ended) return;
       aborted = true;
       signal('SIGTERM');
       // On Windows the first kill already ended the tree; a second one could hit a reused pid.
       if (group) killTimer = setTimeout(() => signal('SIGKILL'), opts.killGraceMs ?? 3000);
     };
+    const finish = () => {
+      if (aborted || ended) return;
+      ended = true;
+      signal('SIGTERM');
+      if (group) killTimer = setTimeout(() => signal('SIGKILL'), opts.killGraceMs ?? 3000);
+    };
     const onAbort = () => kill();
     opts.signal?.addEventListener('abort', onAbort, { once: true });
+    if (opts.end?.aborted) queueMicrotask(finish);
+    else opts.end?.addEventListener('abort', finish, { once: true });
     const timer = opts.timeoutMs ? setTimeout(kill, opts.timeoutMs) : undefined;
 
     child.stdout.setEncoding('utf8');
@@ -111,23 +138,32 @@ export function runProcess(opts: {
     });
     child.on('error', (err) => {
       opts.signal?.removeEventListener('abort', onAbort);
+      opts.end?.removeEventListener('abort', finish);
       if (timer) clearTimeout(timer);
       reject(err);
     });
     child.on('close', (code) => {
       opts.signal?.removeEventListener('abort', onAbort);
+      opts.end?.removeEventListener('abort', finish);
       if (timer) clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       // Sweep anything the CLI left running in its group (a stray dev server, a hung test).
       if (group && child.pid) {
         try {
-          process.kill(-child.pid, aborted ? 'SIGKILL' : 'SIGTERM');
+          process.kill(-child.pid, aborted || ended ? 'SIGKILL' : 'SIGTERM');
         } catch {
           // nothing left
         }
+        for (const p of strays) {
+          try {
+            process.kill(p, 'SIGKILL');
+          } catch {
+            // gone already
+          }
+        }
       }
       if (opts.onLine && buf.trim()) opts.onLine(buf.trim());
-      const result = { code, stdout, stderr, aborted };
+      const result = { code, stdout, stderr, aborted, ended };
       if (!group && child.pid) void sweepTree(child.pid, startedAt).then(() => resolve(result));
       else resolve(result);
     });
@@ -136,6 +172,30 @@ export function runProcess(opts: {
     });
     child.stdin.end(opts.stdin ?? '');
   });
+}
+
+/** Every process below `pid`, children first found by walking `ps`. POSIX only; empty when `ps` fails. */
+export function descendants(pid: number): number[] {
+  if (process.platform === 'win32') return [];
+  const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+  if (r.status !== 0 || !r.stdout) return [];
+  const kids = new Map<number, number[]>();
+  for (const line of r.stdout.split('\n')) {
+    const [c, p] = line.trim().split(/\s+/).map(Number);
+    if (!c || !p) continue;
+    const list = kids.get(p) ?? [];
+    list.push(c);
+    kids.set(p, list);
+  }
+  const out: number[] = [];
+  const todo = [...(kids.get(pid) ?? [])];
+  while (todo.length) {
+    const c = todo.pop()!;
+    if (out.includes(c)) continue;
+    out.push(c);
+    todo.push(...(kids.get(c) ?? []));
+  }
+  return out;
 }
 
 export function shorten(s: string, n = 140): string {

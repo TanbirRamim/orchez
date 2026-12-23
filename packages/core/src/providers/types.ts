@@ -35,8 +35,15 @@ export interface ProviderRequest {
    * (agentic providers that have one; ignored by the rest and when allowShell is on).
    */
   sandbox?: SandboxPolicy;
+  /** Folders to put first on the agent's PATH: the interpreters and checkers Orchez prepared. */
+  path?: string[];
   /** Planner calls set this: no tools, one reply. */
   textOnly?: boolean;
+  /**
+   * A planner call that may read the files in `cwd` with read-only tools first (no edits, no
+   * commands), on providers with `readsForPlanning`. Ignored when `textOnly` is set.
+   */
+  readOnly?: boolean;
   signal?: AbortSignal;
   onActivity?: (activity: ProviderActivity) => void;
   /** CLI providers report the pid of the process they started (a process-group leader). */
@@ -108,6 +115,10 @@ export interface Provider {
    * when the only way is the person's unconfined shell access.
    */
   codeAccess?(opts: { allowShell: boolean; sandbox: boolean }): CodeAccess;
+  /** Puts `ProviderRequest.path` first on the agent's PATH (so Orchez's prepared toolchains reach it). */
+  takesPath?: boolean;
+  /** Agentic providers: can a planner call read the project with read-only tools (`ProviderRequest.readOnly`)? */
+  readsForPlanning?: boolean;
   run(req: ProviderRequest): Promise<ProviderResult>;
 }
 

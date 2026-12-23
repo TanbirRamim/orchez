@@ -85,6 +85,7 @@ async function runFor(info: ProjectInfo, change: (main: string) => void | Promis
     tested: null,
     notes: null,
     project,
+    acceptance: [],
   };
 }
 
@@ -932,5 +933,45 @@ test('a Windows virtual environment runs its tests with Scripts\\python.exe', ()
     assert.equal(detectTestCommand(dir, findEnvs(dir)), '.venv\\Scripts\\python.exe -m pytest');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the copy is tried again when git packs the project while it is copied (the auto-gc race)', async () => {
+  const r = await repo();
+  try {
+    const info = await inspectProject(r.dir, { roots });
+    const dest = realpathSync(mkdtempSync(join(TMP, 'oz-race-')));
+    const repoDir = join(dest, 'main');
+    const clones: string[][] = [];
+    // The first clone fails the way it did in the benchmark (benchmark/quality/tools/repro/clone-race.md).
+    const flaky: typeof git = async (cwd, args, opts) => {
+      if (args.includes('clone')) {
+        clones.push(args);
+        if (clones.length === 1) {
+          mkdirSync(join(repoDir, '.git', 'objects'), { recursive: true });
+          const stderr = "fatal: failed to copy file to 'main/.git/objects/b9/98cd4f': No such file or directory";
+          if (opts?.allowFail) return { stdout: '', stderr, code: 128 };
+        }
+      }
+      return git(cwd, args, opts);
+    };
+    await cloneProject(projectRef(info), repoDir, { run: flaky, retryMs: 10 });
+    assert.equal(clones.length, 2, 'tried twice');
+    assert.ok(!clones[0].includes('--no-local'));
+    assert.ok(clones[1].includes('--no-local'), 'the retry reads through packs');
+    assert.equal((await git(repoDir, ['rev-parse', 'main'])).stdout.trim(), info.head);
+    assert.equal((await git(repoDir, ['remote'])).stdout.trim(), '', 'no remote, as with the first try');
+
+    // Any other failure is not tried again, and says what git said; nothing half-made is left.
+    rmSync(dest, { recursive: true, force: true });
+    mkdirSync(dest);
+    let n = 0;
+    const broken: typeof git = async (cwd, args, opts) => (args.includes('clone') ? (n++, { stdout: '', stderr: 'fatal: not a git repository', code: 128 }) : git(cwd, args, opts));
+    await rejects(cloneProject(projectRef(info), repoDir, { run: broken, retryMs: 10 }), /Couldn't copy .*not a git repository/);
+    assert.equal(n, 1);
+    assert.ok(!existsSync(repoDir));
+    rmSync(dest, { recursive: true, force: true });
+  } finally {
+    r.done();
   }
 });

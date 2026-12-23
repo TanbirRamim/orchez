@@ -18,7 +18,14 @@ import { findEntryPage } from './site.ts';
 import type { CodeAccess, SandboxPolicy } from './sandbox.ts';
 import { linkEnvs, passiveLeftovers, projectRules, unlinkEnvs } from './project.ts';
 import { baselineBriefing, countsText, evidenceBriefing, finalSuiteStep, judgeSuite, reusableEvidence, suiteOutcome, testSettingsFiles, type SuiteRecord, type SuiteRunner } from './suite.ts';
-import { suiteBaseline, suiteRecords } from './report.ts';
+import { suiteBaseline, suiteRecords, toolchainOf } from './report.ts';
+import { toolchainRules } from './toolchains.ts';
+import { runSecondLook, secondLookBriefing } from './hygiene.ts';
+import { proofBriefing, proveTests, provesWithPytest, type TestProof } from './proof.ts';
+import { approachBriefing, suggestedApproach, type ApproachRecord } from './approach.ts';
+
+/** A turn waits at most this long for Orchez's toolchains, then runs with what is there. */
+export const TOOLCHAIN_WAIT_MS = 10 * 60_000;
 
 export interface TurnContext {
   store: Store;
@@ -37,6 +44,10 @@ export interface TurnContext {
   suiteRunner?: SuiteRunner | null;
   /** Ports Orchez's test runs must not reach (the daemon's, its page servers', Chrome's DevTools). */
   closedPorts?: () => number[];
+  /** While Orchez is still preparing the run's interpreters and checkers: settles when it's done. */
+  toolchainPending?: (runId: string) => Promise<void> | undefined;
+  /** How long a turn waits for them (default TOOLCHAIN_WAIT_MS). */
+  toolchainWaitMs?: number;
 }
 
 /** Above this, the starting commit's suite was too slow to run again after every maker's turn. */
@@ -176,7 +187,24 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
     const verifying = pick.kind === 'review' || task.kind === 'check';
     const verify = verifying && run.settings.verify;
     const code = codeAccessOf(provider, { allowShell: run.settings.allowShell, sandbox: run.settings.verify });
-    const readOnly = [...new Set((run.project?.envs ?? []).flatMap((e) => e.readPaths))];
+    // The Python versions and checkers the project declares, for a turn in the sandbox: it waits
+    // until they are ready, for at most TOOLCHAIN_WAIT_MS, then goes on with what is there.
+    const sandboxed = run.settings.verify && code === 'sandbox' && !run.settings.allowShell && !!provider.takesPath;
+    const pending = sandboxed ? ctx.toolchainPending?.(runId) : undefined;
+    if (pending) {
+      emit(runId, 'turn.activity', { kind: 'status', summary: 'Waiting for Orchez to finish preparing the project’s Python versions' }, ref);
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        pending,
+        new Promise<void>((res) => signal.addEventListener('abort', () => res(), { once: true })),
+        new Promise<void>((res) => (timer = setTimeout(res, ctx.toolchainWaitMs ?? TOOLCHAIN_WAIT_MS))),
+      ]);
+      clearTimeout(timer);
+      if (signal.aborted) throw new ProviderError('Stopped', provider.id);
+    }
+    const toolchain = sandboxed ? toolchainOf(store, runId) : null;
+    const toolRules = toolchain ? toolchainRules(toolchain) : null;
+    const readOnly = [...new Set([...(run.project?.envs ?? []).flatMap((e) => e.readPaths), ...(toolRules ? toolchain!.readPaths : [])])];
     const sandbox = run.settings.verify && code === 'sandbox' && !run.settings.allowShell ? sandboxPolicy(ctx.home, ws, agent.id, readOnly) : undefined;
     // A project's installed dependencies aren't in git, so a sandboxed worktree gets links to
     // them, which the sandbox lets it read but not change. Without that sandbox an install
@@ -248,6 +276,28 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       }
       tests = parts.filter(Boolean).join('\n\n') || null;
     }
+    // A review or check of code in a project gets Orchez's own maintainability look at the whole change.
+    let secondLook: string | null = null;
+    if (verifying && run.project && !conflicts.length) {
+      const project = run.project;
+      const look = await runSecondLook(ws.repo, project.base, ws.branch(agent.id));
+      secondLook = secondLookBriefing(look.findings, pick.kind === 'review' ? 'review' : 'check', look);
+    }
+    // Whether the maker's new tests fail without the change, as Orchez found (tests.proof).
+    if (verifying && secondLook !== null) {
+      const proofs = store.eventsOfType(runId, 'tests.proof').filter((e) => (task.kind === 'check' ? true : e.taskId === task.id));
+      const latest = [...new Map(proofs.map((e) => [e.taskId, e.data as unknown as TestProof])).values()];
+      if (latest.length) secondLook = [...latest.map(proofBriefing), secondLook].join('\n\n');
+    }
+    // When the job says how to do it, makers weigh that against other options and reviews probe
+    // the side effects of the one picked (approach.ts).
+    const suggestion = run.project ? suggestedApproach(run.task) : null;
+    let approach: string | null = null;
+    if (suggestion) {
+      const role = pick.kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make';
+      const records = store.eventsOfType(runId, 'turn.end').filter((e) => e.data.approach && (role === 'check' || e.taskId === task.id));
+      approach = approachBriefing(suggestion, role, (records.at(-1)?.data.approach as ApproachRecord | undefined) ?? null);
+    }
     const lastMsgId = store.getMessages(runId).at(-1)?.id ?? 0;
     const briefing = buildBriefing({
       kind: pick.kind,
@@ -262,6 +312,11 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       reviewRetry: pick.kind === 'review' && lastReviewHadNoVerdict(store, runId, task.id),
       pageCheck,
       tests,
+      acceptance: run.acceptance,
+      canRunCode: code !== 'none',
+      pageShown: pageState === 'given',
+      secondLook,
+      approach,
     });
     let result;
     try {
@@ -269,14 +324,18 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         system: `${agent.prompt.trim()}\n\n${protocolInstructions(provider.kind, {
           filesInBriefing,
           verifying,
+          acceptance: verifying && run.acceptance.length > 0,
+          canRunCode: code !== 'none',
+          pageShown: pageState === 'given',
           abilities: turnAbilities({ code, pageCheck: pageState, verifying }),
-        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}`,
+        })}${run.project ? `\n\n${projectRules(run.project, { linked: !!sandbox, orchezRunsSuite: orchezRunsSuite(ctx, run, testCommand ? suiteBaseline(store, runId) : null) })}` : ''}${toolRules ? `\n\n${toolRules}` : ''}`,
         prompt: briefing,
         cwd: wt,
         model: agent.model ?? run.model,
         maxSteps: run.settings.agentMaxSteps,
         allowShell: run.settings.allowShell,
         sandbox,
+        ...(toolRules && toolchain?.bin ? { path: [toolchain.bin] } : {}),
         signal,
         onActivity: (a) => emit(runId, 'turn.activity', { ...a }, ref),
         onSpawn: (p) => {
@@ -361,6 +420,34 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         }
       }
     }
+    // Do the maker's new tests fail without the change? Orchez tries them on the starting code.
+    if (run.project && provesWithPytest(testCommand) && ctx.suiteRunner && run.settings.verify && !run.settings.allowShell && pick.kind !== 'review' && task.kind === 'work' && report.status === 'done' && merge.merged && !signal.aborted) {
+      const branch = ws.branch(agent.id);
+      const commit = await ctx.gitLock.run(() => ws.head(branch));
+      const known = store.eventsOfType(runId, 'tests.proof').some((e) => e.data.commit === commit);
+      if (!known) {
+        const baseline = suiteBaseline(store, runId);
+        const proof = await proveTests({
+          repo: ws.repo,
+          project: run.project,
+          commit,
+          runner: ctx.suiteRunner,
+          scratch: join(run.workspace, 'proof', agent.id),
+          denyRead: [ctx.home],
+          denyPorts: ctx.closedPorts?.() ?? [],
+          timeoutMs: Math.min(300_000, Math.max(60_000, (baseline?.ms ?? 0) * 2)),
+          signal,
+          lock: (fn) => ctx.gitLock.run(fn),
+          older: (() => {
+            const tc = toolchainOf(store, runId);
+            const v = tc?.bin ? tc.pythons.find((p) => p.packages)?.version : undefined;
+            return tc?.bin && v ? { version: v, python: join(tc.bin, `python${v}`), readPaths: tc.readPaths } : null;
+          })(),
+        }).catch(() => null);
+        if (!owns()) throw new LeaseLost();
+        if (proof) emit(runId, 'tests.proof', { ...proof, by: 'orchez' } as unknown as Record<string, unknown>, ref);
+      }
+    }
     if (!owns()) throw new LeaseLost();
     if (ws.repaired.has(agent.id)) {
       emit(runId, 'run.warning', { message: `${agent.name} changed its worktree's .git link. Orchez put it back; nothing was committed anywhere else.` }, ref);
@@ -413,6 +500,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
         summary: report.summary,
         ms: Date.now() - startedAt,
         usage: result.usage ?? null,
+        ...(report.approach ? { approach: report.approach } : {}),
         ...(claim
           ? {
               verified: {
@@ -423,6 +511,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
               },
               check: task.kind === 'check',
               ...(report.concerns.length ? { concerns: report.concerns } : {}),
+              ...(acceptanceTicks(run, report).length ? { acceptance: acceptanceTicks(run, report) } : {}),
             }
           : {}),
         ...(pick.kind === 'review' ? { reviewedTree: startTree, merged: merge.merged } : {}),
@@ -503,6 +592,11 @@ async function orchezSuiteRun(ctx: TurnContext, run: Run, ws: Workspace, agentId
     rmSync(tmp, { recursive: true, force: true });
     await ctx.gitLock.run(() => ws.removeDetached(dir)).catch(() => undefined);
   }
+}
+
+/** A check's ticks of criteria the run really has, in the run's order. */
+function acceptanceTicks(run: Run, report: TurnReport) {
+  return run.acceptance.flatMap((c) => report.acceptance.filter((t) => t.id === c.id));
 }
 
 /** True if the last review turn on this task ended without a verdict. */

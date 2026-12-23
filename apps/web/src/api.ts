@@ -102,9 +102,14 @@ export interface CheckedTask {
   coveredBy?: string;
 }
 
-/** Something to read before relying on the result: a check's reservation, flaky or new test failures. */
+/**
+ * Something to read before relying on the result: a check's reservation, flaky or new test
+ * failures. Blocking and worth-a-look notes make the result amber; info notes are folded away.
+ * Older daemons send no level: treat that as worth a look.
+ */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene' | 'proof';
+  level?: 'blocking' | 'worth-a-look' | 'info';
   taskId?: string;
   by?: string;
   text: string;
@@ -129,18 +134,38 @@ export interface SuiteSummary {
   flaky: string[];
 }
 
+/** One acceptance criterion the planner set, and what the latest check said about it. */
+export interface AcceptanceItem {
+  id: string;
+  text: string;
+  state: 'met' | 'not-met' | 'open';
+  evidence: string | null;
+  by: string | null;
+  taskId: string | null;
+}
+
+/** The Python versions and checkers Orchez prepared for the team. */
+export interface Toolchain {
+  pythons: { version: string; packages: boolean }[];
+  tools: string[];
+  notes: string[];
+}
+
 /** GET /api/runs/:id/report: what was checked and how, what wasn't, and what the team asks. */
 export interface RunCheckReport {
   tested: boolean;
   verified: CheckedTask[];
   notVerified: CheckedTask[];
   requests: { from: string; taskId: string | null; body: string; at: number }[];
-  /** Amber: what to read before relying on the result. */
+  /** What to read before relying on the result: amber unless every one is info. */
   notes: RunNote[];
   /** The project's test suite before the run and on the final code (project runs with a test command). */
   suite: SuiteSummary | null;
   /** The result's web page (index.html), if it has one. */
   page: string | null;
+  /** What the finished job must do, ticked by the checks (older daemons leave it out). */
+  acceptance?: AcceptanceItem[];
+  toolchain?: Toolchain | null;
   abilities: { checksRunCode: 'none' | 'sandbox' | 'unconfined'; workRunsCode: 'none' | 'sandbox' | 'unconfined'; pageCheck: boolean } | null;
 }
 

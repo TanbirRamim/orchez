@@ -16,9 +16,11 @@ import { validateSettings, validateTeamSize } from './settings.ts';
 import { chromeRenderer, type PageRenderer } from './render.ts';
 import { devToolsPorts } from './chrome.ts';
 import { configuredDaemonPort, servedPorts } from './ports.ts';
-import { doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
+import { amberNotes, doneNote, runReport, suiteBaseline, suiteRecords } from './report.ts';
 import { defaultSuiteRunner, provesWholeSuite, reusableEvidence, suiteOutcome, type SuiteRecord, type SuiteRunner } from './suite.ts';
 import { budgetNote, estimateTurns, moreTurns } from './estimate.ts';
+import { runSecondLook } from './hygiene.ts';
+import { installedVersions, pathVenv, provisionToolchain, range, toolchainSpec, toolchainsEnabled, type Toolchain, type ToolchainSpec } from './toolchains.ts';
 import {
   ProjectError,
   cloneProject,
@@ -66,6 +68,13 @@ export interface EngineOptions {
    * page servers'. Read at every test run, since they are only known once the servers listen.
    */
   protectedPorts?: () => number[];
+  /**
+   * Prepares the Python versions and checkers a project declares (toolchains.ts). Default: with
+   * uv, into the shared cache, unless ORCHEZ_TOOLCHAINS=off. Null: never.
+   */
+  provisionToolchain?: ((spec: ToolchainSpec, opts: { signal: AbortSignal; onStatus: (s: string) => void }) => Promise<Toolchain>) | null;
+  /** How long a turn waits for them before it goes on without (default TOOLCHAIN_WAIT_MS). */
+  toolchainWaitMs?: number;
 }
 
 /** How the baseline's test process is recorded in the process list (it belongs to no agent). */
@@ -100,6 +109,10 @@ export class Engine {
   private protectedPorts: () => number[];
   /** Baseline test runs in flight, with a way to stop them. */
   private baselines = new Map<string, { ac: AbortController; done: Promise<void> }>();
+  private readonly toolchainWaitMs: number | undefined;
+  private provision: EngineOptions['provisionToolchain'];
+  /** Toolchains being prepared, with a way to stop them. */
+  private toolchains = new Map<string, { ac: AbortController; done: Promise<void> }>();
 
   constructor(opts: EngineOptions) {
     this.store = opts.store;
@@ -110,6 +123,8 @@ export class Engine {
     this.renderer = opts.renderer === undefined ? chromeRenderer() : opts.renderer;
     this.suiteRunner = opts.suiteRunner === undefined ? defaultSuiteRunner() : opts.suiteRunner;
     this.protectedPorts = opts.protectedPorts ?? (() => []);
+    this.toolchainWaitMs = opts.toolchainWaitMs;
+    this.provision = opts.provisionToolchain === undefined ? (toolchainsEnabled() ? (spec, o) => provisionToolchain(spec, o) : null) : opts.provisionToolchain;
   }
 
   /** What agents of a run on this provider can do: the planner and the app show it. */
@@ -258,7 +273,11 @@ export class Engine {
         await ws.initFrom((repo) => cloneProject(project, repo), envExcludes(project));
         // The tests run on the starting commit while the planner thinks, so they add no wait.
         this.startBaseline(runId);
+        const tools = this.startToolchain(runId);
         overview = await projectOverview(project, ws.repo);
+        if (tools) {
+          overview += `\n\nOrchez is preparing Python ${range(tools.pythons)} for the team, each with the project's dependencies and pytest${tools.tools.length ? `, and the project's checkers (${tools.tools.map((t) => /^[A-Za-z0-9._-]+/.exec(t)![0]).join(', ')})` : ''}. Every agent that runs code can use them, so a check can cover each Python version the project supports.`;
+        }
       } else {
         await ws.init(run.task);
       }
@@ -269,6 +288,7 @@ export class Engine {
         maxTurns: run.settings.maxTurns,
         abilities: this.abilities(provider, run.settings),
         project: overview,
+        projectDir: run.project ? ws.repo : null,
         model: run.model,
         signal: ac.signal,
         onActivity: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }, { agentId: 'planner' }),
@@ -412,6 +432,39 @@ export class Engine {
   }
 
   /**
+   * Prepare the interpreters and checkers the project declares, in the background (toolchains.ts),
+   * once per run: the result is the `toolchain.ready` event. Turns that start before it ends wait
+   * for it. Returns what is being prepared, or null when there is nothing to do.
+   */
+  private startToolchain(runId: string): ToolchainSpec | null {
+    const run = this.store.getRun(runId);
+    if (!run?.project || !this.provision || this.toolchains.has(runId)) return null;
+    // Only for turns in the provider's sandbox, where agents can read the cache but not change it,
+    // and only for a provider that puts them on its PATH.
+    if (!run.settings.verify || run.settings.allowShell) return null;
+    const provider = this.providers.has(run.providerId) ? this.providers.get(run.providerId) : null;
+    if (!provider?.takesPath || codeAccessOf(provider, { allowShell: false, sandbox: true }) !== 'sandbox') return null;
+    if (this.store.eventsOfType(runId, 'toolchain.ready').length) return null;
+    // No newer pytest or checkers than the person's own venv has: the project's, or the one on PATH that its test command runs with.
+    const venvs = run.project.envs.filter((e) => e.kind === 'python').map((e) => e.path);
+    const onPath = venvs.length ? null : pathVenv();
+    const ceilings = Object.assign({}, ...[...venvs, ...(onPath ? [onPath] : [])].map(installedVersions));
+    const spec = toolchainSpec(join(run.workspace, 'main'), { ceilings });
+    if (!spec) return null;
+    const ac = new AbortController();
+    const done = this.provision(spec, { signal: ac.signal, onStatus: (summary) => this.emit(runId, 'turn.activity', { kind: 'status', summary }) })
+      .then((tc) => {
+        if (!ac.signal.aborted && this.store.getRun(runId)) this.emit(runId, 'toolchain.ready', tc as unknown as Record<string, unknown>);
+      })
+      .catch((err: Error) => {
+        if (!ac.signal.aborted && this.store.getRun(runId)) this.emit(runId, 'toolchain.ready', { bin: null, readPaths: [], pythons: [], tools: [], srcLayout: false, notes: [`Orchez couldn't prepare Python ${range(spec.pythons)}: ${scrubSecrets(err.message).slice(0, 200)}`], ms: 0 });
+      })
+      .finally(() => this.toolchains.delete(runId));
+    this.toolchains.set(runId, { ac, done });
+    return spec;
+  }
+
+  /**
    * The ports Orchez's test runs may not connect to right now: the daemon's, its page servers',
    * live Chromes' DevTools. An engine without a daemon of its own (the CLI's) still closes the
    * daemon's usual port and whatever a daemon on this home announced: one may be running.
@@ -484,6 +537,7 @@ export class Engine {
       ids.push(task.id);
       this.emit(runId, 'task.created', { title: task.title, assignee: task.assignee }, { taskId: task.id });
     }
+    this.store.updateRun(runId, { acceptance: (plan.acceptance ?? []).map((c, i) => ({ id: `A${i + 1}`, ...c })) });
     await this.syncTeamFolder(runId, 'Team proposed by the planner');
   }
 
@@ -965,6 +1019,7 @@ export class Engine {
     this.shuttingDown = true;
     for (const ac of this.planning.values()) ac.abort();
     for (const b of this.baselines.values()) b.ac.abort('Orchez was shut down before it finished');
+    for (const t of this.toolchains.values()) t.ac.abort();
     for (const [runId, m] of this.aborts) {
       for (const ac of m.values()) ac.abort();
       this.wake(runId);
@@ -974,7 +1029,7 @@ export class Engine {
     // A planner CLI gets its stop signal above; the wait is capped in case one ignores it.
     let timer: NodeJS.Timeout | undefined;
     const cap = new Promise<void>((res) => (timer = setTimeout(res, opts.timeoutMs ?? 15_000)));
-    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners, ...[...this.baselines.values()].map((b) => b.done)]), cap])]);
+    await Promise.all([Promise.allSettled([...this.loops.values()]), Promise.race([Promise.allSettled([...this.planners, ...[...this.baselines.values(), ...this.toolchains.values()].map((b) => b.done)]), cap])]);
     clearTimeout(timer);
   }
 
@@ -1030,9 +1085,10 @@ export class Engine {
     const hb = setInterval(() => {
       if (!this.store.heartbeat(runId, this.ownerId)) loseRun();
     }, 3000);
-    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts() };
-    // A baseline cut short by a stop or a shutdown runs again now.
+    const ctx = { store: this.store, providers: this.providers, gitLock: this.lock(runId), owner: this.ownerId, home: this.home, renderer: this.renderer, baselinePending: (id: string) => this.baselines.has(id), suiteRunner: this.suiteRunner, closedPorts: () => this.closedPorts(), toolchainPending: (id: string) => this.toolchains.get(id)?.done, toolchainWaitMs: this.toolchainWaitMs };
+    // A baseline cut short by a stop or a shutdown runs again now, and so does preparing the toolchains.
     this.startBaseline(runId);
+    this.startToolchain(runId);
     try {
       await this.removeLeftoverWorktrees(runId);
       while (!this.shuttingDown && !lost) {
@@ -1057,10 +1113,17 @@ export class Engine {
               await this.waitForBaseline(runId);
             }
             const tree = await this.lock(runId).run(() => this.ws(run).head('main^{tree}'));
+            // What a maintainability look still finds in the final code is a note.
+            if (run.project) {
+              // What was looked at goes with it, so the report never implies more was; a look that
+              // failed part way counts for nothing (runSecondLook).
+              const look = await runSecondLook(this.ws(run).repo, run.project.base, 'main');
+              this.emit(runId, 'hygiene.checked', { tree, ...look });
+            }
             const report = runReport(this.store, runId, { finalTree: tree });
             const handedBack = run.project ? await this.handBackAtEnd(runId) : null;
-            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: report.notes.length });
-            this.emit(runId, 'run.status', { status: 'done', tested: report.tested, notes: report.notes.length, tree });
+            this.store.updateRun(runId, { status: 'done', statusNote: [doneNote(report), handedBack].filter(Boolean).join(' '), tested: report.tested, notes: amberNotes(report.notes).length });
+            this.emit(runId, 'run.status', { status: 'done', tested: report.tested, notes: amberNotes(report.notes).length, tree });
             break;
           }
         } else {
@@ -1145,7 +1208,7 @@ export class Engine {
    * reviewer itself: the check would run the same again. Old failures keep the check.
    * Orchez marks it done without a turn and says why. Anything else (more tasks, no test command,
    * a review that only relied on the maker's own run or ran some other command, a change since the
-   * review, a check the person added) keeps the check.
+   * review, a check the person added, an acceptance criterion the review didn't see met) keeps the check.
    */
   private async coverFinalCheck(runId: string) {
     const tasks = this.store.getTasks(runId);
@@ -1161,6 +1224,10 @@ export class Engine {
     if (!last || last.data.kind !== 'review' || last.data.verdict !== 'approve' || last.data.merged || typeof last.data.reviewedTree !== 'string') return;
     if (v?.method !== 'executed') return;
     const run = this.mustRun(runId);
+    // The final check is where every acceptance criterion gets tried: it is skipped only when the
+    // approving review already saw each one met.
+    const ticked = new Set((Array.isArray(last.data.acceptance) ? (last.data.acceptance as { id?: string; met?: boolean }[]) : []).filter((t) => t.met === true).map((t) => t.id));
+    if (run.acceptance.some((c) => !ticked.has(c.id))) return;
     const command = run.project?.testCommand;
     if (!command) return;
     const tree = last.data.reviewedTree;

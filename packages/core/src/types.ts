@@ -62,12 +62,37 @@ export interface Run {
    */
   tested: boolean | null;
   /**
-   * For a finished run: how many notes its finish has (a check's reservations, new or flaky test
-   * failures). More than 0 shows as "Done, with notes". Null while the run isn't done.
+   * For a finished run: how many blocking or worth-a-look notes its finish has (a check's
+   * reservations, new or flaky test failures, unmet criteria). More than 0 shows as "Done, with
+   * notes"; info notes don't count. Null while the run isn't done.
    */
   notes: number | null;
   /** The person's own project the run works in, or null for a run that starts from an empty folder. */
   project: ProjectRef | null;
+  /**
+   * What the finished job must do, as the planner read it from the job's own wording (each case
+   * it shows, each behaviour it asks to match). Checks tick each one with evidence; an unticked
+   * one makes a finished run "Done, with notes". Empty for runs planned without them.
+   */
+  acceptance: Criterion[];
+}
+
+/** One acceptance criterion: A1, A2… */
+export interface Criterion extends PlannedCriterion {
+  id: string;
+}
+
+/** A criterion as the planner wrote it, before it gets its id. */
+export interface PlannedCriterion {
+  /** What the finished result does, in one sentence. */
+  text: string;
+  /**
+   * For a criterion that asks to match something that exists ("the same way as options"): what
+   * that reference does today in exactly this case, and where in the code.
+   */
+  reference?: string;
+  /** One concrete way to try it: the command, input or test, and what it must show. */
+  check?: string;
 }
 
 /** A Python virtual environment or a node_modules folder in the person's project, linked read-only into each agent's folder. */
@@ -200,7 +225,10 @@ export type EventType =
   | 'git.merged'
   | 'git.conflict'
   | 'suite.baseline'
-  | 'suite.run';
+  | 'suite.run'
+  | 'toolchain.ready'
+  | 'hygiene.checked'
+  | 'tests.proof';
 
 export interface RunEvent {
   seq: number;
@@ -250,4 +278,6 @@ export interface TeamPlan {
   title: string;
   agents: AgentBlueprint[];
   tasks: TaskBlueprint[];
+  /** Acceptance criteria for the whole job, in the planner's words. */
+  acceptance?: PlannedCriterion[];
 }

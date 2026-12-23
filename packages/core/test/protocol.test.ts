@@ -54,9 +54,13 @@ test('salvages a report with unescaped quotes in the summary (seen in a real run
 
 test('a check can approve and still name concerns for the person', () => {
   const r = parseReport('<report>{"status":"done","summary":"ok","review":{"verdict":"approve","notes":""},"concerns":["At width 1 a wide character becomes a space.", "  ", 3]}</report>');
-  assert.deepEqual(r.concerns, ['At width 1 a wide character becomes a space.', '3']);
-  assert.deepEqual(parseReport('<report>{"status":"done","summary":"ok","concerns":"Only one"}</report>').concerns, ['Only one']);
+  // Plain strings are worth a look: only a concern the check calls "info" is folded away.
+  assert.deepEqual(r.concerns, [
+    { text: 'At width 1 a wide character becomes a space.', level: 'worth-a-look' },
+    { text: '3', level: 'worth-a-look' },
+  ]);
+  assert.deepEqual(parseReport('<report>{"status":"done","summary":"ok","concerns":"Only one"}</report>').concerns, [{ text: 'Only one', level: 'worth-a-look' }]);
   assert.deepEqual(parseReport('<report>{"status":"done","summary":"ok"}</report>').concerns, []);
-  assert.match(protocolInstructions('agentic', { verifying: true }), /"concerns"/);
+  assert.match(protocolInstructions('agentic', { verifying: true }), /"concerns": \[\{"text": "\.\.\.", "level": "blocking" \| "worth-a-look" \| "info"\}\]/);
   assert.doesNotMatch(protocolInstructions('agentic', {}), /"concerns"/);
 });

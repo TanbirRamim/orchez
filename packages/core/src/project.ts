@@ -484,6 +484,13 @@ export function projectRef(info: ProjectInfo): ProjectRef {
 // The team's copy
 
 /**
+ * Black writes its grammar and file caches into the folder it runs in when its cache folder is
+ * set from an empty variable (S0b-Q4-r3 handed back three). Narrow names, so a project's own
+ * pickles aren't hidden.
+ */
+const BLACK_CACHES = ['Grammar[0-9]*.pickle', 'PatternGrammar[0-9]*.pickle', '/cache.*.pickle'];
+
+/**
  * Caches and build output that running a project's tests or tools leaves behind. A project
  * usually ignores these itself, but when it doesn't, the team's test runs must not end up in
  * the hand-back branch. Ignoring only affects untracked files: anything the project tracks
@@ -496,6 +503,7 @@ export const CACHE_EXCLUDES = [
   '.mypy_cache/',
   '.ruff_cache/',
   '.hypothesis/',
+  ...BLACK_CACHES,
   '.tox/',
   '.nox/',
   '*.egg-info/',
@@ -525,6 +533,7 @@ export function passiveLeftovers(project: ProjectRef): string[] {
     '.mypy_cache/',
     '.ruff_cache/',
     '.hypothesis/',
+    ...BLACK_CACHES,
     '.coverage',
     '.coverage.*',
     '.eslintcache',
@@ -545,17 +554,30 @@ export function envExcludes(project: ProjectRef): string[] {
  * worktrees, commits) is written into their `.git`. The clone keeps no remote, so nothing in it
  * points back at their repository.
  */
-export async function cloneProject(project: ProjectRef, repo: string): Promise<void> {
+export async function cloneProject(project: ProjectRef, repo: string, opts: { run?: typeof git; retryMs?: number } = {}): Promise<void> {
+  const run = opts.run ?? git;
   if (existsSync(join(repo, '.git'))) {
     // A copy that got as far as its main branch is done; one cut short is made again.
-    if ((await git(repo, ['rev-parse', '-q', '--verify', 'refs/heads/main'], { allowFail: true })).code === 0) return;
+    if ((await run(repo, ['rev-parse', '-q', '--verify', 'refs/heads/main'], { allowFail: true })).code === 0) return;
     rmSync(repo, { recursive: true, force: true });
   }
   const parent = dirname(repo);
   // Local clones are the "file" protocol, which Orchez's git otherwise never allows.
   // Only the branch checked out there, and no tags: the team has no use for the rest.
-  const r = await git(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--single-branch', '--no-tags', '--', project.root, basename(repo)], { allowFail: true });
-  if (r.code !== 0) throw new ProjectError(`Couldn't copy ${tilde(project.root)}: ${r.stderr.trim().split('\n').pop() ?? 'git clone failed'}`);
+  const clone = (extra: string[]) => run(parent, ['-c', 'protocol.file.allow=always', 'clone', '-q', '--no-checkout', '--single-branch', '--no-tags', ...extra, '--', project.root, basename(repo)], { allowFail: true });
+  let r = await clone([]);
+  // A local clone copies the object files one by one. Right after a commit, git's background
+  // `gc --auto` may pack and delete them mid-copy ("failed to copy file … No such file or
+  // directory"). Try again a moment later through git's own transport, which reads packs safely.
+  for (let attempt = 1; r.code !== 0 && attempt <= 2 && cloneRaced(r.stderr); attempt++) {
+    rmSync(repo, { recursive: true, force: true });
+    await new Promise((res) => setTimeout(res, (opts.retryMs ?? 1500) * attempt));
+    r = await clone(['--no-local']);
+  }
+  if (r.code !== 0) {
+    rmSync(repo, { recursive: true, force: true });
+    throw new ProjectError(`Couldn't copy ${tilde(project.root)}: ${r.stderr.trim().split('\n').pop() ?? 'git clone failed'}`);
+  }
   // The person may have switched branch since picking the project: fetch the run's commit itself.
   if (!(await refAt(repo, project.base))) {
     const f = await git(repo, ['-c', 'protocol.file.allow=always', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', '--', project.root, project.base], { allowFail: true });
@@ -563,11 +585,16 @@ export async function cloneProject(project: ProjectRef, repo: string): Promise<v
       throw new ProjectError(`Couldn't copy ${tilde(project.root)}: it no longer has the commit the run starts from (${project.base.slice(0, 7)}).`);
     }
   }
-  await git(repo, ['checkout', '-q', '-B', 'main', project.base]);
-  await git(repo, ['remote', 'remove', 'origin'], { allowFail: true });
+  await run(repo, ['checkout', '-q', '-B', 'main', project.base]);
+  await run(repo, ['remote', 'remove', 'origin'], { allowFail: true });
   // Only `main` and the agents' branches belong here; the clone's other local branch goes.
   const heads = (await git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads/'])).stdout.split('\n').filter((b) => b && b !== 'main');
   for (const b of heads) await git(repo, ['branch', '-q', '-D', b], { allowFail: true });
+}
+
+/** A clone that failed because objects moved while it copied them (a repack running at the same time). */
+export function cloneRaced(stderr: string): boolean {
+  return /failed to copy file|unable to (?:read|open) .*objects|packfile .* cannot be accessed|did not send all necessary objects|objects\/\S*: No such file or directory/i.test(stderr);
 }
 
 /** Take out the links linkEnvs made; anything else at those names stays. */

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { closest, colorEnabled, createUi, editDistance, formatDuration, StatusLine, table, unicodeSupported, wrap, type OutStream } from '../src/ui.ts';
+import { ProjectError } from '@orchez/core';
+import { closest, colorEnabled, createUi, editDistance, formatDuration, printError, StatusLine, table, unicodeSupported, wrap, type OutStream } from '../src/ui.ts';
 
 class Sink implements OutStream {
   data = '';
@@ -111,4 +112,13 @@ test('durations', () => {
   assert.equal(formatDuration(42_000), '42s');
   assert.equal(formatDuration(72_000), '1m 12s');
   assert.equal(formatDuration(3_725_000), '1h 02m');
+});
+
+test('a project Orchez cannot copy is the person’s to fix, not a bug in Orchez; a TypeError is', () => {
+  const err = new Sink(false);
+  const ui = createUi({ stdout: new Sink(false), stderr: err, env: {} });
+  printError(ui, new ProjectError("Couldn't copy ~/p: fatal: failed to copy file"));
+  assert.doesNotMatch(err.data, /looks like a bug/);
+  printError(ui, new TypeError('x is undefined'));
+  assert.match(err.data, /looks like a bug/);
 });

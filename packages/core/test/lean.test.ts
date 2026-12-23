@@ -295,7 +295,7 @@ test('a check that approves with a concern ends the run amber, "with notes", and
     assert.equal(run.status, 'done');
     assert.equal(run.notes, 1);
     const report = runReport(t.store, run.id);
-    assert.deepEqual(report.notes, [{ kind: 'concern', taskId: 'T1', by: 'checker', text: 'At width 1 a wide character becomes a space.' }]);
+    assert.deepEqual(report.notes, [{ kind: 'concern', level: 'worth-a-look', taskId: 'T1', by: 'checker', text: 'At width 1 a wide character becomes a space.' }]);
     assert.match(run.statusNote!, /1 note to read/);
   } finally {
     await t.cleanup();

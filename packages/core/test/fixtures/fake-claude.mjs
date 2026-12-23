@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Stands in for the real `claude` binary in tests. Records how it was called and
 // prints a stream-json transcript like Claude Code does.
+import { spawn } from 'node:child_process';
 import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -54,6 +55,15 @@ if (process.env.FAKE_CLAUDE_MODE === 'error') {
   out({ type: 'result', subtype: 'success', is_error: true, result: 'Usage limit reached' });
   process.exit(1);
 }
+if (process.env.FAKE_CLAUDE_MODE === 'narrate') {
+  // A planner that reads code: it narrates (with braces and a code fence) before its final JSON.
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: 'Looking at `Option.get_help_record` {see below}:\n```python\nif self.deprecated: {}\n```' }] } });
+  out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'r1', name: 'Read', input: { file_path: join(process.cwd(), 'core.py') } }] } });
+  out({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'r1', content: 'def f(): ...' }] } });
+  out({ type: 'assistant', message: { content: [{ type: 'text', text: '{"title": "Final plan"}' }] } });
+  out({ type: 'result', subtype: 'success', is_error: false, result: '{"title": "Final plan"}', usage: { input_tokens: 1, output_tokens: 1 }, num_turns: 3 });
+  process.exit(0);
+}
 if (process.env.FAKE_CLAUDE_MODE === 'suite') {
   // A turn that edits, runs the tests (one failing run, then a passing one), then only looks.
   out({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'e1', name: 'Edit', input: { file_path: join(process.cwd(), 'a.py') } }] } });
@@ -75,6 +85,23 @@ if (process.env.FAKE_CLAUDE_MODE === 'batched') {
 writeFileSync(join(process.cwd(), 'hello.txt'), 'hi\n');
 out({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: join(process.cwd(), 'hello.txt') } }] } });
 out({ type: 'user', message: { content: [{ type: 'tool_result', content: 'ok' }] } });
+if (process.env.FAKE_CLAUDE_MODE === 'unfinished') {
+  // An answer without a report, then waiting on a background command forever.
+  out({ type: 'result', subtype: 'success', is_error: false, result: 'Waiting for the tests to finish.', total_cost_usd: 0.01, num_turns: 2, usage: { input_tokens: 10, output_tokens: 5 } });
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}
 const report = '<report>{"status":"done","summary":"Wrote hello.txt"}</report>';
 out({ type: 'assistant', message: { content: [{ type: 'text', text: `All set.\n${report}` }] } });
 out({ type: 'result', subtype: 'success', is_error: false, result: `All set.\n${report}`, total_cost_usd: 0.01, num_turns: 2, usage: { input_tokens: 10, output_tokens: 5 } });
+if (process.env.FAKE_CLAUDE_MODE === 'linger') {
+  // Like Claude Code with a hung background command: the answer is out, but the CLI stays alive
+  // for it. One command stays in the CLI's process group, one moved to a group of its own.
+  // Node, not `sleep`: Windows has no sleep unless Git's usr/bin is on PATH.
+  const hang = ['-e', 'setInterval(() => {}, 1e9)'];
+  const same = spawn(process.execPath, hang, { stdio: 'ignore', windowsHide: true });
+  const own = spawn(process.execPath, hang, { stdio: 'ignore', detached: true, windowsHide: true });
+  if (process.env.FAKE_CLAUDE_PIDS) writeFileSync(process.env.FAKE_CLAUDE_PIDS, JSON.stringify([same.pid, own.pid]));
+  setInterval(() => {}, 1000);
+  await new Promise(() => {});
+}

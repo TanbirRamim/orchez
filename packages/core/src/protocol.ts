@@ -1,5 +1,6 @@
-import type { Agent, Message, Task } from './types.ts';
+import type { Agent, Criterion, Message, Task } from './types.ts';
 import type { ProviderKind } from './providers/types.ts';
+import { parseApproach, type ApproachRecord } from './approach.ts';
 
 /**
  * The coordination protocol: how an agent learns what to do on a turn (the briefing)
@@ -47,9 +48,33 @@ export interface TurnReport {
    * What a check that passes still wants the person to know before they merge: a change in
    * behaviour, an edge case that still fails, something it couldn't confirm. Empty when none.
    */
-  concerns: string[];
+  concerns: Concern[];
+  /** How a maker weighed the job's suggested approach against others. Null when it didn't say. */
+  approach: ApproachRecord | null;
+  /** A check's ticks of the job's acceptance criteria, each with what it ran or saw. Empty when none. */
+  acceptance: AcceptanceTick[];
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
+}
+
+/**
+ * How much a note matters. `blocking`: the change is wrong or incomplete for the job.
+ * `worth-a-look`: it works, but something deserves the person's eye (a change in behaviour, an
+ * edge case that still fails, something nobody could confirm). `info`: context that doesn't
+ * question the change. Only the first two make a finished run amber.
+ */
+export type NoteLevel = 'blocking' | 'worth-a-look' | 'info';
+
+export interface Concern {
+  text: string;
+  level: NoteLevel;
+}
+
+/** A check's verdict on one acceptance criterion. Met without evidence doesn't count as met. */
+export interface AcceptanceTick {
+  id: string;
+  met: boolean;
+  evidence: string;
 }
 
 export interface FileWrite {
@@ -65,6 +90,12 @@ export function protocolInstructions(
     abilities?: string;
     /** A review or a check task: the report must say how the work was checked. */
     verifying?: boolean;
+    /** The run has acceptance criteria, which checks tick in their report. */
+    acceptance?: boolean;
+    /** Whether this turn can run code: when it can't, reading alone never ticks a criterion met. */
+    canRunCode?: boolean;
+    /** Orchez opened the page for this turn: what it shows is seen work, even when no code can run. */
+    pageShown?: boolean;
   } = {},
 ): string {
   const files =
@@ -109,7 +140,16 @@ export function protocolInstructions(
       ? [
           '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
           '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
-          '- concerns: when the work passes but something is still worth the person\'s attention before they rely on it (a change in behaviour, an edge case that still doesn\'t work, something you could not confirm), list each as one short sentence: "concerns": ["..."]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
+          ...(opts.acceptance
+            ? [
+                opts.canRunCode === false
+                  ? // "met" means a check saw it work (report.ts). Not being able to run it isn't "not met" either.
+                    `- acceptance: tick the job's acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what ${opts.pageShown ? 'the page Orchez opened or ' : ''}a run Orchez recorded showed"}, {"id": "A2", "met": false, "evidence": "what in the code shows it isn't done"}]. This turn can't run code, so reading alone never makes a criterion met: "met" is true only when ${opts.pageShown ? 'a run Orchez recorded on exactly this code, or the page Orchez opened for you at the start of this turn, shows it work; the page shows the code as it was then, so not a criterion whose code you changed after' : 'a run Orchez recorded on exactly this code shows it work'}. Mark it false when the code, its tests or what you were shown clearly show it isn't done, with what you saw. Leave out every criterion only running could confirm: it stays open for the person.`
+                  : '- acceptance: tick the job\'s acceptance criteria (listed in your briefing) that you checked: "acceptance": [{"id": "A1", "met": true, "evidence": "what you ran or read, and what you saw"}]. "met" is true only when you saw it work on this turn or in a run Orchez recorded on exactly this code; otherwise false, with what you saw. A criterion you did not check is left out, and an unticked one stays open for the person.',
+              ]
+            : []),
+          '- concerns: when the work passes but something is still worth the person\'s attention, list each as one short sentence with a level: "concerns": [{"text": "...", "level": "blocking" | "worth-a-look" | "info"}]. Leave it out when there is nothing. Don\'t hide a reservation in the summary. Relying on a test run Orchez recorded is not a concern.',
+          '  "blocking": the change is wrong or incomplete for the job, so it shouldn\'t be merged as it is (on a review, ask for changes instead). "worth-a-look": it works, but there is a change in behaviour, a trade-off, an edge case that still fails, or something about the change you could not confirm. "info": context that doesn\'t question the change: something that is the same on the starting code or lies outside the change, or a tool that isn\'t available here (a docs build). When unsure, pick the higher level.',
         ]
       : []),
     '- Be honest. Never claim something works if you did not check it.',
@@ -145,6 +185,16 @@ export function buildBriefing(input: {
   pageCheck?: string | null;
   /** The project's test suite: before the run, and a recorded run a check may rely on (suite.ts). */
   tests?: string | null;
+  /** The job's acceptance criteria. */
+  acceptance?: Criterion[];
+  /** Whether this turn can run code (for how checks tick the criteria). */
+  canRunCode?: boolean;
+  /** Orchez opened the page for this turn (pageCheck is its report). */
+  pageShown?: boolean;
+  /** For a review or check of code: Orchez's maintainability look at the change (hygiene.ts). */
+  secondLook?: string | null;
+  /** When the job suggests how to do it: weigh that approach (approach.ts). */
+  approach?: string | null;
 }): string {
   const { kind, agent, task, tasks, agents, inbox } = input;
   const out: string[] = [];
@@ -193,6 +243,8 @@ export function buildBriefing(input: {
       'They come from merging the latest shared work. Resolve them first, keeping both sides\' intent. Work with markers left in is never merged.',
     );
   }
+  if (input.approach) out.push('', input.approach);
+  if (input.acceptance?.length) out.push('', acceptanceBriefing(input.acceptance, kind === 'review' ? 'review' : task.kind === 'check' ? 'check' : 'make', { canRunCode: input.canRunCode, pageShown: input.pageShown }));
   out.push('', '## Board', boardTable(tasks, agents));
   // Every answer the person gave in the run, newest last; a long run keeps the latest 20.
   const answered = tasks
@@ -212,10 +264,60 @@ export function buildBriefing(input: {
     if (inbox.some((m) => m.from === 'user')) out.push('Messages from the user take priority over everything else.');
   }
   if (input.tests) out.push('', input.tests);
+  if (input.secondLook) out.push('', input.secondLook);
   out.push('', '## Project files', input.workspace || '(empty so far)');
   if (input.pageCheck) out.push('', input.pageCheck);
   out.push('', `Remember: you are ${agent.name} (\`${agent.id}\`). Finish with a <report> block.`);
   return out.join('\n');
+}
+
+/** The job's acceptance criteria, and what this turn does with them. */
+export function acceptanceBriefing(criteria: Criterion[], role: 'make' | 'review' | 'check', opts: { canRunCode?: boolean; pageShown?: boolean } = {}): string {
+  const lines = ['## Acceptance criteria for the whole job'];
+  for (const c of criteria) {
+    lines.push(`- ${c.id}: ${c.text}`);
+    if (c.reference) lines.push(`  Reference today: ${c.reference}`);
+    if (c.check) lines.push(`  Check: ${c.check}`);
+  }
+  const parity = criteria.some((c) => c.reference);
+  if (role === 'make') {
+    lines.push('Your work counts as done only when the criteria your task covers are met. A check will try each one, so test them yourself first, and add a test for each one your change makes true.');
+    if (parity) {
+      lines.push(
+        'Before you build, read the code of each reference above and confirm what it does today in each case. Where a criterion says less than the reference does (or says it wrong), follow the reference, test that case too, and tell your reviewer in a message.',
+      );
+    }
+  } else if (opts.canRunCode === false) {
+    // Windows (no Claude Code sandbox), Linux without bubblewrap, or checks turned off: nobody can
+    // see a criterion work on this turn. Read-only isn't "met" (a check saw it work), and couldn't
+    // run isn't "not met" (the run would turn amber-blocking for the computer's sake): it stays open.
+    const how = opts.pageShown ? 'reading the code and its tests, and the page Orchez opened for you' : 'reading the code and its tests';
+    lines.push(
+      role === 'review'
+        ? `Go through each criterion this task covers by ${how}. Approve when that shows the code does what each criterion this task covers asks; for one it clearly doesn’t, ask for changes and say which criterion fails and how.`
+        : `This is the final check: go through every criterion by ${how}. If one is clearly not met and the fix is small, fix it and say so; otherwise mark it not met and add a new task for the person who owns that part (newTasks).`,
+      // The page Orchez opened is seen work (a UI criterion like "the bar shows 50%"), so it can tick met.
+      `${opts.pageShown ? 'This turn can’t run code; it sees the work only through the page Orchez opened for you, which shows the code as it was when your turn started. Tick met a criterion that page shows working and whose code you didn’t change afterwards, and say what it shows.' : 'This turn can’t run code, so you can’t see a criterion work.'} Leave out of "acceptance" each one only running could confirm: it stays open for the person, which is not a failure. Mark one not met only when the code or its tests clearly don’t do it, never only because you couldn’t run it.`,
+    );
+  } else if (role === 'review') {
+    lines.push(
+      'Try each criterion this task covers, by running its check where you can, and tick it in your report ("acceptance"). Approve only when every criterion this task covers is met; for one that is not, ask for changes and say which criterion fails and how.',
+    );
+  } else {
+    lines.push(
+      'This is the final check: try every criterion and tick each one in your report ("acceptance"), with what you ran and saw. If one is not met and the fix is small, fix it, test it and tick it; otherwise mark it not met and add a new task for the person who owns that part (newTasks).',
+    );
+  }
+  if (role !== 'make' && parity && opts.canRunCode === false) {
+    lines.push(
+      'For a criterion with a reference: read the new code and the reference’s code side by side, in every case the reference covers (with and without the optional values), and work out what each would show. Mark it not met when they clearly differ and the job doesn’t ask for the difference; otherwise leave it open, as above. If the reference does something the criterion leaves out, that case counts too.',
+    );
+  } else if (role !== 'make' && parity) {
+    lines.push(
+      'For a criterion with a reference: run the new thing and the reference set up the same way, side by side, in every case the reference covers (with and without the optional values), and compare what they show. It is met only when they match, or when the job asks for the difference. If the reference does something the criterion leaves out, that case counts too.',
+    );
+  }
+  return lines.join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -295,6 +397,8 @@ export function parseReport(text: string): TurnReport {
       verified: null,
       question: null,
       concerns: [],
+      approach: null,
+      acceptance: [],
       wellFormed: false,
     };
   }
@@ -345,17 +449,64 @@ export function parseReport(text: string): TurnReport {
     verified: parseVerified(r.verified ?? r.verifiedBy ?? r.verified_by ?? (r.review as Record<string, unknown> | undefined)?.verified),
     question,
     concerns: parseConcerns(r.concerns ?? r.reservations ?? (r.review as Record<string, unknown> | undefined)?.concerns),
+    approach: parseApproach(r.approach),
+    acceptance: parseAcceptance(r.acceptance ?? r.acceptanceCriteria ?? (r.review as Record<string, unknown> | undefined)?.acceptance),
     wellFormed,
   };
 }
 
-function parseConcerns(v: unknown): string[] {
+/**
+ * Ticks as a list of `{id, met, evidence}`, or as an object keyed by id. "met" may be a boolean or
+ * a word ("yes", "met", "pass"); anything else is not met. A tick without evidence is not met.
+ */
+export function parseAcceptance(v: unknown): AcceptanceTick[] {
+  const entries: [unknown, unknown][] = Array.isArray(v)
+    ? v.map((x) => [x && typeof x === 'object' ? (x as Record<string, unknown>).id : null, x])
+    : v && typeof v === 'object'
+      ? Object.entries(v as Record<string, unknown>)
+      : [];
+  const out = new Map<string, AcceptanceTick>();
+  for (const [rawId, val] of entries) {
+    const id = asStr(rawId).trim().toUpperCase();
+    if (!/^A\d{1,2}$/.test(id)) continue;
+    const o = (val && typeof val === 'object' ? val : { met: val }) as Record<string, unknown>;
+    const m = o.met ?? o.status ?? o.ok ?? o.passed;
+    const yes = m === true || (typeof m === 'string' && /^(true|yes|met|pass(ed)?|ok|done)$/i.test(m.trim()));
+    const evidence = asStr(o.evidence ?? o.how ?? o.notes ?? o.why).trim().slice(0, 600);
+    out.set(id, { id, met: yes && !!evidence, evidence });
+  }
+  return [...out.values()];
+}
+
+/** A level as an agent might write it; anything unclear is worth a look, never info. */
+export function noteLevel(v: unknown): NoteLevel {
+  const w = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  if (/^(block|must|high|critical|error|fail)/.test(w)) return 'blocking';
+  if (/^(info|fyi|context|low|minor|note)/.test(w)) return 'info';
+  return 'worth-a-look';
+}
+
+/**
+ * Words that say the change broke or still misses something. An "info" concern with one of
+ * these is read as worth a look: a real problem is never folded away by its own label.
+ */
+const SERIOUS = /\b(regress\w*|breaks?|broke|broken|rais(?:es?|ing)|[A-Z]\w*Error|Traceback|crash\w*|hangs?|data loss|fail\w*|no longer|not met|wrong|incorrect|does(?:n't| not) work|not (?:shown|handled|supported)|new (?:\w+ )?(?:errors?|warnings?|failures?)|(?:label|row|section|output|value|text|entry|field)s? (?:is|are) missing)\b/i;
+
+/** Concerns as strings (worth a look) or as `{text, level}`. */
+export function parseConcerns(v: unknown): Concern[] {
   const list = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
-  return list
-    .map((x) => (typeof x === 'string' ? x : typeof x === 'number' ? String(x) : ''))
-    .map((x) => x.trim().slice(0, 500))
-    .filter(Boolean)
-    .slice(0, 8);
+  const out: Concern[] = [];
+  for (const x of list) {
+    const o = x && typeof x === 'object' ? (x as Record<string, unknown>) : null;
+    const raw = o ? (o.text ?? o.concern ?? o.note ?? o.body) : x;
+    const text = (typeof raw === 'string' ? raw : typeof raw === 'number' ? String(raw) : '').trim().slice(0, 500);
+    if (!text) continue;
+    let level = o ? noteLevel(o.level ?? o.severity ?? o.kind) : 'worth-a-look';
+    if (level === 'info' && SERIOUS.test(text)) level = 'worth-a-look';
+    out.push({ text, level });
+    if (out.length === 8) break;
+  }
+  return out;
 }
 
 /** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */

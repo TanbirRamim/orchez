@@ -194,7 +194,7 @@ export function printError(ui: Ui, err: unknown) {
   e.line(`${label} ${e.cmd(er.message)}`);
   // Errors the engine throws on purpose are plain Errors with a sentence for the person, and
   // so are an AI that can't be reached or used (a bad key, no network), a bad setting and a
-  // project Orchez can't work in. Anything else (TypeError, RangeError...) is a bug in Orchez.
+  // project Orchez can't copy or use. Anything else (TypeError, RangeError...) is a bug in Orchez.
   const bug = er.constructor !== Error && !(er instanceof ProviderError) && !(er instanceof SettingsError) && !(er instanceof ProjectError);
   if (bug) e.line(`${e.c.dim('hint:')} this looks like a bug in Orchez; please report it at https://github.com/TanbirRamim/orchez/issues`);
   if (ui.env.ORCHEZ_DEBUG && er.stack) e.line(e.c.dim(er.stack));

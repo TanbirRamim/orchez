@@ -1,7 +1,9 @@
 import type { Store } from './store.ts';
 import type { RunEvent, Task } from './types.ts';
-import type { VerifyMethod } from './protocol.ts';
+import { parseConcerns, type NoteLevel, type VerifyMethod } from './protocol.ts';
 import { countsText, flakyTests, judgeSuite, type SuiteRecord, type SuiteVerdict } from './suite.ts';
+import type { Toolchain } from './toolchains.ts';
+import { proofState, type TestProof } from './proof.ts';
 
 /**
  * The finish: what the team checked and how, what nobody checked, and what it asks of the
@@ -26,12 +28,21 @@ export interface CheckedTask {
   coveredBy?: string;
 }
 
-/** Something to read before relying on the result. Any of them makes a finished run "Done, with notes". */
+/**
+ * Something to read before relying on the result. A blocking or worth-a-look note makes a
+ * finished run "Done, with notes"; info notes are shown folded away and leave it green.
+ */
 export interface RunNote {
-  kind: 'concern' | 'flaky' | 'new-failures' | 'untested';
+  kind: 'concern' | 'flaky' | 'new-failures' | 'untested' | 'acceptance' | 'hygiene' | 'proof';
+  level: NoteLevel;
   taskId?: string;
   by?: string;
   text: string;
+}
+
+/** The notes that make a finished run amber: blocking first, then worth a look. */
+export function amberNotes(notes: RunNote[]): RunNote[] {
+  return [...notes.filter((n) => n.level === 'blocking'), ...notes.filter((n) => n.level === 'worth-a-look')];
 }
 
 /** The project's test suite in this run: before it started, and on the final code. */
@@ -49,6 +60,18 @@ export interface SuiteSummary {
   finalTree?: string;
 }
 
+/** One acceptance criterion and the latest check's tick of it. */
+export interface AcceptanceItem {
+  id: string;
+  text: string;
+  /** met: a check saw it work; not-met: a check saw it fail; open: no check ticked it. */
+  state: 'met' | 'not-met' | 'open';
+  evidence: string;
+  /** Who ticked it, and on which task's check. */
+  by: string | null;
+  taskId: string | null;
+}
+
 export interface RunReport {
   /** At least one check ran the work or looked at the page. */
   tested: boolean;
@@ -62,6 +85,10 @@ export interface RunReport {
   notes: RunNote[];
   /** Test-suite runs, for runs in a project with a test command. */
   suite: SuiteSummary | null;
+  /** The job's acceptance criteria and how the checks ticked them. Empty when the run has none. */
+  acceptance: AcceptanceItem[];
+  /** The Python versions and checkers Orchez prepared for the team, and what it couldn't. Null when it prepared none. */
+  toolchain: Toolchain | null;
 }
 
 const STRONG = new Set<VerifyMethod>(['executed', 'rendered']);
@@ -102,19 +129,24 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
     if (v?.method && STRONG.has(v.method)) verified.push({ ...base, method: v.method });
     // Approved before 0.2.0 recorded methods, or marked done by hand: nobody said how.
     else notVerified.push({ ...base, method: e ? (v?.method ?? 'read') : 'none' });
-    for (const text of (Array.isArray(e?.data.concerns) ? (e!.data.concerns as string[]) : [])) notes.push({ kind: 'concern', taskId: t.id, by: e!.agentId ?? undefined, text });
+    // Stored as {text, level} since levels came in; older runs stored plain strings (worth a look).
+    for (const c of parseConcerns(e?.data.concerns)) notes.push({ kind: 'concern', level: c.level, taskId: t.id, by: e!.agentId ?? undefined, text: c.text });
   }
   const suite = suiteSummary(store, runId, opts.finalTree);
-  if (suite?.flaky.length) notes.push({ kind: 'flaky', text: `Tests gave different results on the same code, so they are flaky: ${listOf(suite.flaky)}.` });
+  // Flaky tests are worth a look: Orchez can't tell whether the change made them so.
+  if (suite?.flaky.length) notes.push({ kind: 'flaky', level: 'worth-a-look', text: `Tests gave different results on the same code, so they are flaky: ${listOf(suite.flaky)}.` });
   const final = suite?.final;
   if (final?.verdict.state === 'new-failures') {
     const f = final.verdict.newFailures;
-    notes.push({ kind: 'new-failures', by: final.record.by, text: `${f.length} test${f.length === 1 ? '' : 's'} failed on the final code that passed before this run: ${listOf(f)}.` });
+    // Failures that are all in tests Orchez saw flake are worth a look; any other is blocking.
+    const flaky = new Set(suite!.flaky);
+    notes.push({ kind: 'new-failures', level: f.every((x) => flaky.has(x)) ? 'worth-a-look' : 'blocking', by: final.record.by, text: `${f.length} test${f.length === 1 ? '' : 's'} failed on the final code that passed before this run: ${listOf(f)}.` });
   } else if (final?.verdict.state === 'unknown' && final.record.outcome !== 'passed') {
     // Failing, or not finishing, with nothing to compare against: never quietly green.
     const r = final.record;
     notes.push({
       kind: 'new-failures',
+      level: 'blocking',
       by: r.by,
       text:
         r.outcome === 'error'
@@ -125,10 +157,70 @@ export function runReport(store: Store, runId: string, opts: { finalTree?: strin
   if (suite && !final && suite.finalTree && suite.finalTree !== suite.baseline?.tree && verified.length) {
     // The checks ran something, but not the whole suite on the code the run ends with. (A run
     // that ran nothing at all is "not tested" already.)
-    notes.push({ kind: 'untested', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
+    notes.push({ kind: 'untested', level: 'worth-a-look', text: `Nobody ran \`${suite.command}\` on the final code, so Orchez can’t say its tests pass there.` });
+  }
+  // Orchez's maintainability look at the final code, when it is the code the run ended with.
+  const hygiene = store.eventsOfType(runId, 'hygiene.checked').at(-1);
+  const finalTree = opts.finalTree ?? (store.eventsOfType(runId, 'run.status').filter((e) => e.data.status === 'done' && typeof e.data.tree === 'string').at(-1)?.data.tree as string | undefined);
+  if (hygiene && Array.isArray(hygiene.data.findings) && (!finalTree || hygiene.data.tree === finalTree)) {
+    // A binary file may be the work (an image the job asked for), so it is only for information
+    // here; the review was already asked about it. A tool's cache never is.
+    for (const f of hygiene.data.findings as { kind?: string; text: string }[]) notes.push({ kind: 'hygiene', level: f.kind === 'binary-file' ? 'info' : 'worth-a-look', text: f.text });
+    // Imports Orchez couldn't look at are about this computer's Python, not the work: for information.
+    const unread = Array.isArray(hygiene.data.importsUnread) ? (hygiene.data.importsUnread as string[]) : [];
+    // Nothing could be looked at (git failed, or the look failed part way): one note for all of it.
+    if (hygiene.data.strayChecked === false && hygiene.data.patternsChecked === false && hygiene.data.importsChecked !== true) {
+      notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t run its second look at the final code, so unused or doubled imports, files still on a pattern the change removed, and new caches or binary files went unchecked.' });
+    } else {
+      if (hygiene.data.importsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t check Python imports in the final code (Python 3.8 or newer is missing here, or it failed).' });
+      else if (unread.length) notes.push({ kind: 'hygiene', level: 'info', text: `Orchez couldn’t read the imports in ${unread.length} Python file${unread.length === 1 ? '' : 's'} of the final code (${listOf(unread)}).` });
+      if (hygiene.data.strayChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t tell whether the final code adds binary files (git’s list of them failed).' });
+      if (hygiene.data.patternsChecked === false) notes.push({ kind: 'hygiene', level: 'info', text: 'Orchez couldn’t look for files in the final code still on a pattern the change removed (git failed, or its output was too large).' });
+    }
+  }
+  // New tests that pass on the starting code too can't tell the change from no change.
+  const proofs = new Map(store.eventsOfType(runId, 'tests.proof').map((e) => [e.taskId, e.data as unknown as TestProof]));
+  for (const [taskId, p] of proofs) {
+    if (proofState(p) !== 'unproven' || !tasks.some((t) => t.id === taskId && t.status === 'done')) continue;
+    // A test that can't fail is never folded away.
+    notes.push({ kind: 'proof', level: 'worth-a-look', ...(taskId ? { taskId } : {}), text: `None of the new or changed tests (${p.files.join(', ')}) fail on the starting code, so none of them shows the change is needed.` });
+  }
+  const acceptance = acceptanceOf(store, runId, events);
+  for (const a of acceptance) {
+    if (a.state === 'met') continue;
+    notes.push(
+      a.state === 'not-met'
+        ? { kind: 'acceptance', level: 'blocking', ...(a.taskId ? { taskId: a.taskId } : {}), ...(a.by ? { by: a.by } : {}), text: `${a.id} is not met: ${a.text}${a.evidence ? ` (${a.evidence})` : ''}` }
+        : { kind: 'acceptance', level: 'worth-a-look', text: `No check confirmed ${a.id}: ${a.text}` },
+    );
+  }
+  // A concern filed as info that names a criterion still open or failing is about the job: it
+  // is worth a look at least.
+  const unmet = acceptance.filter((a) => a.state !== 'met').map((a) => a.id);
+  for (const n of notes) {
+    if (n.kind === 'concern' && n.level === 'info' && unmet.some((id) => new RegExp(`\\b${id}\\b`).test(n.text))) n.level = 'worth-a-look';
   }
   const requests = openQuestions(tasks);
-  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite };
+  return { tested: verified.length > 0, verified, notVerified, requests, notes, suite, acceptance, toolchain: toolchainOf(store, runId) };
+}
+
+/** Each criterion with the latest tick a review or check gave it. */
+export function acceptanceOf(store: Store, runId: string, turnEnds: RunEvent[] = store.eventsOfType(runId, 'turn.end')): AcceptanceItem[] {
+  const criteria = store.getRun(runId)?.acceptance ?? [];
+  if (!criteria.length) return [];
+  const latest = new Map<string, { met: boolean; evidence: string; by: string | null; taskId: string | null }>();
+  for (const e of turnEnds) {
+    const ticks = e.data.acceptance;
+    if (!Array.isArray(ticks)) continue;
+    for (const t of ticks as { id?: unknown; met?: unknown; evidence?: unknown }[]) {
+      if (typeof t?.id !== 'string') continue;
+      latest.set(t.id, { met: t.met === true, evidence: typeof t.evidence === 'string' ? t.evidence : '', by: e.agentId, taskId: e.taskId });
+    }
+  }
+  return criteria.map((c) => {
+    const t = latest.get(c.id);
+    return { id: c.id, text: c.text, state: !t ? 'open' : t.met ? 'met' : 'not-met', evidence: t?.evidence ?? '', by: t?.by ?? null, taskId: t?.taskId ?? null };
+  });
 }
 
 const listOf = (items: string[], max = 5) => (items.length <= max ? items.join(', ') : `${items.slice(0, max).join(', ')} and ${items.length - max} more`);
@@ -141,6 +233,11 @@ function coveredChecks(store: Store, runId: string): Map<string, { taskId: strin
     else if (e.taskId && e.data.by === 'user') out.delete(e.taskId);
   }
   return out;
+}
+
+/** What Orchez prepared for the run's agents (the latest `toolchain.ready`), or null. */
+export function toolchainOf(store: Store, runId: string): Toolchain | null {
+  return (store.eventsOfType(runId, 'toolchain.ready').at(-1)?.data as unknown as Toolchain | undefined) ?? null;
 }
 
 export function suiteRecords(store: Store, runId: string): SuiteRecord[] {
@@ -186,8 +283,13 @@ export function openQuestions(tasks: Task[]): RunReport['requests'] {
 /** The status note of a finished run. */
 export function doneNote(report: Pick<RunReport, 'tested' | 'notVerified'> & Partial<Pick<RunReport, 'notes'>>): string {
   if (!report.tested) return 'Every task is done, but nobody ran the work or opened the page. Try it yourself before you rely on it.';
-  const n = report.notes?.length ?? 0;
-  if (n) return `Every task is done and the checks ran the work, with ${n} note${n === 1 ? '' : 's'} to read before you rely on it.`;
-  if (report.notVerified.length) return `Every task is done. Some work was run or opened; ${report.notVerified.length} task${report.notVerified.length === 1 ? ' was' : 's were'} only read.`;
-  return 'Every task is done, and the checks ran the work or opened the page.';
+  const amber = amberNotes(report.notes ?? []);
+  const info = (report.notes?.length ?? 0) - amber.length;
+  const more = info ? ` (and ${info} for information)` : '';
+  if (amber.length) {
+    const blocking = amber.filter((n) => n.level === 'blocking').length;
+    return `Every task is done and the checks ran the work, with ${amber.length} note${amber.length === 1 ? '' : 's'} to read before you rely on it${blocking ? `, ${blocking} of them blocking` : ''}${more}.`;
+  }
+  if (report.notVerified.length) return `Every task is done. Some work was run or opened; ${report.notVerified.length} task${report.notVerified.length === 1 ? ' was' : 's were'} only read${info ? `. ${info} note${info === 1 ? '' : 's'} for information` : ''}.`;
+  return `Every task is done, and the checks ran the work or opened the page${info ? `; ${info} note${info === 1 ? '' : 's'} for information` : ''}.`;
 }

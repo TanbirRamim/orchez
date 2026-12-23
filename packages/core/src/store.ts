@@ -3,6 +3,7 @@ import { dirname } from 'node:path';
 import { randomBytes } from 'node:crypto';
 import type {
   Agent,
+  Criterion,
   EventType,
   Message,
   ProjectRef,
@@ -48,7 +49,8 @@ CREATE TABLE IF NOT EXISTS runs (
   heartbeat_at INTEGER,
   tested INTEGER,
   notes INTEGER,
-  project TEXT
+  project TEXT,
+  acceptance TEXT
 );
 CREATE TABLE IF NOT EXISTS agents (
   run_id TEXT NOT NULL,
@@ -153,7 +155,18 @@ function rowToRun(r: Row): Run {
     tested: r.tested === null || r.tested === undefined ? null : num(r.tested) === 1,
     notes: r.notes === null || r.notes === undefined ? null : num(r.notes),
     project: parseProject(r.project),
+    acceptance: parseAcceptance(r.acceptance),
   };
+}
+
+function parseAcceptance(v: unknown): Criterion[] {
+  if (typeof v !== 'string' || !v) return [];
+  try {
+    const list = JSON.parse(v) as unknown;
+    return Array.isArray(list) ? list.filter((c): c is Criterion => !!c && typeof c.id === 'string' && typeof c.text === 'string') : [];
+  } catch {
+    return [];
+  }
 }
 
 function parseProject(v: unknown): ProjectRef | null {
@@ -275,6 +288,8 @@ export class Store {
     if (!cols('tasks').has('answers')) this.db.exec("ALTER TABLE tasks ADD COLUMN answers TEXT NOT NULL DEFAULT '[]'");
     // After 0.2.0: runs in the person's own project (null: a run that starts from an empty folder).
     if (!cols('runs').has('project')) this.db.exec('ALTER TABLE runs ADD COLUMN project TEXT');
+    // After 0.2.0: the job's acceptance criteria, from the planner.
+    if (!cols('runs').has('acceptance')) this.db.exec('ALTER TABLE runs ADD COLUMN acceptance TEXT');
   }
 
   close() {
@@ -338,7 +353,7 @@ export class Store {
 
   updateRun(
     id: string,
-    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested' | 'notes' | 'project'>>,
+    patch: Partial<Pick<Run, 'title' | 'status' | 'statusNote' | 'turnsUsed' | 'providerId' | 'model' | 'settings' | 'tested' | 'notes' | 'project' | 'acceptance'>>,
   ): Run {
     const cols: string[] = [];
     const vals: (string | number | null)[] = [];
@@ -356,6 +371,7 @@ export class Store {
     if (patch.tested !== undefined) set('tested', patch.tested === null ? null : patch.tested ? 1 : 0);
     if (patch.notes !== undefined) set('notes', patch.notes);
     if (patch.project !== undefined) set('project', patch.project ? JSON.stringify(patch.project) : null);
+    if (patch.acceptance !== undefined) set('acceptance', patch.acceptance.length ? JSON.stringify(patch.acceptance) : null);
     set('updated_at', Date.now());
     this.db.prepare(`UPDATE runs SET ${cols.join(', ')} WHERE id = ?`).run(...vals, id);
     return this.getRun(id)!;

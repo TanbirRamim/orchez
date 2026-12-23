@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { basename, delimiter, join } from 'node:path';
 import type { CodeAccess, Provider, ProviderActivity, ProviderAvailability, ProviderRequest, ProviderResult, ProviderSetup } from './types.ts';
 import { ProviderError } from './types.ts';
 import { runProcess, shorten, which } from './util.ts';
@@ -70,6 +70,8 @@ export class ClaudeCliProvider implements Provider {
   id = 'claude-cli';
   label = 'Claude Code (your subscription)';
   kind = 'agentic' as const;
+  readonly takesPath = true;
+  readonly readsForPlanning = true;
   billing = 'subscription-cli' as const;
   defaultModel: string | null = null; // whatever the user's Claude Code defaults to
 
@@ -79,6 +81,11 @@ export class ClaudeCliProvider implements Provider {
     private timeoutMs = 20 * 60_000,
     /** Whether Claude Code's sandbox can run on this machine. Tests replace it. */
     private sandboxAvailable: () => boolean = claudeSandboxAvailable,
+    /**
+     * How long Claude Code may stay alive after its final answer. Past that, only what it left
+     * running (a hung background test run) keeps it alive, so the turn ends and those are stopped.
+     */
+    private lingerMs = 5_000,
   ) {}
 
   codeAccess({ allowShell, sandbox }: { allowShell: boolean; sandbox: boolean }): CodeAccess {
@@ -123,6 +130,9 @@ export class ClaudeCliProvider implements Provider {
     ];
     if (req.textOnly) {
       args.push('--tools', '', '--max-turns', '2');
+    } else if (req.readOnly) {
+      // Reading only: no Write or Edit, no Bash, and no permission to accept edits.
+      args.push('--restricted', '--tools', 'Read,Glob,Grep', '--max-turns', String(req.maxSteps ?? 20));
     } else {
       const sandboxed = this.sandboxed(req);
       const tools = ['Read', 'Write', 'Edit', 'Glob', 'Grep'];
@@ -148,9 +158,14 @@ export class ClaudeCliProvider implements Provider {
     const byId = new Map<string, ToolStep>();
     let result: Record<string, unknown> | null = null;
     let apiKeyWarning = false;
+    // Claude Code stays alive after its answer while commands it started in the background run.
+    // Once the answer with the report is out, the turn's work is done: it ends instead of waiting.
+    const end = new AbortController();
+    let lingerTimer: NodeJS.Timeout | undefined;
     const emit = (a: ProviderActivity) => req.onActivity?.(a);
 
     const env = subscriptionEnv();
+    if (req.path?.length && !req.textOnly) env.PATH = [...req.path, env.PATH ?? ''].filter(Boolean).join(delimiter);
 
     // A folder only this user can read (mkdtemp makes it 0700), removed after the turn.
     const dir = makeTempDir('orchez-card-');
@@ -173,6 +188,12 @@ export class ClaudeCliProvider implements Provider {
           ev = JSON.parse(line);
         } catch {
           return;
+        }
+        // Anything after the answer but another answer means Claude Code went on (a background
+        // command finished and it started a new turn): let that turn finish too.
+        if (ev.type !== 'result' && lingerTimer) {
+          clearTimeout(lingerTimer);
+          lingerTimer = undefined;
         }
         if (ev.type === 'system' && ev.subtype === 'init') {
           const src = ev.apiKeySource as string | undefined;
@@ -212,19 +233,33 @@ export class ClaudeCliProvider implements Provider {
           }
         } else if (ev.type === 'result') {
           result = ev;
+          if (lingerTimer) clearTimeout(lingerTimer);
+          lingerTimer = undefined;
+          if (!ev.is_error && typeof ev.result === 'string' && ev.result.includes('<report>')) {
+            lingerTimer = setTimeout(() => {
+              emit({ kind: 'status', summary: 'Claude Code answered; Orchez stopped the commands it left running' });
+              end.abort();
+            }, this.lingerMs);
+          }
         }
       },
+      end: end.signal,
     })
       .catch((err: Error) => {
         throw new ProviderError(`Could not start Claude Code: ${err.message}`, this.id);
       })
-      .finally(() => rmSync(dir, { recursive: true, force: true }));
+      .finally(() => {
+        if (lingerTimer) clearTimeout(lingerTimer);
+        rmSync(dir, { recursive: true, force: true });
+      });
 
-    if (proc.aborted && !req.signal?.aborted) {
-      throw new ProviderError(`Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped.`, this.id, true);
-    }
-    if (proc.aborted) throw new ProviderError('Stopped', this.id);
+    if (proc.aborted && req.signal?.aborted) throw new ProviderError('Stopped', this.id);
     const res = result as Record<string, unknown> | null;
+    if (proc.aborted) {
+      // Out of time. An answer it already gave is the turn's work: keep it rather than lose it.
+      if (!res || res.is_error) throw new ProviderError(`Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s and was stopped.`, this.id, true);
+      emit({ kind: 'status', summary: `Claude Code did not finish within ${Math.round(this.timeoutMs / 1000)}s; Orchez kept the answer it had given` });
+    }
     if (!res) {
       const why = proc.stderr.trim() || proc.stdout.trim().slice(-500) || `exit code ${proc.code}`;
       if (this.sandboxed(req) && /sandbox/i.test(why)) {
@@ -242,7 +277,9 @@ export class ClaudeCliProvider implements Provider {
       throw new ProviderError(`Claude Code reported an error: ${shorten(String(msg), 400)}`, this.id, /limit|overloaded|rate/i.test(String(msg)));
     }
     if (subtype === 'error_max_turns') emit({ kind: 'status', summary: 'Hit the step limit for this turn' });
-    const text = typeof res.result === 'string' && res.result.includes('<report>') ? res.result : texts.join('\n\n');
+    const final = typeof res.result === 'string' ? res.result : '';
+    // A planner that read code narrated along the way: its answer is the final reply, not the narration.
+    const text = final.includes('<report>') || (req.readOnly && !req.textOnly && final.trim()) ? final : texts.join('\n\n') || final;
     return {
       text,
       commandsRun: commands,
