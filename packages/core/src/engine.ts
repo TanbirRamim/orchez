@@ -8,7 +8,7 @@ import { Store, newRunId } from './store.ts';
 import { Workspace, dirtyMainNote } from './git.ts';
 import { planTeam, planUsageOf } from './planner.ts';
 import { cutAtWord, renameSelfInPrompt, renderPrompt, slugify, toCardFile, updateTeammateInPrompt } from './prompt.ts';
-import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, type Lock } from './lease.ts';
+import { FileLock, LEASE_STALE_MS, isRecordedProcess, killGroupSync, leaseOwnerIsDead, recordedProcess, type Lock } from './lease.ts';
 import { pickWork, stallReason } from './scheduler.ts';
 import { runTurn } from './turn.ts';
 import { scrubSecrets } from './providers/api/common.ts';
@@ -364,7 +364,9 @@ export class Engine {
     // is that Orchez's to stop; it runs in a folder of its own.
     for (const p of this.store.processes(runId)) {
       if (p.agentId !== BASELINE_PROCESS || p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
-      if (isRecordedProcess(p)) killGroupSync(p.pid);
+      const state = recordedProcess(p);
+      if (state === 'ours') killGroupSync(p);
+      else if (state === 'unknown') this.warnUnknownProcess(runId, p, 'Orchez’s test run');
       this.store.clearProcess(runId, p.agentId, p.pid);
     }
     const ac = new AbortController();
@@ -918,7 +920,7 @@ export class Engine {
     const held = run.owner && run.heartbeatAt && Date.now() - run.heartbeatAt < LEASE_STALE_MS && !leaseOwnerIsDead(run.owner);
     if (this.loops.has(runId) || held) throw new Error('Stop the run before deleting it: agents are still finishing their last step.');
     this.stopBaseline(runId);
-    for (const p of this.store.processes(runId)) if (isRecordedProcess(p)) killGroupSync(p.pid);
+    for (const p of this.store.processes(runId)) if (isRecordedProcess(p)) killGroupSync(p);
     // Only ever delete the folder Orchez made for this run.
     const expected = resolve(this.home, 'runs', runId);
     const folderRemoved = resolve(run.workspace) === expected && existsSync(expected);
@@ -974,9 +976,21 @@ export class Engine {
     for (const p of this.store.processes(runId)) {
       if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
       if (p.owner === this.ownerId || !leaseOwnerIsDead(p.owner)) continue;
-      if (isRecordedProcess(p) && !killGroupSync(p.pid)) continue; // try again at the next sweep
+      const state = recordedProcess(p);
+      if (state === 'ours' && !killGroupSync(p)) continue; // try again at the next sweep
+      if (state === 'unknown') this.warnUnknownProcess(runId, p, this.processName(runId, p));
       this.store.clearProcess(runId, p.agentId, p.pid);
     }
+  }
+
+  private processName(runId: string, p: { agentId: string }): string {
+    return p.agentId.startsWith('orchez:') ? 'Orchez’s test run' : `${this.store.getAgent(runId, p.agentId)?.name ?? p.agentId}'s agent process`;
+  }
+
+  /** Something runs under a recorded pid, but Orchez can't tell whether it is that process: left alone, and said so. */
+  private warnUnknownProcess(runId: string, p: { pid: number; agentId: string }, what: string) {
+    const message = `Couldn’t tell whether ${what} from before (pid ${p.pid}) is still running, so it was left alone. If it is, stop it yourself.`;
+    this.emit(runId, 'run.warning', { message }, p.agentId.startsWith('orchez:') ? {} : { agentId: p.agentId });
   }
 
   /**
@@ -988,10 +1002,12 @@ export class Engine {
     for (const p of this.store.processes(runId)) {
       // Our own baseline, still running from before the run started: not a leftover.
       if (p.agentId === BASELINE_PROCESS && this.baselines.has(runId)) continue;
-      if (isRecordedProcess(p)) {
+      const state = recordedProcess(p);
+      if (state === 'unknown') this.warnUnknownProcess(runId, p, this.processName(runId, p));
+      if (state === 'ours') {
         const ours = p.agentId.startsWith('orchez:');
-        const what = ours ? 'Orchez’s test run' : `${this.store.getAgent(runId, p.agentId)?.name ?? p.agentId}'s agent process`;
-        if (!killGroupSync(p.pid)) {
+        const what = this.processName(runId, p);
+        if (!killGroupSync(p)) {
           throw new Error(`${what} from before (pid ${p.pid}) could not be stopped. Stop it, then resume.`);
         }
         this.emit(runId, 'run.warning', { message: `Stopped ${what} left over from before (pid ${p.pid}).` }, ours ? {} : { agentId: p.agentId });

@@ -151,11 +151,29 @@ export function parseProcStat(stat: string, bootSeconds: number, ticksPerSecond 
   return bootSeconds * 1000 + Math.round((ticks / ticksPerSecond) * 1000);
 }
 
-/** True if `pid` is running and is the process we recorded (not a later process that reused the pid). */
-export function isRecordedProcess(rec: { pid: number; host: string; startedAt: number }): boolean {
-  if (rec.host !== hostname()) return false;
+/** A process Orchez recorded: its pid, this computer's name and when it started (ms). */
+export interface RecordedProcess {
+  pid: number;
+  host: string;
+  startedAt: number;
+}
+
+/**
+ * Is a recorded process still running? `ours`: yes, the same process. `other`: it has ended, or
+ * its pid now belongs to a later process (Windows reuses pids within moments), or it ran on
+ * another computer. `unknown`: something runs under that pid here, but its start time can't be
+ * read, so it can't be told apart from a later process. Only `ours` may ever be stopped.
+ */
+export function recordedProcess(rec: RecordedProcess): 'ours' | 'other' | 'unknown' {
+  if (rec.host !== hostname()) return 'other';
   const started = processStartedAt(rec.pid);
-  return started !== null && Math.abs(started - rec.startedAt) < 5_000;
+  if (started !== null) return Math.abs(started - rec.startedAt) < 5_000 ? 'ours' : 'other';
+  return pidAlive(rec.pid) ? 'unknown' : 'other';
+}
+
+/** True if `pid` is running and is the process we recorded (not a later process that reused the pid). */
+export function isRecordedProcess(rec: RecordedProcess): boolean {
+  return recordedProcess(rec) === 'ours';
 }
 
 function groupAlive(pgid: number): boolean {
@@ -176,14 +194,25 @@ export function signalGroup(pid: number, signal: NodeJS.Signals) {
   killTree(pid, signal);
 }
 
-/** SIGTERM a process group, wait up to `graceMs`, then SIGKILL it. Blocks; used only during recovery. */
-export function killGroupSync(pid: number, graceMs = 2000): boolean {
+/**
+ * SIGTERM the process group of a recorded process, wait up to `graceMs`, then SIGKILL it.
+ * Blocks; used only during recovery. The caller checks first that the process is still the
+ * one recorded (`isRecordedProcess`). True once it has ended (or its pid has gone to a later
+ * process); false if it is still running, or if Orchez can't tell.
+ */
+export function killGroupSync(rec: RecordedProcess, graceMs = 2000): boolean {
+  const { pid } = rec;
   signalGroup(pid, 'SIGTERM');
   const wait = new Int32Array(new SharedArrayBuffer(4));
   const end = Date.now() + graceMs;
   while (Date.now() < end && (groupAlive(pid) || pidAlive(pid))) Atomics.wait(wait, 0, 0, 50);
-  if (groupAlive(pid) || pidAlive(pid)) signalGroup(pid, 'SIGKILL');
-  const hard = Date.now() + 1000;
-  while (Date.now() < hard && pidAlive(pid)) Atomics.wait(wait, 0, 0, 20);
-  return !pidAlive(pid);
+  // The pid may belong to a later process by now (on Windows within moments), so it is signalled
+  // again only if it is still the one recorded. A group that is still alive is safe to signal:
+  // a pid that leads a living group is never given to a new process.
+  if (groupAlive(pid) || (pidAlive(pid) && recordedProcess(rec) === 'ours')) {
+    signalGroup(pid, 'SIGKILL');
+    const hard = Date.now() + 1000;
+    while (Date.now() < hard && pidAlive(pid)) Atomics.wait(wait, 0, 0, 20);
+  }
+  return !pidAlive(pid) || recordedProcess(rec) === 'other';
 }
