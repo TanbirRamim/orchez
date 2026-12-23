@@ -531,10 +531,19 @@ test('Chrome that is missing, crashes or never starts: a clear error, and nothin
     const pid = Number(readFileSync(join(dir, 'slow.pid'), 'utf8'));
     assert.throws(() => process.kill(pid, 0), 'the stuck Chrome was stopped');
     // Stopping the turn while Chrome is still starting doesn't wait out the start allowance.
+    // Stop once the fake Chrome has really started: on a slow machine a fixed 400 ms could pass
+    // before checkPage had launched it, and then nothing was starting when the turn stopped.
     const ac = new AbortController();
-    setTimeout(() => ac.abort(), 400);
+    const starting = () => {
+      try {
+        return readFileSync(join(dir, 'slow.profiles'), 'utf8').trim().split('\n').length >= 2;
+      } catch {
+        return false;
+      }
+    };
+    const poll = setInterval(() => starting() && ac.abort(), 20);
     const t0 = Date.now();
-    await assert.rejects(checkPage(site, 'index.html', { bin: join(dir, 'slow'), signal: ac.signal }), /^Error: Stopped$/);
+    await assert.rejects(checkPage(site, 'index.html', { bin: join(dir, 'slow'), signal: ac.signal }), /^Error: Stopped$/).finally(() => clearInterval(poll));
     assert.ok(Date.now() - t0 < 5000, 'stopped promptly');
     const pid2 = Number(readFileSync(join(dir, 'slow.pid'), 'utf8'));
     assert.throws(() => process.kill(pid2, 0), 'the starting Chrome was stopped');
