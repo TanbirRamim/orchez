@@ -614,6 +614,8 @@ test('Orchez’s test processes are recorded while they run, so a restarted Orch
       t.store.updateRun(run.id, { status: 'running' });
       t.engine.recover();
       await t.engine.waitForLoop(run.id);
+      // taskkill /F returns before Windows has finished ending the process, so allow it a moment.
+      for (const end = Date.now() + 5000; alive() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
       assert.equal(alive(), false);
     } finally {
       if (alive()) process.kill(orphan, 'SIGKILL');
