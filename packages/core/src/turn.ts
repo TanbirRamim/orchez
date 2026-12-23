@@ -391,6 +391,7 @@ export async function runTurn(ctx: TurnContext, runId: string, pick: WorkPick, s
       });
     } finally {
       if (pid !== null) store.clearProcess(runId, agent.id, pid);
+      pid = null;
       // The screenshots were for this turn only.
       rmSync(join(wt, TURN_FOLDER), { recursive: true, force: true });
     }

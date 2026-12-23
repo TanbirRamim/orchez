@@ -908,6 +908,8 @@ export async function tryPage(dir: string, entry: string, steps: Step[], opts: T
     if (opts.signal?.aborted || session.ended() === 'Stopped') throw new Error('Stopped');
     const ended = session.ended();
     if (current && !tried.includes(current)) tried.push(current);
+    // The step in hand didn't finish, even if it passed and only its screenshot failed.
+    if (current) current.ok = false;
     if (err instanceof ChromeSlow) {
       current!.error = err.message;
       return result('error', err.message, session);

@@ -138,12 +138,14 @@ function pipeTransport(toChrome: Writable, fromChrome: Readable): CdpTransport {
   };
 }
 
+/** The last call id on each connection: the views sharing one never reuse an id. */
+const lastId = new WeakMap<CdpTransport, number>();
+
 /**
  * One DevTools session on one page. Over a pipe several share the browser's one connection (the
  * page's session and the browser's own view), so a reply is matched on its id and its session.
  */
 export class CdpPage {
-  private id = 0;
   private waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void; session: string | null }>();
   private listeners = new Map<string, Listener[]>();
   private closed = false;
@@ -163,8 +165,10 @@ export class CdpPage {
       const from = msg.sessionId ?? null;
       if (msg.id) {
         const w = this.waiting.get(msg.id);
-        // Another view's reply with the same id: not this one's.
-        if (!w || w.session !== from) return;
+        // Ids are unique on the connection, but a reply from another session isn't this call's.
+        // Chrome refuses a call to a session that is gone with an error that names no session:
+        // that one is this call's, or it would wait until its time is up.
+        if (!w || (w.session !== from && !(msg.error && msg.sessionId === undefined))) return;
         this.waiting.delete(msg.id);
         if (msg.error) w.rej(new Error(msg.error.message));
         else w.res(msg.result);
@@ -224,7 +228,8 @@ export class CdpPage {
 
   send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.closed) return Promise.reject(new Error('Chrome closed the connection'));
-    const id = ++this.id;
+    const id = (lastId.get(this.conn) ?? 0) + 1;
+    lastId.set(this.conn, id);
     const session = this.session;
     this.conn.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
     return new Promise((res, rej) => this.waiting.set(id, { res, rej, session }));
@@ -366,7 +371,7 @@ export async function launchChrome(
     const port = devPort;
     const browser = async (): Promise<CdpPage> => {
       if (pipe) return page.browserView();
-      const url = await fetch(`http://127.0.0.1:${port}/json/version`)
+      const url = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5000) })
         .then((r) => r.json() as Promise<{ webSocketDebuggerUrl?: string }>)
         .then((v) => v.webSocketDebuggerUrl ?? null)
         .catch(() => null);

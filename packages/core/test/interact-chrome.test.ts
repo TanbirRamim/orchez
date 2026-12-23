@@ -112,6 +112,23 @@ test('a broken grid whose keys do nothing FAILS at the step that shows it, with 
   }
 });
 
+test('a step whose screenshot can’t be saved is not counted as passed', { skip }, async () => {
+  const p = page('counter');
+  try {
+    // A file already at the step's screenshot name: screenshots are new files only.
+    mkdirSync(p.shots, { recursive: true });
+    writeFileSync(join(p.shots, '1.jpg'), 'taken');
+    const t = await tryPage(p.site, 'index.html', steps([{ click: '#add' }, { click: '#add' }]), { bin: chrome!, shotsDir: p.shots });
+    assert.equal(t.outcome, 'error', JSON.stringify(t));
+    assert.equal(t.steps[0].ok, true);
+    assert.equal(t.steps[1].ok, false);
+    assert.ok(t.steps[1].error);
+    assert.equal(t.steps.length, 2);
+  } finally {
+    p.done();
+  }
+});
+
 test('an element that is not on the page fails the step; a selector the browser can’t read is the checker’s mistake', { skip }, async () => {
   const p = page('counter');
   try {
