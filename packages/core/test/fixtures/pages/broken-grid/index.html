@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Grid</title>
+<style>
+  #grid { display: grid; grid-template-columns: repeat(3, 60px); gap: 4px; }
+  .cell { width: 60px; height: 60px; border: 1px solid #999; display: grid; place-items: center; font: 24px sans-serif; }
+  .cell.cursor { outline: 3px solid #2563eb; }
+</style></head>
+<body>
+  <h1>Keyboard grid</h1>
+  <p id="status">Use the arrow keys, then Enter to mark.</p>
+  <div id="grid" role="grid"></div>
+  <script>
+    const grid = document.getElementById('grid');
+    const cells = [];
+    let at = 0;
+    for (let i = 0; i < 9; i++) {
+      const c = document.createElement('div');
+      c.className = 'cell';
+      c.id = 'cell-' + i;
+      c.setAttribute('role', 'gridcell');
+      c.tabIndex = -1;
+      grid.append(c);
+      cells.push(c);
+    }
+    const draw = () => cells.forEach((c, i) => { c.classList.toggle('cursor', i === at); c.setAttribute('aria-selected', String(i === at)); });
+    draw();
+    document.addEventListener('keydown', (e) => {
+      const moves = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 3, ArrowUp: -3 };
+      if (e.code in moves && e.key === 'Arrow') {
+        const next = at + moves[e.key];
+        if (next >= 0 && next < 9) at = next;
+        draw();
+        cells[at].focus();
+        e.preventDefault();
+      } else if (e.key === 'Enter') {
+        cells[at].textContent = 'X';
+        document.getElementById('status').textContent = 'Marked cell ' + at;
+      }
+    });
+  </script>
+</body>
+</html>

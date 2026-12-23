@@ -291,7 +291,7 @@ class Scripted implements Provider {
       };
     }
     if (/## Your turn: T2/.test(req.prompt)) {
-      return { text: '<report>{"status":"done","summary":"All good.","verified":{"method":"executed","how":"Ran the tests, all pass."},"messages":[{"to":"user","body":"Please try it on your phone."}]}</report>' };
+      return { text: '<report>{"status":"done","summary":"All good.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"Ran the tests, all pass."},"messages":[{"to":"user","body":"Please try it on your phone."}]}</report>' };
     }
     return {
       text: '<file path="index.html">\n<!doctype html><title>Hi</title><h1>Hello</h1><script>console.error("boom")</script>\n</file>\n<report>{"status":"done","summary":"Built it."}</report>',

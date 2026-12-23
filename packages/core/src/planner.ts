@@ -87,7 +87,7 @@ Guidelines:
 - Each agent has a clear, non-overlapping area. Split by what they produce (e.g. engine, interface, content), not by vague skills.
 - Size the tasks to the job. A single file, page or short document is one task plus the final check; don't split it into sections. A bigger job gets one task per part that takes a focused session (a page, a module with its tests), up to 6.
 - Every task has exactly one assignee. Nobody reviews their own tasks.
-- Name a reviewer only where a second look adds something: code that must work, facts or numbers that must be right, text a reader will rely on. Leave "reviewer" null for small, low-risk tasks; the final check still looks at everything.
+- Name a reviewer only where a second look adds something: code that must work, facts or numbers that must be right, text a reader will rely on. Leave "reviewer" null for small, low-risk tasks (a short note, a readme): the final check covers every task without a reviewer, and can send it back if it is wrong.
 - Do NOT create separate "review X" or "fix X" tasks. Reviewing and fixing happen automatically: when a task names a reviewer, the coordinator sends finished work to them and routes their requested changes back to the author.
 - Agents work at the same time. Add "dependsOn" only when a task really needs another task's result; tasks that can be done side by side must not wait for each other.
 - End with one final task that checks the whole result against the job ("check": true). Give it to the agent who reviewed the work, not to the one who built most of it (with a one-agent team, that agent does it).
@@ -233,6 +233,13 @@ export function normalizePlan(raw: unknown, goal: string): { plan: TeamPlan; war
       last.assignee = best;
       if (own) last.reviewer = null;
     }
+  }
+  // The final check checks the whole result, so it waits for all the work, reviewed or not: it
+  // never tries a page whose build is still in review. Its check covers the work nobody
+  // reviewed (report.ts), and it can send any of it back if it is wrong (turn.ts).
+  if (last?.check && tasks.length > 1) {
+    const work = tasks.flatMap((t, i) => (t !== last && !t.check ? [i + 1] : []));
+    last.dependsOn = [...new Set([...(last.dependsOn ?? []), ...work])].sort((a, b) => a - b);
   }
   if (!tasks.length) {
     tasks.push({ title: 'Do the job', description: goal, assignee: agents[0].id, reviewer: agents[1]?.id ?? null });

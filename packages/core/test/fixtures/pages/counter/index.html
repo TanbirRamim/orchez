@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Counter</title></head>
+<body>
+  <h1>Counter</h1>
+  <p id="count">Count: 0</p>
+  <button id="add" type="button">Add one</button>
+  <label for="name">Name</label> <input id="name">
+  <p id="hello"></p>
+  <script>
+    let n = 0;
+    document.getElementById('add').addEventListener('click', () => {
+      n += 1;
+      document.getElementById('count').textContent = 'Count: ' + n;
+    });
+    document.getElementById('name').addEventListener('input', (e) => {
+      document.getElementById('hello').textContent = e.target.value ? 'Hello, ' + e.target.value + '!' : '';
+    });
+  </script>
+</body>
+</html>

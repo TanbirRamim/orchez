@@ -7,7 +7,7 @@
 import { test, before, after, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer, type Server } from 'node:http';
@@ -1382,4 +1382,108 @@ test('a run whose check passed with a reservation is amber "Done, with notes", a
   } finally {
     rmSync(proj, { recursive: true, force: true });
   }
+});
+
+test('the Result screen shows the steps Orchez tried on the page, pass or fail, with their screenshots', { skip }, async () => {
+  const store = daemon.engine.store;
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  assert.equal(store.getRun(run.id)!.status, 'done');
+  const [t1, t2] = store.getTasks(run.id);
+  const ws = store.getRun(run.id)!.workspace;
+  // Real JPEG screenshots, as Orchez writes them.
+  const { data } = await page.send('Page.captureScreenshot', { format: 'jpeg', quality: 40 });
+  for (const id of ['t1-pass', 't2-fail']) {
+    mkdirSync(join(ws, 'checks', id), { recursive: true });
+    for (const n of [0, 1, 2]) writeFileSync(join(ws, 'checks', id, `${n}.jpg`), Buffer.from(data, 'base64'));
+  }
+  const step = (n: number, label: string, ok: boolean, error?: string) => ({ n, label, ok, shot: `${n}.jpg`, ...(error ? { error } : {}) });
+  // T1: the review that approved it had passing steps.
+  store.addEvent(
+    run.id,
+    'turn.end',
+    {
+      kind: 'review',
+      status: 'done',
+      verdict: 'approve',
+      summary: 'Works.',
+      verified: { method: 'interacted', how: 'Arrow keys move the cursor.', stated: true },
+      interaction: { id: 't1-pass', entry: 'index.html', outcome: 'passed', error: null, skipped: 0, steps: [step(0, 'Open index.html', true), step(1, 'Press ArrowRight 2 times', true), step(2, 'Expect #cell-2 to be focused', true)] },
+    },
+    { agentId: t1.reviewer ?? t2.assignee, taskId: t1.id },
+  );
+  // T2: an earlier try failed (it went back), then it was done with a read-only check.
+  store.addEvent(
+    run.id,
+    'turn.end',
+    {
+      kind: 'fix',
+      status: 'done',
+      verdict: null,
+      summary: 'Checked.',
+      interaction: { id: 't2-fail', entry: 'index.html', outcome: 'failed', error: null, skipped: 1, steps: [step(0, 'Open index.html', true), step(1, 'Press Enter', true), step(2, 'Expect #cell-0 to show "X"', false, '#cell-0 shows ""')] },
+    },
+    { agentId: t2.assignee, taskId: t2.id },
+  );
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`!!document.querySelector('.checks')`, 'the finish card');
+  await page.eval(`document.querySelector('.checks-details').open = true`);
+  await page.until(`document.querySelectorAll('.try').length === 2`, 'two tries');
+  const tries = await page.eval<{ head: string; rows: { cls: string; text: string; img: string | null }[] }[]>(`[...document.querySelectorAll('.try')].map((t) => ({
+    head: t.querySelector('.try-head').textContent.trim(),
+    rows: [...t.querySelectorAll('.try-steps li:not(.try-skipped)')].map((li) => ({ cls: li.className, text: li.querySelector('.try-label').textContent.trim(), img: li.querySelector('img')?.getAttribute('src') ?? null })),
+  }))`);
+  assert.match(tries[0].head, /Tried the page: 2 steps passed/);
+  // short tries and failed ones are open; a long passing try would fold
+  assert.deepEqual(await page.eval(`[...document.querySelectorAll('.try')].map((t) => t.open)`), [true, true]);
+  assert.deepEqual(tries[0].rows.map((r) => [r.cls, r.text]), [
+    ['ok', 'Open index.html'],
+    ['ok', 'Press ArrowRight 2 times'],
+    ['ok', 'Expect #cell-2 to be focused'],
+  ]);
+  assert.equal(tries[0].rows[2].img, `/api/runs/${run.id}/checks/t1-pass/2.jpg`);
+  assert.match(tries[1].head, /Step 2 of 3 failed/);
+  assert.deepEqual(tries[1].rows.map((r) => r.cls), ['ok', 'ok', 'fail']);
+  assert.match(await page.eval<string>(`document.querySelectorAll('.try')[1].querySelector('.try-steps li.fail .try-error').textContent`), /#cell-0 shows ""/);
+  // the method reads the way a person would say it, and the screenshots load
+  assert.ok((await page.eval<string>(`document.querySelector('.check-list .check-how').textContent`)).startsWith('Tried the page'));
+  await page.until(`[...document.querySelectorAll('.try img')].every((i) => i.complete && i.naturalWidth > 0)`, 'the screenshots to load');
+  // the screenshot opens full size in a new tab, not inside the app
+  assert.equal(await page.eval(`document.querySelector('.try-steps a').target`), '_blank');
+  await page.shot('result-tries');
+});
+
+test('the Result screen shows a remark written beside an approval, apart from what the team asks', { skip }, async () => {
+  const store = daemon.engine.store;
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  const task = store.getTasks(run.id)[0];
+  const by = store.getAgents(run.id)[0];
+  store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'Looked.', remark: 'The footer is tight on narrow screens.' }, { agentId: by.id, taskId: task.id });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`!!document.querySelector('.remarks-group')`, 'the remarks');
+  const remark = await page.eval<{ title: string; who: string; task: string; text: string }>(`(() => { const g = document.querySelector('.remarks-group'); return { title: g.querySelector('.checks-title').textContent, who: g.querySelector('.asks-who').textContent, task: g.querySelector('.asks-task').textContent, text: g.querySelector('p').textContent }; })()`);
+  assert.deepEqual(remark, { title: 'Remarks', who: by.name, task: task.id, text: 'The footer is tight on narrow screens.' });
+});
+
+test('the Result screen says when the final check covered a task nobody reviewed', { skip }, async () => {
+  const store = daemon.engine.store;
+  const run = await draftRun('mock', 2);
+  await daemon.engine.start(run.id);
+  assert.equal(store.getRun(run.id)!.status, 'done');
+  const check = store.getTasks(run.id).find((t) => t.kind === 'check')!;
+  // A how-to-play note with no reviewer, written before the final check ran again.
+  const note = store.addTask({ runId: run.id, title: 'Write how to play', description: '', assignee: check.assignee, createdBy: 'planner' });
+  store.addEvent(run.id, 'turn.end', { kind: 'work', status: 'done', summary: 'Wrote it.' }, { agentId: check.assignee, taskId: note.id });
+  store.updateTask(run.id, note.id, { status: 'done' });
+  store.updateTask(run.id, check.id, { dependsOn: [...check.dependsOn, note.id] });
+  store.addEvent(run.id, 'turn.end', { kind: 'work', status: 'done', summary: 'Tried it.', check: true, verified: { method: 'interacted', how: 'Pressed the keys.', stated: true } }, { agentId: check.assignee, taskId: check.id });
+  await page.goto(`${base()}/#/run/${run.id}`);
+  await page.click('Result');
+  await page.until(`!!document.querySelector('.checks')`, 'the finish card');
+  await page.eval(`document.querySelector('.checks-details').open = true`);
+  const how = await page.eval<string>(`[...document.querySelectorAll('.check-list li')].find((li) => li.querySelector('.check-id').textContent === ${JSON.stringify(note.id)}).querySelector('.check-how').textContent`);
+  assert.match(how, new RegExp(`^Tried the page, by .+, in the final check \\(${check.id}\\)$`));
 });

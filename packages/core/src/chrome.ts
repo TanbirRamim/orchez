@@ -55,16 +55,25 @@ type Listener = (params: any) => void;
 /** How messages reach Chrome: a WebSocket on its DevTools port, or the pipe Chrome was started with. */
 interface CdpTransport {
   send(message: string): void;
-  onMessage(fn: (message: string) => void): void;
-  onClose(fn: () => void): void;
+  /** The function returned stops listening. */
+  onMessage(fn: (message: string) => void): () => void;
+  /** The function returned stops listening. */
+  onClose(fn: () => void): () => void;
   close(): void;
 }
 
 function webSocketTransport(ws: WebSocket): CdpTransport {
   return {
     send: (m) => ws.send(m),
-    onMessage: (fn) => ws.addEventListener('message', (m) => fn(String(m.data))),
-    onClose: (fn) => ws.addEventListener('close', fn),
+    onMessage: (fn) => {
+      const on = (m: MessageEvent) => fn(String(m.data));
+      ws.addEventListener('message', on);
+      return () => ws.removeEventListener('message', on);
+    },
+    onClose: (fn) => {
+      ws.addEventListener('close', fn);
+      return () => ws.removeEventListener('close', fn);
+    },
     close: () => ws.close(),
   };
 }
@@ -90,27 +99,38 @@ export function nulFramer(onMessage: (message: string) => void): (chunk: string)
 
 /** `--remote-debugging-pipe`: Chrome reads messages on its fd 3 and writes on fd 4, each ended by a NUL. */
 function pipeTransport(toChrome: Writable, fromChrome: Readable): CdpTransport {
-  const closers: (() => void)[] = [];
+  const closers = new Set<() => void>();
+  const readers = new Set<(message: string) => void>();
   let closed = false;
   const close = () => {
     if (closed) return;
     closed = true;
-    for (const fn of closers) fn();
+    for (const fn of [...closers]) fn();
   };
   // A Chrome that exited makes writes fail: that is a closed connection, not a crash of Orchez.
   toChrome.on('error', close);
   fromChrome.on('error', close);
   fromChrome.on('close', close);
   fromChrome.setEncoding('utf8');
+  // One framer for the pipe; every view on it (the page's session, the browser's) gets each message.
+  fromChrome.on(
+    'data',
+    nulFramer((m) => {
+      for (const fn of [...readers]) fn(m);
+    }),
+  );
   return {
     send: (m) => {
       if (!closed) toChrome.write(`${m}\0`);
     },
     onMessage: (fn) => {
-      const push = nulFramer(fn);
-      fromChrome.on('data', push);
+      readers.add(fn);
+      return () => readers.delete(fn);
     },
-    onClose: (fn) => closers.push(fn),
+    onClose: (fn) => {
+      closers.add(fn);
+      return () => closers.delete(fn);
+    },
     close: () => {
       toChrome.end();
       close();
@@ -118,33 +138,55 @@ function pipeTransport(toChrome: Writable, fromChrome: Readable): CdpTransport {
   };
 }
 
-/** One DevTools session on one page. */
+/** The last call id on each connection: the views sharing one never reuse an id. */
+const lastId = new WeakMap<CdpTransport, number>();
+
+/**
+ * One DevTools session on one page. Over a pipe several share the browser's one connection (the
+ * page's session and the browser's own view), so a reply is matched on its id and its session.
+ */
 export class CdpPage {
-  private id = 0;
-  private waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void }>();
+  private waiting = new Map<number, { res: (v: any) => void; rej: (e: Error) => void; session: string | null }>();
   private listeners = new Map<string, Listener[]>();
   private closed = false;
-  /** Over a pipe, the page's session on the browser's one connection; null for the browser itself. */
-  private session: string | null = null;
+  private detach: () => void;
 
-  private constructor(private conn: CdpTransport) {
-    conn.onMessage((text) => {
+  /**
+   * `session`: over a pipe, the page's session on the browser's one connection; null for the
+   * browser itself. `owns`: closing this closes the connection; a view only stops listening.
+   */
+  private constructor(
+    private conn: CdpTransport,
+    private session: string | null = null,
+    private owns = true,
+  ) {
+    const offMessage = conn.onMessage((text) => {
       const msg = JSON.parse(text);
+      const from = msg.sessionId ?? null;
       if (msg.id) {
         const w = this.waiting.get(msg.id);
-        if (!w) return;
+        // Ids are unique on the connection, but a reply from another session isn't this call's.
+        // Chrome refuses a call to a session that is gone with an error that names no session:
+        // that one is this call's, or it would wait until its time is up.
+        if (!w || (w.session !== from && !(msg.error && msg.sessionId === undefined))) return;
         this.waiting.delete(msg.id);
         if (msg.error) w.rej(new Error(msg.error.message));
         else w.res(msg.result);
-      } else if (msg.method && (msg.sessionId ?? null) === this.session) {
+      } else if (msg.method && from === this.session) {
         for (const fn of this.listeners.get(msg.method) ?? []) fn(msg.params);
       }
     });
-    conn.onClose(() => {
-      this.closed = true;
-      for (const w of this.waiting.values()) w.rej(new Error('Chrome closed the connection'));
-      this.waiting.clear();
-    });
+    const offClose = conn.onClose(() => this.stop());
+    this.detach = () => {
+      offMessage();
+      offClose();
+    };
+  }
+
+  private stop() {
+    this.closed = true;
+    for (const w of this.waiting.values()) w.rej(new Error('Chrome closed the connection'));
+    this.waiting.clear();
   }
 
   static async connect(url: string): Promise<CdpPage> {
@@ -169,15 +211,28 @@ export class CdpPage {
     this.session = sessionId;
   }
 
-  on(method: string, fn: Listener) {
+  /**
+   * The browser itself, on this page's connection: a view with no session, for watching every
+   * target (popups, new tabs). Closing the view only detaches it; the connection stays open.
+   */
+  browserView(): CdpPage {
+    if (this.closed) throw new Error('Chrome closed the connection');
+    return new CdpPage(this.conn, null, false);
+  }
+
+  /** Listen for an event; the function returned stops listening. */
+  on(method: string, fn: Listener): () => void {
     this.listeners.set(method, [...(this.listeners.get(method) ?? []), fn]);
+    return () => this.listeners.set(method, (this.listeners.get(method) ?? []).filter((f) => f !== fn));
   }
 
   send<T = any>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (this.closed) return Promise.reject(new Error('Chrome closed the connection'));
-    const id = ++this.id;
-    this.conn.send(JSON.stringify({ id, method, params, ...(this.session ? { sessionId: this.session } : {}) }));
-    return new Promise((res, rej) => this.waiting.set(id, { res, rej }));
+    const id = (lastId.get(this.conn) ?? 0) + 1;
+    lastId.set(this.conn, id);
+    const session = this.session;
+    this.conn.send(JSON.stringify({ id, method, params, ...(session ? { sessionId: session } : {}) }));
+    return new Promise((res, rej) => this.waiting.set(id, { res, rej, session }));
   }
 
   async eval<T = unknown>(expression: string): Promise<T> {
@@ -187,13 +242,25 @@ export class CdpPage {
   }
 
   close() {
-    this.closed = true;
-    this.conn.close();
+    if (this.owns) {
+      this.closed = true;
+      this.conn.close();
+      return;
+    }
+    if (this.closed) return;
+    this.detach();
+    this.stop();
   }
 }
 
 export interface Chrome {
   page: CdpPage;
+  /**
+   * The browser's own session, for watching every target (popups, new tabs): a view on the
+   * pipe, or its own connection where Chrome has a DevTools port. Closing it never closes Chrome
+   * or the page's connection.
+   */
+  browser(): Promise<CdpPage>;
   close(): Promise<void>;
 }
 
@@ -206,7 +273,7 @@ export interface Chrome {
  * own page server, and the page server's CSP stops WebSockets and workers (see render.ts).
  */
 export async function launchChrome(
-  opts: { bin?: string; timeoutMs?: number; width?: number; height?: number; onSpawn?: (pid: number) => void; signal?: AbortSignal } = {},
+  opts: { bin?: string; timeoutMs?: number; width?: number; height?: number; onSpawn?: (pid: number, profile?: string) => void; signal?: AbortSignal } = {},
 ): Promise<Chrome> {
   const bin = opts.bin ?? findChrome();
   if (!bin) throw new Error('Chrome was not found. Install Google Chrome or Chromium, or set ORCHEZ_CHROME.');
@@ -243,7 +310,7 @@ export async function launchChrome(
     rmSync(profile, { recursive: true, force: true });
     throw err;
   }
-  if (child.pid) opts.onSpawn?.(child.pid);
+  if (child.pid) opts.onSpawn?.(child.pid, profile);
   let log = '';
   let exited: string | null = null;
   child.stderr!.on('data', (d: Buffer) => (log = (log + d.toString()).slice(-2000)));
@@ -301,8 +368,19 @@ export async function launchChrome(
       if (!target) throw new Error('Chrome started without a page');
       page = await CdpPage.connect(target.webSocketDebuggerUrl);
     }
+    const port = devPort;
+    const browser = async (): Promise<CdpPage> => {
+      if (pipe) return page.browserView();
+      const url = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(5000) })
+        .then((r) => r.json() as Promise<{ webSocketDebuggerUrl?: string }>)
+        .then((v) => v.webSocketDebuggerUrl ?? null)
+        .catch(() => null);
+      if (!url) throw new Error('Chrome did not offer its browser session');
+      return CdpPage.connect(url);
+    };
     return {
       page,
+      browser,
       close: async () => {
         page.close();
         await stop();

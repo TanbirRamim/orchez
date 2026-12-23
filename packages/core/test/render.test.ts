@@ -190,3 +190,129 @@ test('messages from Chrome over the pipe are split at each NUL, and a large one 
   assert.equal(size, 64 * 1024 * 1024);
   assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
 });
+
+test('over the pipe, the browser view shares the page’s connection: ids are never reused on it, replies are matched by id and session, and closing the view leaves the pipe open', async () => {
+  const { CdpPage, nulFramer } = await import('../src/chrome.ts');
+  const { PassThrough } = await import('node:stream');
+  const toChrome = new PassThrough();
+  const fromChrome = new PassThrough();
+  const sent: { id: number; method: string; sessionId?: string }[] = [];
+  toChrome.setEncoding('utf8');
+  toChrome.on('data', nulFramer((m) => sent.push(JSON.parse(m))));
+  const tick = () => new Promise((r) => setImmediate(r));
+  const reply = async (o: Record<string, unknown>) => {
+    fromChrome.write(`${JSON.stringify(o)}\0`);
+    await tick();
+  };
+  const page = CdpPage.overPipe(toChrome, fromChrome);
+  const attached = page.attachToPage();
+  await tick();
+  await reply({ id: 1, result: { targetInfos: [{ targetId: 'P', type: 'page' }] } });
+  await reply({ id: 2, result: { sessionId: 'S' } });
+  await attached;
+
+  const browser = page.browserView();
+  // One count of ids for the connection: the browser's calls go on from the page's.
+  const fromPage = page.send('Runtime.evaluate');
+  const fromBrowser = [browser.send('Target.getTargets'), browser.send('Target.getTargets'), browser.send('Target.setAutoAttach')];
+  await tick();
+  assert.deepEqual(
+    sent.slice(2).map((m) => [m.id, m.method, m.sessionId ?? null]),
+    [
+      [3, 'Runtime.evaluate', 'S'],
+      [4, 'Target.getTargets', null],
+      [5, 'Target.getTargets', null],
+      [6, 'Target.setAutoAttach', null],
+    ],
+  );
+  // A result for the page's 3 from another session doesn't settle it.
+  await reply({ id: 3, result: { who: 'browser' } });
+  await reply({ id: 6, result: { who: 'browser' } });
+  await reply({ id: 3, sessionId: 'S', result: { who: 'page' } });
+  await reply({ id: 4, result: { n: 1 } });
+  await reply({ id: 5, result: { n: 2 } });
+  assert.deepEqual(await fromBrowser[2], { who: 'browser' });
+  assert.deepEqual(await fromPage, { who: 'page' });
+  assert.deepEqual(await Promise.all(fromBrowser.slice(0, 2)), [{ n: 1 }, { n: 2 }]);
+
+  // Events go to the view of their session only.
+  const seen: string[] = [];
+  page.on('Target.attachedToTarget', () => seen.push('page'));
+  browser.on('Target.attachedToTarget', () => seen.push('browser'));
+  await reply({ method: 'Target.attachedToTarget', params: {} });
+  await reply({ method: 'Target.attachedToTarget', sessionId: 'S', params: {} });
+  await reply({ method: 'Target.attachedToTarget', sessionId: 'popup', params: {} });
+  assert.deepEqual(seen, ['browser', 'page']);
+
+  // Closing the view fails what it still waits for and stops its listening, nothing more.
+  const pending = browser.send('Target.closeTarget');
+  browser.close();
+  await assert.rejects(pending, /Chrome closed the connection/);
+  await assert.rejects(browser.send('Target.getTargets'), /Chrome closed the connection/);
+  await reply({ method: 'Target.attachedToTarget', params: {} });
+  assert.deepEqual(seen, ['browser', 'page']);
+  assert.equal(toChrome.writableEnded, false, 'the pipe is still open');
+  const after = page.send('Runtime.evaluate');
+  await tick();
+  assert.deepEqual(sent.at(-1), { id: 8, method: 'Runtime.evaluate', params: {}, sessionId: 'S' });
+  await reply({ id: 8, sessionId: 'S', result: { ok: true } });
+  assert.deepEqual(await after, { ok: true });
+
+  // Closing the page closes the pipe.
+  page.close();
+  assert.equal(toChrome.writableEnded, true);
+});
+
+test('over the pipe, Chrome’s error for a page session that is gone fails the call at once, though it names no session', async () => {
+  const { CdpPage, nulFramer } = await import('../src/chrome.ts');
+  const { PassThrough } = await import('node:stream');
+  const toChrome = new PassThrough();
+  const fromChrome = new PassThrough();
+  const sent: { id: number; method: string; sessionId?: string }[] = [];
+  toChrome.setEncoding('utf8');
+  toChrome.on('data', nulFramer((m) => sent.push(JSON.parse(m))));
+  const tick = () => new Promise((r) => setImmediate(r));
+  const reply = async (o: Record<string, unknown>) => {
+    fromChrome.write(`${JSON.stringify(o)}\0`);
+    await tick();
+  };
+  const page = CdpPage.overPipe(toChrome, fromChrome);
+  const attached = page.attachToPage();
+  await tick();
+  await reply({ id: 1, result: { targetInfos: [{ targetId: 'P', type: 'page' }] } });
+  await reply({ id: 2, result: { sessionId: 'S' } });
+  await attached;
+  const browser = page.browserView();
+  const fromBrowser = browser.send('Target.getTargets');
+
+  const call = page.send('Runtime.evaluate');
+  await tick();
+  assert.deepEqual(sent.at(-1), { id: 4, method: 'Runtime.evaluate', params: {}, sessionId: 'S' });
+  const started = Date.now();
+  const failed = assert.rejects(call, /Session with given id not found/);
+  await reply({ id: 4, error: { code: -32001, message: 'Session with given id not found.' } });
+  await failed;
+  assert.ok(Date.now() - started < 1000, 'rejected at once, not at a time limit');
+  // The browser's own call is untouched.
+  await reply({ id: 3, result: { n: 1 } });
+  assert.deepEqual(await fromBrowser, { n: 1 });
+  page.close();
+});
+
+test('Orchez’s Chrome gives a browser session for watching popups; closing it leaves the page working', { skip: !chrome && 'no Chrome on this machine' }, async () => {
+  const c = await launchChrome({ bin: chrome! });
+  try {
+    const browser = await c.browser();
+    const { targetInfos } = await browser.send<{ targetInfos: { type: string }[] }>('Target.getTargets');
+    assert.ok(targetInfos.some((t) => t.type === 'page'));
+    browser.close();
+    assert.equal(await c.page.eval('1 + 1'), 2);
+    // A second view works the same.
+    const again = await c.browser();
+    assert.ok((await again.send<{ targetInfos: unknown[] }>('Target.getTargets')).targetInfos.length > 0);
+    again.close();
+    assert.equal(await c.page.eval('2 + 2'), 4);
+  } finally {
+    await c.close();
+  }
+});

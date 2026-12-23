@@ -154,3 +154,22 @@ test('info notes are folded into one line (shown with --verbose); blocking ones 
     await t.cleanup();
   }
 });
+
+test('the summary shows what a reviewer or checker wrote beside an approval, as a remark', async () => {
+  const t = setup();
+  try {
+    const run = await t.engine.createRun({ task: 'make a thing', providerId: 'mock', teamSize: 2 });
+    await t.engine.start(run.id);
+    await t.engine.waitForLoop(run.id);
+    const task = t.store.getTasks(run.id)[0];
+    const by = t.store.getAgents(run.id)[0];
+    t.store.addEvent(run.id, 'turn.end', { kind: 'review', status: 'done', verdict: 'approve', summary: 'Looked.', remark: 'The footer is \u001b[31mtight\u001b[0m on narrow screens.\u0007' }, { agentId: by.id, taskId: task.id });
+    const out = new Sink();
+    printSummary({ ui: createUi({ stdout: out, stderr: new Sink(), env: {}, platform: 'linux' }), engine: t.engine }, t.store.getRun(run.id)!, { elapsedMs: null });
+    assert.match(out.data, /Remarks\n/);
+    // the agent's own colours and control characters don't reach the terminal
+    assert.match(out.data, new RegExp(`${by.name} on ${task.id}: The footer is tight on narrow screens\\.\n`));
+  } finally {
+    await t.cleanup();
+  }
+});

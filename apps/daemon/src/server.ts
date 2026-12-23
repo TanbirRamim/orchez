@@ -18,6 +18,7 @@ import {
   findEntryPage,
   handBackSteps,
   orchezHome,
+  readBytesNoFollow,
   runReport,
   runUsage,
   startSiteServer,
@@ -309,6 +310,22 @@ export function createApp(engine: Engine, opts: AppOptions & { sites?: SiteServe
     const page = existsSync(ws.repo) ? findEntryPage(ws.repo, ws.listResult().map((f) => f.path)) : null;
     const abilities = engine.providers.has(r.providerId) ? engine.abilities(engine.providers.get(r.providerId), r.settings) : null;
     return c.json({ ...runReport(store, r.id), page, abilities });
+  });
+
+  // A screenshot from a page try (interact.ts): <run>/checks/<check>/<n>.jpg, nothing else.
+  app.get('/api/runs/:id/checks/:check/:shot', (c) => {
+    const r = run(c);
+    const check = c.req.param('check')!;
+    const shot = c.req.param('shot')!;
+    if (!/^[a-z0-9-]{1,48}$/.test(check) || !/^\d{1,3}\.jpg$/.test(shot)) throw new HttpError(404, 'No such screenshot.');
+    let bytes: Buffer | 'too-large' | null = null;
+    try {
+      bytes = readBytesNoFollow(join(r.workspace, 'checks', check, shot));
+    } catch {
+      // missing, or not readable: the same answer
+    }
+    if (!bytes || bytes === 'too-large') throw new HttpError(404, 'No such screenshot.');
+    return c.body(new Uint8Array(bytes), 200, { 'content-type': 'image/jpeg', 'x-content-type-options': 'nosniff', 'cache-control': 'private, max-age=3600', 'content-security-policy': "default-src 'none'" });
   });
 
   app.post('/api/runs/:id/site', async (c) => {

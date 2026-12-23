@@ -24,10 +24,11 @@ export interface ReportTask {
 
 /**
  * How a reviewer (or a check task) checked the work. `executed`: it ran the code or its
- * tests on this turn. `rendered`: it judged from the page Orchez opened for it. `read`: it
- * only read the files.
+ * tests on this turn. `interacted`: Orchez clicked, typed or pressed keys on the page as it
+ * asked, and every step passed. `rendered`: it judged from the page Orchez opened for it.
+ * `read`: it only read the files.
  */
-export type VerifyMethod = 'executed' | 'rendered' | 'read';
+export type VerifyMethod = 'executed' | 'interacted' | 'rendered' | 'read';
 
 export interface Verification {
   method: VerifyMethod;
@@ -39,7 +40,18 @@ export interface TurnReport {
   summary: string;
   messages: ReportMessage[];
   newTasks: ReportTask[];
-  review: { verdict: 'approve' | 'changes'; notes: string; reassign?: string } | null;
+  /**
+   * The verdict, on reviews and check tasks: "approve", "changes", or "unclear" (written, but not
+   * one of the verdict words; or notes with no verdict). Null when there is none.
+   */
+  review: {
+    verdict: Verdict;
+    /** Free text: what must change, or beside an approval a remark for the person. Never read for meaning. */
+    notes: string;
+    reassign?: string;
+    /** The verdict as written. */
+    text: string;
+  } | null;
   /** How the work was checked, on reviews and check tasks. Null when the agent didn't say. */
   verified: Verification | null;
   /** A question for the person: the task waits until they answer. Null when there is none. */
@@ -53,6 +65,16 @@ export interface TurnReport {
   approach: ApproachRecord | null;
   /** A check's ticks of the job's acceptance criteria, each with what it ran or saw. Empty when none. */
   acceptance: AcceptanceTick[];
+  /** Steps for Orchez to try on the page after the turn (interact.ts checks them). Null when none. */
+  interact: unknown;
+  /** The problems a check listed in "sendBack" (or "issues", "problems", "findings"), one per entry. Empty when none. */
+  sendBack: Problem[];
+  /** The status as written ("finished", "", "in_progress"), for quoting it back. */
+  rawStatus: string;
+  /** Other fields the report filled in that Orchez has no meaning for, quoted ("passed: false"). */
+  other: string[];
+  /** The JSON was broken and the report was pieced together from patterns: never read as clean. */
+  salvaged: boolean;
   /** False when the agent did not send a readable report and we had to guess. */
   wellFormed: boolean;
 }
@@ -75,6 +97,18 @@ export interface AcceptanceTick {
   id: string;
   met: boolean;
   evidence: string;
+}
+
+export type Verdict = 'approve' | 'changes' | 'unclear';
+
+/** One entry of "sendBack": the task it names (null: none, or one Orchez couldn't read) and what is wrong. */
+export interface Problem {
+  task: string | null;
+  notes: string;
+  /** The entry as written, for quoting it back. */
+  said: string;
+  /** A task field Orchez couldn't read as one task id. */
+  unreadable?: string;
 }
 
 export interface FileWrite {
@@ -135,11 +169,11 @@ export function protocolInstructions(
     '- messages: optional notes to teammates by id, or "all", or "user" for the person running the team.',
     '- question: optional. Something only the person running the team can tell you. Your task waits until they answer, and their answer is shown to the whole team. Never report a task done while you are still waiting for an answer, and never guess one.',
     '- newTasks: optional, only if you discover necessary work nobody owns: [{"title": "...", "description": "...", "assignee": "agent-id"}].',
-    '- When you are asked to REVIEW, also include "review": {"verdict": "approve" | "changes", "notes": "what must change, concretely"}.',
+    '- When you are asked to REVIEW, also include "review": {"verdict": "approve"} if the work is done, or "review": {"verdict": "changes", "notes": "what must change, concretely"}. The verdict is exactly one of those two words; anything else does not count. Notes beside "approve" are shown to the person as your remark; they never send the work back.',
     ...(opts.verifying
       ? [
           '- On this turn you check work, so also include "verified": {"method": "executed" | "rendered" | "read", "how": "what you ran or looked at, and what you saw"}.',
-          '  "executed" means you ran the code or its tests on this turn; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
+          '  "executed" means you ran the code or its tests on this turn; "interacted" means you asked Orchez to try the page ("interact") and judge by those steps; "rendered" means you judged from the page Orchez opened for you; "read" means you only read the files. Pick the strongest one that is true.',
           ...(opts.acceptance
             ? [
                 opts.canRunCode === false
@@ -179,8 +213,8 @@ export function buildBriefing(input: {
   workspace: string;
   conflicts?: string[];
   previousSummary?: string | null;
-  /** The reviewer's last review of this task had no verdict. */
-  reviewRetry?: boolean;
+  /** The agent's last review or check of this task was unclear: what Orchez asked it. */
+  ask?: string | null;
   /** Orchez's report on the web page it opened (render.ts), or why it couldn't. */
   pageCheck?: string | null;
   /** The project's test suite: before the run, and a recorded run a check may rely on (suite.ts). */
@@ -214,19 +248,22 @@ export function buildBriefing(input: {
       `${assignee?.name ?? task.assignee} says this task is finished. Check the work against the task and against your "Done when" criteria.`,
       'Approve only if it is genuinely done. If not, ask for changes and say exactly what to fix.',
     );
-    if (input.reviewRetry) {
-      out.push(
-        'Your last review of this task had no verdict, so it did not count. Your report must include "review": {"verdict": "approve" | "changes", "notes": "..."}.',
-      );
-    }
+    if (input.ask) out.push(input.ask);
   }
   if (kind !== 'review' && task.kind === 'check') {
-    out.push('', 'This is a check task: test or check the work the team produced against the job, then report what passed and what did not. Fix only small, obvious things yourself; for anything else, tell the owner in a message.');
+    out.push(
+      '',
+      'This is a check task: test or check the work the team produced against the job, then report what passed and what did not. Fix only small, obvious things yourself.',
+      'End with a verdict. If nothing is wrong: "review": {"verdict": "approve"} and no "sendBack" (a remark for the person can go in "notes"; it never sends anything back).',
+      'If something is wrong: "review": {"verdict": "changes"} and one "sendBack" entry per problem, naming the task that made it: "sendBack": [{"task": "T1", "notes": "what is wrong, where, and how you saw it"}]. Orchez reopens that task for its owner as a fix round, and your check runs again once it is fixed. A problem without a task comes back to you. A message alone does not reopen finished work. A step Orchez tries on the page that fails sends the work back the same way.',
+    );
   }
-  if (kind === 'fix' && task.note) {
-    out.push('', 'The reviewer asked for these changes:', task.note);
+  // A check that was unclear hears the question as Orchez's, not as its own notes or a reviewer's.
+  if (input.ask && kind !== 'review') out.push('', input.ask);
+  if (kind === 'fix' && task.note && task.note !== input.ask) {
+    out.push('', task.kind === 'check' ? 'Your check came back to you:' : 'The reviewer asked for these changes:', task.note);
   }
-  if (input.previousSummary && kind === 'work') {
+  if (input.previousSummary && kind === 'work' && input.previousSummary !== input.ask) {
     out.push('', `Your notes from your last turn on this task: ${input.previousSummary}`);
   }
   if (task.question) {
@@ -361,10 +398,12 @@ export function parseLooseJson(text: string): unknown {
 
 const asStr = (v: unknown, d = '') => (typeof v === 'string' ? v : v == null ? d : String(v));
 
-export function parseReport(text: string): TurnReport {
+/** `tasks`: the board, so a sendBack that names a task with its title reads as just the id. */
+export function parseReport(text: string, opts: { tasks?: BoardTask[] } = {}): TurnReport {
   const blocks = [...text.matchAll(/<report>([\s\S]*?)<\/report>/gi)];
   let raw: unknown = null;
   let wellFormed = false;
+  let salvaged = false;
   const candidates = blocks.length ? [blocks[blocks.length - 1][1]] : [];
   // Fallback: a bare JSON object with a status field at the end of the reply.
   if (!candidates.length) {
@@ -384,7 +423,7 @@ export function parseReport(text: string): TurnReport {
     // Salvage: models sometimes put unescaped quotes inside "summary", which breaks JSON.
     // The key fields are simple enough to pull out with patterns.
     raw = salvageReport(candidates[0]);
-    if (raw) wellFormed = true;
+    if (raw) wellFormed = salvaged = true;
   }
   if (!raw || typeof raw !== 'object') {
     const plain = text.replace(/<file[\s\S]*?<\/file>/g, '').trim();
@@ -399,17 +438,20 @@ export function parseReport(text: string): TurnReport {
       concerns: [],
       approach: null,
       acceptance: [],
+      interact: null,
+      sendBack: [],
+      rawStatus: '',
+      other: [],
+      salvaged: false,
       wellFormed: false,
     };
   }
   const r = raw as Record<string, unknown>;
-  const statusRaw = asStr(r.status).toLowerCase();
-  const status: TurnReport['status'] =
-    statusRaw === 'done' || statusRaw === 'complete' || statusRaw === 'completed'
-      ? 'done'
-      : statusRaw === 'blocked'
-        ? 'blocked'
-        : 'in_progress';
+  const statusRaw = asStr(r.status).trim();
+  const st = normalised(statusRaw);
+  // A report with a verdict and no status is a finished review or check.
+  const hasVerdict = r.review != null || r.verdict != null || r.decision != null;
+  const status: TurnReport['status'] = DONE_WORDS.has(st) || (!st && hasVerdict) ? 'done' : st === 'blocked' ? 'blocked' : 'in_progress';
   const messages = Array.isArray(r.messages)
     ? r.messages
         .filter((m): m is Record<string, unknown> => !!m && typeof m === 'object')
@@ -426,19 +468,17 @@ export function parseReport(text: string): TurnReport {
           reviewer: t.reviewer ? asStr(t.reviewer) : null,
         }))
     : [];
-  let review: TurnReport['review'] = null;
-  if (r.review && typeof r.review === 'object') {
-    const rv = r.review as Record<string, unknown>;
-    const v = asStr(rv.verdict).trim().toLowerCase();
-    // An empty verdict is no verdict. Anything that isn't clearly approval asks for changes.
-    if (v) {
-      review = {
-        verdict: v.startsWith('approve') || v === 'pass' || v === 'ok' || v === 'lgtm' ? 'approve' : 'changes',
-        notes: asStr(rv.notes ?? rv.feedback),
-        reassign: rv.reassign ? asStr(rv.reassign) : undefined,
-      };
-    }
-  }
+  const review = readReview(r);
+  // Problems: "sendBack" in any case or spelling, and lists of issues, problems or findings.
+  const sbKey = Object.keys(r).find((k) => /^send_?back$/i.test(k));
+  const sendBack = [
+    ...parseSendBack(sbKey ? r[sbKey] : undefined, opts.tasks ?? []),
+    ...LIST_KEYS.flatMap((k) => (k in r && (k !== 'comments' || Array.isArray(r[k])) ? parseSendBack(r[k], opts.tasks ?? []) : [])),
+  ];
+  // Anything else filled in that Orchez has no meaning for: kept, so a check that said something there is asked.
+  const other = Object.entries(r)
+    .filter(([k, v]) => !KNOWN_KEYS.has(k.toLowerCase()) && !/^send_?back$/i.test(k) && !isEmptyValue(v))
+    .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`.slice(0, 500));
   const question = asStr(r.question).trim().slice(0, 2000) || null;
   return {
     status,
@@ -451,6 +491,11 @@ export function parseReport(text: string): TurnReport {
     concerns: parseConcerns(r.concerns ?? r.reservations ?? (r.review as Record<string, unknown> | undefined)?.concerns),
     approach: parseApproach(r.approach),
     acceptance: parseAcceptance(r.acceptance ?? r.acceptanceCriteria ?? (r.review as Record<string, unknown> | undefined)?.acceptance),
+    interact: r.interact ?? r.interactions ?? null,
+    sendBack,
+    rawStatus: statusRaw.slice(0, 100),
+    other,
+    salvaged,
     wellFormed,
   };
 }
@@ -509,12 +554,257 @@ export function parseConcerns(v: unknown): Concern[] {
   return out;
 }
 
+/** Statuses that mean the turn is finished. */
+const DONE_WORDS = new Set(['done', 'complete', 'completed', 'finished', 'success', 'successful', 'approved', 'passed', 'ok']);
+/** Report fields Orchez reads; the verdict's and the problems' own included. */
+const KNOWN_KEYS = new Set(['status', 'summary', 'messages', 'question', 'newtasks', 'new_tasks', 'verified', 'verifiedby', 'verified_by', 'interact', 'interactions', 'concerns', 'reservations', 'approach', 'acceptance', 'acceptancecriteria', 'review', 'verdict', 'decision', 'result', 'notes', 'note', 'feedback', 'comments', 'comment', 'issues', 'problems', 'findings', 'reassign']);
+/** Top-level lists whose entries are problems, like "sendBack"'s. "comments" only as a list. */
+const LIST_KEYS = ['issues', 'problems', 'findings', 'comments'];
+/** Fields of a "review" object Orchez reads. */
+const REVIEW_KEYS = new Set(['verdict', 'decision', 'result', 'status', 'notes', 'note', 'feedback', 'comments', 'comment', 'reassign', 'verified', 'concerns', 'acceptance']);
+
+const isEmptyValue = (v: unknown) => v == null || v === '' || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v as object).length);
+
+/**
+ * The verdict: "review" as an object ({"verdict"|"decision"|"result"|"status": ..., "notes"|"comments": ...})
+ * or a plain word ("review": "changes"), or "verdict"/"decision"/"result" at the top level. Notes
+ * at the top level go with it. Notes with no verdict, or a "review" with fields Orchez doesn't
+ * read ({"approved": false}), are an unclear verdict, quoted whole.
+ */
+function readReview(r: Record<string, unknown>): TurnReport['review'] {
+  const rv = r.review;
+  const o = rv && typeof rv === 'object' && !Array.isArray(rv) ? (rv as Record<string, unknown>) : null;
+  const first = (x: Record<string, unknown>, keys: string[]) => keys.map((k) => x[k]).find((v) => !isEmptyValue(v));
+  let text = o ? textOf(first(o, ['verdict', 'decision', 'result', 'status'])) : typeof rv === 'string' || typeof rv === 'boolean' ? String(rv) : '';
+  if (!text) text = textOf(first(r, ['verdict', 'decision', 'result']));
+  const topNotes = textOf(first(r, ['notes', 'note', 'feedback', ...(Array.isArray(r.comments) ? [] : ['comments', 'comment'])]));
+  const notes = [o ? textOf(first(o, ['notes', 'note', 'feedback', 'comments', 'comment'])) : '', topNotes].map((x) => x.trim()).filter(Boolean).join('\n').slice(0, 2000);
+  const odd = o ? Object.entries(o).filter(([k, v]) => !REVIEW_KEYS.has(k) && !isEmptyValue(v)) : [];
+  const unread = (rv != null && !o && typeof rv !== 'string' && typeof rv !== 'boolean') || odd.length > 0;
+  text = text.trim().slice(0, 200);
+  if (!text && !notes && !unread) return null;
+  const reassign = o?.reassign ? asStr(o.reassign) : undefined;
+  if (unread) return { verdict: 'unclear', text: JSON.stringify(rv).slice(0, 200), notes, ...(reassign ? { reassign } : {}) };
+  return { verdict: text ? verdictOf(text) : 'unclear', text, notes, ...(reassign ? { reassign } : {}) };
+}
+
+// ---------------------------------------------------------------------------
+// Verdicts and problems. Structured fields decide; the words around them never do. A verdict is
+// one of a few exact words, and a problem is an entry in "sendBack". Notes beside a clean
+// approval are kept and shown to the person as a remark, never read for meaning. What the engine
+// does with a report that is neither (turn.ts) asks once, never drops it, never reopens work.
+
+/** Lower case, letters and digits only (and "/" for "n/a"), single spaces: emoji, ":)", "." and "-" go. */
+export function normalised(s: string): string {
+  return s
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}/]+/gu, ' ')
+    .replace(/\s*\/\s*/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .trim();
+}
+
+const APPROVE_WORDS = new Set(['approve', 'approved', 'lgtm', 'pass', 'passed', 'ok', 'accept', 'accepted']);
+const CHANGES_WORDS = new Set(['changes', 'request changes', 'requested changes', 'changes requested', 'needs changes', 'reject', 'rejected', 'fail', 'failed', 'needs work']);
+
+/**
+ * A verdict: "approve" (approve, approved, lgtm, pass, passed, ok), "changes" (changes, request
+ * changes, reject, fail, needs work...) or "unclear": anything with more words, or a question.
+ * Case, punctuation, emoji and spaces don't count.
+ */
+export function verdictOf(text: string): Verdict {
+  if (/[?？]/.test(text)) return 'unclear';
+  const n = normalised(text);
+  if (APPROVE_WORDS.has(n)) return 'approve';
+  if (CHANGES_WORDS.has(n)) return 'changes';
+  // "Approved — looks good", "LGTM: no issues": an approving word, a dash or colon, and only a "nothing" phrase.
+  const m = /^\s*([^—–:\-]+?)\s*[—–:-]+\s*(.+)$/s.exec(text);
+  if (m && APPROVE_WORDS.has(normalised(m[1])) && isNothing(m[2])) return 'approve';
+  return 'unclear';
+}
+
+/** What a model writes in "sendBack" when there is nothing to send: matched on the whole entry. */
+const NOTHING_WORDS = new Set([
+  '', 'none', 'n/a', 'na', 'no', 'nothing', 'null', 'nil', 'false', 'empty', 'not applicable',
+  'no issues', 'no issues found', 'no problems', 'no problems found', 'no bugs', 'no bugs found', 'none found', 'nothing found',
+  'nothing to report', 'nothing to fix', 'nothing to send back', 'nothing wrong',
+  'no changes', 'no changes needed', 'no changes required', 'none needed',
+  'all good', 'lgtm', 'ok', 'okay', 'looks good', 'looks good to me', '0',
+  'all checks pass', 'all checks passed', 'all tests pass', 'all tests passed', 'all steps passed', 'everything works', 'works as expected',
+]);
+
+/**
+ * An entry that says there is nothing: empty, or made only of a few fixed phrases ("none", "n/a",
+ * "All good ✅", "No issues — all good"). The whole entry must be such phrases, nothing else.
+ */
+export function isNothing(s: string): boolean {
+  const n = normalised(s);
+  if (NOTHING_WORDS.has(n)) return true;
+  const w = n.split(' ');
+  // Can the words be cut into "nothing" phrases, end to end?
+  const ok: boolean[] = [true];
+  for (let i = 1; i <= w.length; i++) ok[i] = false;
+  for (let i = 0; i < w.length; i++) {
+    if (!ok[i]) continue;
+    for (let j = i + 1; j <= w.length && j - i <= 6; j++) if (NOTHING_WORDS.has(w.slice(i, j).join(' '))) ok[j] = true;
+  }
+  return ok[w.length];
+}
+
+/** A board task, for telling a task's title after its id from a problem. */
+type BoardTask = { id: string; title: string };
+
+/** Fields a problem's text may come in. */
+const TEXT_KEYS = ['notes', 'note', 'why', 'reason', 'issue', 'issues', 'problem', 'problems', 'description', 'details', 'finding', 'message', 'text', 'comment', 'comments', 'summary'];
+const TASK_KEYS = ['task', 'taskId', 'task_id', 'id', 'to'];
+
+/**
+ * The task an entry names: one id at the start ("T1", "T01", "t1: what is wrong"), and the rest.
+ * Two ids ("T1, T2") or no id at the start ("Build the grid") can't be read as one task.
+ */
+function readTask(s: string): { id: string; rest: string } | { id: null; unreadable: string } | null {
+  if (isNothing(s)) return null;
+  const ids = new Set((s.match(/\bT\d{1,4}\b/gi) ?? []).map((x) => `T${Number(x.slice(1))}`));
+  const lead = /^\s*T(\d{1,4})\b\s*[:(\-–—.,]?\s*([\s\S]*)$/i.exec(s);
+  if (!lead || ids.size !== 1) return { id: null, unreadable: s.slice(0, 100) };
+  return { id: `T${Number(lead[1])}`, rest: lead[2].replace(/[\s)\]}]+$/, '').trim() };
+}
+
+/** The task's own title after its id ("T1 (Build grid)", "T1 — Build the grid (index.html)"): an address, not a problem. */
+function isTitle(rest: string, id: string, tasks: BoardTask[]): boolean {
+  const title = tasks.find((t) => t.id === id)?.title;
+  if (!title) return false;
+  const w = (s: string) => new Set(normalised(s.replace(/\([^)]*\)|\[[^\]]*\]|\S+\.\w{1,5}\b/g, ' ')).split(' ').filter(Boolean));
+  const a = w(rest);
+  const b = w(title);
+  if (!a.size) return true;
+  const extra = [...a].filter((x) => !b.has(x)).length;
+  return extra <= 1 && [...b].filter((x) => !a.has(x)).length <= 1;
+}
+
+const clip = (s: string) => s.trim().slice(0, 2000);
+const textOf = (v: unknown): string => (Array.isArray(v) ? v.map(textOf).filter(Boolean).join('\n') : v == null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+
+/**
+ * The problems in "sendBack": an object ({"task": "T1", "notes": "..."}), a string ("T1: what is
+ * wrong", or just what is wrong), a map ({"T1": "what is wrong"}), or a list of these. An entry
+ * that is empty or exactly a "nothing" word ("none", "n/a", "All good") is no entry; every other
+ * entry is a problem, kept whole. The task's title after its id is only its address.
+ */
+export function parseSendBack(v: unknown, tasks: BoardTask[] = []): Problem[] {
+  if (v == null || v === false) return [];
+  if (Array.isArray(v)) return v.flatMap((x) => parseSendBack(x, tasks));
+  if (typeof v === 'string') return fromTask(v, null, tasks);
+  if (typeof v !== 'object') return v === true ? [{ task: null, notes: '', said: 'true' }] : fromTask(String(v), null, tasks);
+  const o = v as Record<string, unknown>;
+  const keys = Object.keys(o);
+  if (!keys.length) return [];
+  if (keys.every((k) => /^T\d{1,4}$/i.test(k))) {
+    return keys.flatMap((k) => {
+      const x = o[k];
+      return x && typeof x === 'object' && !Array.isArray(x) ? parseSendBack({ task: k, ...(x as object) }, tasks) : fromTask(k, textOf(x), tasks, JSON.stringify({ [k]: x }));
+    });
+  }
+  const taskKey = TASK_KEYS.find((k) => k in o);
+  const textKey = TEXT_KEYS.find((k) => k in o);
+  if (!taskKey && !textKey) return [{ task: null, notes: clip(JSON.stringify(o)), said: JSON.stringify(o).slice(0, 2000) }];
+  return fromTask(taskKey ? textOf(o[taskKey]) : '', textKey ? textOf(o[textKey]) : null, tasks, JSON.stringify(o));
+}
+
+/** One entry from its task field and its text field (null: it has none). */
+function fromTask(taskField: string, text: string | null, tasks: BoardTask[], said?: string): Problem[] {
+  const t = readTask(taskField);
+  const entry = said ?? taskField;
+  if (text !== null && !isNothing(text)) {
+    // The text says it; the task field is its address. Words after the id that aren't the title go with it.
+    const rest = t?.id && t.rest && !isNothing(t.rest) && !isTitle(t.rest, t.id, tasks) ? `${t.rest}\n` : '';
+    return [{ task: t?.id ?? null, notes: clip(rest + text), said: entry.slice(0, 2000), ...(t && t.id === null ? { unreadable: t.unreadable } : {}) }];
+  }
+  if (!t) return [];
+  // A task field Orchez can't read ("T1, T2", "Build the grid") is kept whole.
+  if (t.id === null) return [{ task: null, notes: clip(taskField), said: entry.slice(0, 2000), unreadable: t.unreadable }];
+  // Only the task field: "T1" asks to send it back; "T1: what is wrong" says what; "T1: none" and
+  // "T1 (its title)" with notes that say nothing are no entry.
+  if (t.rest && (isNothing(t.rest) || (text !== null && isTitle(t.rest, t.id, tasks)))) return [];
+  if (!t.rest && text !== null) return [];
+  return [{ task: t.id, notes: clip(t.rest), said: entry.slice(0, 2000) }];
+}
+
+/** What a review or a check's report comes to. */
+export type Decision =
+  /**
+   * Approved with no problem listed (`vouches`), or a check that said nothing at all (it doesn't
+   * vouch). `remark`: the approval's notes, shown to the person.
+   */
+  | { kind: 'clean'; remark: string; vouches: boolean }
+  /** A failed try, a "changes" verdict: `notes` are what to fix, `problems` what "sendBack" listed. */
+  | { kind: 'finding'; notes: string; problems: Problem[] }
+  /** Neither: `why`, and everything it sent, quoted. */
+  | { kind: 'unclear'; why: string; received: string };
+
+/** Everything a report said about the work, for quoting it back. */
+export function quoteReport(report: Pick<TurnReport, 'review' | 'sendBack' | 'summary' | 'status' | 'rawStatus' | 'other'>): string {
+  const parts: string[] = [];
+  if (report.status !== 'done' || !DONE_WORDS.has(normalised(report.rawStatus))) parts.push(`status ${JSON.stringify(report.rawStatus || '(none)')}`);
+  if (report.review?.text) parts.push(`verdict ${JSON.stringify(report.review.text)}`);
+  if (report.review?.notes) parts.push(`notes ${JSON.stringify(report.review.notes)}`);
+  if (report.sendBack.length) parts.push(`sendBack ${report.sendBack.map((p) => JSON.stringify(p.said)).join(', ')}`);
+  for (const o of report.other) parts.push(JSON.stringify(o));
+  if (!report.review?.text) parts.push(`no verdict; summary ${JSON.stringify(report.summary)}`);
+  return parts.join('; ');
+}
+
+/**
+ * The one decision for reviews and checks alike, from structured fields only:
+ * - Orchez's try failed: a finding.
+ * - The verdict is "changes": a finding.
+ * - "approve", no problem listed, finished (for a review: not blocked), and the report read as
+ *   JSON: clean, and it vouches. Its notes are a remark for the person.
+ * - A check that said nothing at all (no verdict, no problems, no other fields, its JSON whole,
+ *   and not asked before): clean, so nothing is reopened and no round used, but it doesn't vouch.
+ * - Anything else is unclear.
+ */
+export function decide(
+  report: Pick<TurnReport, 'status' | 'review' | 'sendBack' | 'summary' | 'rawStatus' | 'other' | 'salvaged'>,
+  kind: 'review' | 'check',
+  tried: 'passed' | 'failed' | 'error' | 'invalid' | null,
+  opts: { asked?: boolean } = {},
+): Decision {
+  const v = report.review;
+  const problems = report.sendBack;
+  const unclear = (why: string): Decision => ({ kind: 'unclear', why, received: quoteReport(report) });
+  const broken = 'Orchez could not read your report as JSON (check the quotes inside your text)';
+  if (tried === 'failed' || v?.verdict === 'changes') return { kind: 'finding', notes: v?.notes ?? '', problems };
+  if (v?.verdict === 'unclear') return unclear(v.text ? `the verdict ${JSON.stringify(v.text)} is neither "approve" nor "changes"` : 'it gave notes but no verdict');
+  if (v?.verdict === 'approve') {
+    if (problems.length) return unclear('it approved and also listed problems');
+    if (kind === 'review' ? report.status === 'blocked' : report.status !== 'done') return unclear(`it approved, but its status was ${JSON.stringify(report.rawStatus || '(none)')}`);
+    if (report.salvaged) return unclear(broken);
+    // A remark that only says "none" or "LGTM" says nothing to show.
+    return { kind: 'clean', remark: isNothing(v.notes) ? '' : v.notes.trim(), vouches: true };
+  }
+  if (kind === 'review') return unclear('there was no verdict');
+  if (problems.length) return unclear('it listed problems without the verdict "changes"');
+  if (report.other.length) return unclear(`it gave no verdict, and also sent ${report.other.map((o) => JSON.stringify(o)).join(', ')}`);
+  if (report.salvaged) return unclear(broken);
+  if (opts.asked) return unclear('it still gave no verdict');
+  return { kind: 'clean', remark: '', vouches: false };
+}
+
+/** What to send instead, for the ask. */
+export function askToSay(kind: 'review' | 'check'): string {
+  return kind === 'review'
+    ? 'Send exactly one of these, as valid JSON: "status": "done" with "review": {"verdict": "approve"} if the work is done (a remark for the person can go in "notes"), or "status": "done" with "review": {"verdict": "changes", "notes": "what must change"}.'
+    : 'Send exactly one of these, as valid JSON: "status": "done" with "review": {"verdict": "approve"} and no "sendBack" if nothing is wrong (a remark for the person can go in "notes"), or "status": "done" with "review": {"verdict": "changes"} and one "sendBack" entry per problem, such as "sendBack": [{"task": "T1", "notes": "what is wrong"}].';
+}
+
 /** `{"method": "executed", "how": "..."}`, or a plain string such as "executed: ran node test.js". */
 export function parseVerified(v: unknown): Verification | null {
   let method = '';
   let how = '';
   if (typeof v === 'string') {
-    const m = /^\s*(executed|rendered|read)\b[\s:,.-]*([\s\S]*)$/i.exec(v);
+    const m = /^\s*(executed|interacted|tried|rendered|read)\b[\s:,.-]*([\s\S]*)$/i.exec(v);
     if (!m) return null;
     method = m[1];
     how = m[2];
@@ -526,7 +816,7 @@ export function parseVerified(v: unknown): Verification | null {
     return null;
   }
   const word = method.trim().toLowerCase();
-  const normal: VerifyMethod | null = /^(executed|ran|run|tested)/.test(word) ? 'executed' : /^(rendered|page|screenshot|looked)/.test(word) ? 'rendered' : /^(read|reading|traced|code[- ]?review)/.test(word) ? 'read' : null;
+  const normal: VerifyMethod | null = /^(executed|ran|run|tested)/.test(word) ? 'executed' : /^(interact|tried|clicked|pressed)/.test(word) ? 'interacted' : /^(rendered|page|screenshot|looked)/.test(word) ? 'rendered' : /^(read|reading|traced|code[- ]?review)/.test(word) ? 'read' : null;
   return normal ? { method: normal, how: how.trim().slice(0, 1000) } : null;
 }
 
@@ -537,14 +827,27 @@ function salvageReport(text: string): Record<string, unknown> | null {
     const m = new RegExp(`"${name}"\\s*:\\s*"([\\s\\S]*?)"\\s*(?:,\\s*"\\w+"\\s*:|\\})`).exec(text);
     return m ? m[1].replace(/\\"/g, '"').replace(/\\n/g, '\n') : '';
   };
-  const verdict = /"verdict"\s*:\s*"(\w+)"/.exec(text)?.[1];
+  const verdict = /"verdict"\s*:\s*"([^"]{0,80})"/.exec(text)?.[1];
   const method = /"method"\s*:\s*"(\w+)"/.exec(text)?.[1];
+  // The problems, if their own JSON is whole; else whatever is there, kept as text.
+  const sb = /"(send_?back|issues|problems|findings)"\s*:\s*/i.exec(text);
+  let sendBack: unknown;
+  if (sb) {
+    const rest = text.slice(sb.index + sb[0].length);
+    const str = /^"((?:[^"\\]|\\.)*)"/.exec(rest);
+    try {
+      sendBack = str ? JSON.parse(str[0]) : /^[[{]/.test(rest) ? parseLooseJson(rest) : rest.slice(0, 500);
+    } catch {
+      sendBack = rest.slice(0, 500);
+    }
+  }
   return {
     status,
     summary: field('summary'),
     question: field('question') || undefined,
     review: verdict ? { verdict, notes: field('notes') } : undefined,
     verified: method ? { method, how: field('how') } : undefined,
+    ...(sb ? { sendBack } : {}),
   };
 }
 

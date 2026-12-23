@@ -329,7 +329,36 @@ export class Workspace {
    * again, then the folder is deleted directly and the registration pruned.
    */
   async removeWorktree(agentId: string) {
-    const wt = this.worktree(agentId);
+    await this.removeCheckout(this.worktree(agentId));
+  }
+
+  /** The commit an agent's worktree last took in from main: what it started its turn from, without its own changes. */
+  async baseOf(agentId: string): Promise<string> {
+    return (await git(this.repo, ['merge-base', 'main', this.branch(agentId)])).stdout.trim();
+  }
+
+  /**
+   * A checkout of `commit`, detached, in the run's tries/<agent> folder: the page as it was at a
+   * fixed point, which merges into main/ can't change while Orchez tries it. One per agent; one
+   * left by an earlier try goes first. Take it away with `removeCheckout`.
+   */
+  async checkoutCopy(agentId: string, commit: string): Promise<string> {
+    const dir = join(this.root, 'tries', basename(this.worktree(agentId)));
+    await this.removeCheckout(dir);
+    mkdirSync(dirname(dir), { recursive: true });
+    await git(this.repo, ['worktree', 'add', '--detach', '-q', dir, commit]);
+    return dir;
+  }
+
+  /** Every copy left in tries/ (a crash during a try, or an agent removed since). */
+  async removeCopies() {
+    const dir = join(this.root, 'tries');
+    if (!existsSync(dir)) return;
+    for (const name of readdirSync(dir)) await this.removeCheckout(join(dir, name));
+  }
+
+  /** Take away a worktree or a copy, and its registration (see removeWorktree). */
+  async removeCheckout(wt: string) {
     for (let attempt = 0; attempt < 3 && existsSync(wt); attempt++) {
       if (attempt) await new Promise((r) => setTimeout(r, 200 * attempt));
       await git(this.repo, ['worktree', 'remove', '--force', wt], { allowFail: true });
@@ -373,6 +402,35 @@ export class Workspace {
   /** Files that differ between two commits (or trees). */
   async changedBetween(from: string, to: string): Promise<string[]> {
     return (await git(this.repo, ['diff', '--name-only', '-z', from, to])).stdout.split('\0').filter(Boolean);
+  }
+
+  /**
+   * Which of these tasks changed `file` last (any file, without one) in the history of `ref`, or
+   * null if none of them touched it. Deleting or renaming a file counts as changing it. Every
+   * turn commits as "<task id>: <summary>", so the subject says.
+   */
+  async lastTaskToChange(ids: string[], file?: string | string[] | null, ref = 'main'): Promise<string | null> {
+    const files = file == null ? [] : Array.isArray(file) ? file : [file];
+    // File names are names, not patterns: "[id].js" is that file, not i.js or d.js.
+    const out = await git(this.repo, ['--literal-pathspecs', 'log', '--no-merges', '-n', '200', '--format=%s', ref, ...(files.length ? ['--', ...files] : [])], { allowFail: true });
+    for (const line of out.stdout.split('\n')) {
+      const id = /^(T\d+):/.exec(line)?.[1];
+      if (id && ids.includes(id)) return id;
+    }
+    return null;
+  }
+
+  /**
+   * Files an agent changed in its worktree since it last took in main: committed on its branch,
+   * changed, or new. Work merged into main since then by others is not counted.
+   */
+  async worktreeChanges(agentId: string): Promise<string[]> {
+    const lists = await Promise.all([
+      this.wtGit(agentId, ['diff', '--name-only', '-z', 'main...HEAD'], { allowFail: true }),
+      this.wtGit(agentId, ['diff', '--name-only', '-z', 'HEAD'], { allowFail: true }),
+      this.wtGit(agentId, ['ls-files', '--others', '--exclude-standard', '-z'], { allowFail: true }),
+    ]);
+    return [...new Set(lists.flatMap((r) => (r.code === 0 ? r.stdout.split('\0').filter(Boolean) : [])))].sort();
   }
 
   async head(ref = 'main'): Promise<string> {

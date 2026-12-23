@@ -79,7 +79,7 @@ const review =
   });
 
 /** A final check that only reads the code. */
-const readCheck: Turn = () => ({ text: '<report>{"status":"done","summary":"Read it.","verified":{"method":"read","how":"read the diff"}}</report>', steps: [], commandsRun: 0 });
+const readCheck: Turn = () => ({ text: '<report>{"status":"done","summary":"Read it.","review":{"verdict":"approve"},"verified":{"method":"read","how":"read the diff"}}</report>', steps: [], commandsRun: 0 });
 
 /**
  * Orchez's own test runs: the first call is the starting commit, later ones a maker's handed-over
@@ -146,7 +146,7 @@ test('a one-task job: the review reuses the maker’s run of the suite, and sinc
   const p = new Scripted({
     fix: [fixTurn({ before: [pytest(PASS_WITH_OLD, true)], after: [{ tool: 'Bash', command: 'git diff', failed: false, output: '' }] })],
     review: [review('approve', { steps: [] })],
-    check: [() => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 })],
+    check: [() => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 })],
   });
   const runner = new FakeRunner();
   const t = await setupLean(p, runner);
@@ -193,7 +193,7 @@ test('stale evidence: a run from before the last change is never reused, and the
   const p = new Scripted({
     fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] }), fixTurn()],
     review: [review('changes', { steps: [] }), review('approve', { steps: [], method: 'executed' })],
-    check: [() => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 })],
+    check: [() => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 })],
   });
   const t = await setupLean(p);
   try {
@@ -205,10 +205,11 @@ test('stale evidence: a run from before the last change is never reused, and the
     assert.match(reviews[1].prompt, /No run of the whole suite is recorded for exactly this code/);
     // Its claim to have run something, with no command, counts as reading only…
     const report = runReport(t.store, run.id);
-    assert.equal(report.notVerified.find((v) => v.taskId === 'T1')?.method, 'read');
-    // …so the final check isn't skipped; it ran.
+    assert.equal((t.store.lastTaskEvent(run.id, 'T1', 'turn.end')?.data.verified as { method?: string } | undefined)?.method, 'read');
+    // …so the final check isn't skipped; it ran, and it is what covers T1 now.
     assert.equal(prompts(p, /## Your turn: T2/).length, 1);
     assert.equal(report.verified.find((v) => v.taskId === 'T2')?.method, 'executed');
+    assert.equal(report.verified.find((v) => v.taskId === 'T1')?.inFinalCheck, 'T2');
   } finally {
     await t.cleanup();
   }
@@ -325,7 +326,7 @@ test('a job with more than one task keeps its final check', async () => {
     {
       fix: [fixTurn({ before: [pytest('10 passed in 0.5s', false)] }), fixTurn({ before: [pytest('10 passed in 0.5s', false)] })],
       review: [review('approve'), review('approve')],
-      check: [() => ({ text: '<report>{"status":"done","summary":"ok","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('10 passed in 0.5s', false)], commandsRun: 1 })],
+      check: [() => ({ text: '<report>{"status":"done","summary":"ok","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('10 passed in 0.5s', false)], commandsRun: 1 })],
     },
     2,
   );
@@ -385,7 +386,7 @@ test('Orchez runs the suite on the handed-over code when the maker didn’t, onc
 test('only old failures on the reviewed code never skip the final check: a runner that stops at the first failure would hide a new one', async () => {
   // Orchez's run on the handed-over code shows only the starting commit's failure. The review can
   // lean on it, but the final check still runs: tests after that failure may never have run.
-  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [] })], check: [check] });
   const t = await setupLean(p, new FakeRunner({}, { ok: false, output: PASS_WITH_OLD }));
   try {
@@ -405,7 +406,7 @@ test('only old failures on the reviewed code never skip the final check: a runne
 const goOutput = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', 'runners', `${name}.txt`), 'utf8');
 
 test('a green run with fewer tests than the starting commit, a starting commit whose failures weren’t named, or a runner Orchez doesn’t read in full, never skips the final check', async () => {
-  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 });
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest('11 passed in 0.5s', false)], commandsRun: 1 });
   for (const [first, after] of [
     // A test module now skipped: green, but only 2 of the 10 tests ran.
     [{}, { ok: true, output: '1 passed, 1 skipped in 0.1s' }],
@@ -449,19 +450,23 @@ test('a review that edits the code can’t lean on a run of the code it started 
     writeFileSync(join(req.cwd!, 'src', 'app.py'), 'print("tweaked by the review")\n');
     return { ...review('approve')(req), steps: [{ tool: 'Edit' }], commandsRun: 0 };
   };
-  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
   const p = new Scripted({ fix: [fixTurn()], review: [editingReview], check: [check] });
   const t = await setupLean(p, new FakeRunner({}, { ok: false, output: PASS_WITH_OLD }));
   try {
     const run = await t.go();
     assert.equal(run.status, 'done', run.statusNote ?? '');
     const report = runReport(t.store, run.id);
-    assert.equal(report.verified.find((v) => v.taskId === 'T1'), undefined, 'the review counts as reading only');
-    const t1 = report.notVerified.find((v) => v.taskId === 'T1')!;
-    assert.equal(t1.reused, undefined);
-    assert.match(t1.downgraded ?? '', /ran no command/);
-    // And so the final check wasn't skipped.
+    // The review counts as reading only…
+    const own = t.store.lastTaskEvent(run.id, 'T1', 'turn.end')?.data.verified as { method?: string; reused?: unknown; downgraded?: string } | undefined;
+    assert.equal(own?.method, 'read', 'the review counts as reading only');
+    assert.equal(own?.reused, undefined);
+    assert.match(own?.downgraded ?? '', /ran no command/);
+    // And so the final check wasn't skipped; T1 counts by that check, not by its review.
     assert.equal(prompts(p, /## Your turn: T2/).length, 1);
+    const t1 = report.verified.find((v) => v.taskId === 'T1')!;
+    assert.equal(t1.inFinalCheck, 'T2');
+    assert.equal(t1.reused, undefined);
   } finally {
     await t.cleanup();
   }
@@ -470,7 +475,7 @@ test('a review that edits the code can’t lean on a run of the code it started 
 test('a review that ran only `ls` and says it executed the work doesn’t make the final check redundant', async () => {
   // No recorded run of the suite on the reviewed code: the maker ran none, and Orchez's own run
   // couldn't start. The review's one command looked at files.
-  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
+  const check: Turn = () => ({ text: '<report>{"status":"done","summary":"Ran it.","review":{"verdict":"approve"},"verified":{"method":"executed","how":"pytest"}}</report>', steps: [pytest(PASS_WITH_OLD, true)], commandsRun: 1 });
   const p = new Scripted({ fix: [fixTurn()], review: [review('approve', { steps: [{ tool: 'Bash', command: 'ls', failed: false, output: 'src tests' }] })], check: [check] });
   const t = await setupLean(p);
   try {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AnthropicProvider, Engine, MockProvider, ProviderRegistry, Store, git, type RunEvent } from '@orchez/core';
@@ -684,5 +684,32 @@ test('a run in the person’s project over the API: inspect, create, changes, a 
   } finally {
     await t.done();
     rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test('the screenshots of a page try are served read-only, by strict names only', async () => {
+  const t = make();
+  try {
+    const run = await (await t.req('/api/runs', { method: 'POST', json: { task: 'make a page', providerId: 'mock', teamSize: 2 } })).json();
+    await until(() => t.store.getRun(run.id)!.status === 'draft');
+    const ws = t.store.getRun(run.id)!.workspace;
+    mkdirSync(join(ws, 'checks', 't1-abc123'), { recursive: true });
+    writeFileSync(join(ws, 'checks', 't1-abc123', '2.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(ws, 'checks', 't1-abc123', '100.jpg'), Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+    writeFileSync(join(ws, 'secret.txt'), 'no');
+    symlinkSync(join(ws, 'secret.txt'), join(ws, 'checks', 't1-abc123', '3.jpg'));
+    const ok = await t.req(`/api/runs/${run.id}/checks/t1-abc123/2.jpg`);
+    assert.equal(ok.status, 200);
+    assert.equal(ok.headers.get('content-type'), 'image/jpeg');
+    assert.equal(ok.headers.get('x-content-type-options'), 'nosniff');
+    assert.deepEqual([...new Uint8Array(await ok.arrayBuffer())], [0xff, 0xd8, 0xff, 0xe0]);
+    assert.equal((await t.req(`/api/runs/${run.id}/checks/t1-abc123/100.jpg`)).status, 200, 'the 100th step');
+    for (const bad of ['t1-abc123/1000.jpg', 't1-abc123/9.jpg', 't1-abc123/3.jpg', 't1-abc123/2.png', 'T1-ABC/2.jpg', '..%2F..%2Fsecret.txt/2.jpg', 't1-abc123/..%2F..%2Fsecret.txt', '.git/2.jpg']) {
+      const res = await t.req(`/api/runs/${run.id}/checks/${bad}`);
+      assert.equal(res.status, 404, bad);
+    }
+    assert.equal((await t.req(`/api/runs/nope/checks/t1-abc123/2.jpg`)).status, 404);
+  } finally {
+    await t.done();
   }
 });

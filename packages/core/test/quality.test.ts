@@ -145,7 +145,7 @@ class Scripted implements Provider {
       };
     }
     if (/## Your turn: T2/.test(req.prompt)) {
-      return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Checked.', verified: { method: 'executed', how: 'ran the cli' }, acceptance: this.ticks.check })}</report>`, commandsRun: 1 };
+      return { text: `<report>${JSON.stringify({ status: 'done', summary: 'Checked.', review: { verdict: 'approve' }, verified: { method: 'executed', how: 'ran the cli' }, acceptance: this.ticks.check })}</report>`, commandsRun: 1 };
     }
     writeFileSync(join(req.cwd!, 'src', 'app.py'), 'print("hello")\n');
     writeFileSync(join(req.cwd!, 'tests', 'test_greeting.py'), this.testBody);

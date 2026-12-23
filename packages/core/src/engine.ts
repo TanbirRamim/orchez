@@ -1314,6 +1314,11 @@ export class Engine {
         .run(() => this.ws(run).removeWorktree(a.id))
         .catch(() => undefined);
     }
+    // Copies a try made of a fixed commit (tries/<agent>) are made and taken away within one
+    // turn; one still here was left by a crash. Nothing runs in them at the start of the loop.
+    await this.lock(run.id)
+      .run(() => this.ws(run).removeCopies())
+      .catch(() => undefined);
   }
 
   private mustRun(runId: string): Run {

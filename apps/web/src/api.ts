@@ -81,12 +81,25 @@ export const api = {
   resultFiles: (id: string) => call<ResultFile[]>('GET', `/api/runs/${id}/files`),
   resultFile: (id: string, path: string) => call<ResultFilePreview>('GET', `/api/runs/${id}/file?path=${encodeURIComponent(path)}`),
   report: (id: string) => call<RunCheckReport>('GET', `/api/runs/${id}/report`),
+  /** A page try's screenshot, for an <img>. */
+  shotUrl: (id: string, check: string, shot: string) => `/api/runs/${encodeURIComponent(id)}/checks/${encodeURIComponent(check)}/${encodeURIComponent(shot)}`,
   /** Serve the result folder read-only on its own 127.0.0.1 port; returns the page's address. */
   openSite: (id: string) => call<{ url: string; page: string }>('POST', `/api/runs/${id}/site`),
   health: () => call<{ ok: boolean; version: string; allowShell: boolean }>('GET', '/api/health'),
 };
 
-export type CheckMethod = 'executed' | 'rendered' | 'read' | 'none';
+export type CheckMethod = 'executed' | 'interacted' | 'rendered' | 'read' | 'none';
+
+/** Steps Orchez tried on the page for a check, with a screenshot after each. */
+export interface PageTry {
+  /** The screenshots' folder: GET /api/runs/:id/checks/:id/:shot. */
+  id: string | null;
+  entry: string;
+  outcome: 'passed' | 'failed' | 'error' | 'invalid';
+  error: string | null;
+  steps: { n: number; label: string; ok: boolean; error?: string; shot: string | null }[];
+  skipped: number;
+}
 
 export interface CheckedTask {
   taskId: string;
@@ -100,6 +113,9 @@ export interface CheckedTask {
   reused?: { by: string; command: string; commit: string; counts: string };
   /** A final check skipped because this task's review already ran the work on the same code. */
   coveredBy?: string;
+  interaction?: PageTry | null;
+  /** Nobody reviewed it (or its review only read it): the final check that covered it. */
+  inFinalCheck?: string | null;
 }
 
 /**
@@ -161,6 +177,10 @@ export interface RunCheckReport {
   notes: RunNote[];
   /** The project's test suite before the run and on the final code (project runs with a test command). */
   suite: SuiteSummary | null;
+  /** Every try on the page, oldest first, including the ones that sent work back. */
+  tries?: (PageTry & { taskId: string; by: string | null; at: number })[];
+  /** What reviewers and checkers wrote beside an approval, for the person. Never sent back. */
+  remarks?: { taskId: string; by: string | null; text: string; at: number }[];
   /** The result's web page (index.html), if it has one. */
   page: string | null;
   /** What the finished job must do, ticked by the checks (older daemons leave it out). */
