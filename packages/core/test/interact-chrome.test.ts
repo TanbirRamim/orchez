@@ -203,29 +203,42 @@ test('a first open that Chrome doesn’t start in time is tried once more, then 
 
 test('a first open Chrome answers late, after Orchez asked again, still opens the page and tries it', { skip }, async () => {
   const p = custom('<!doctype html><title>A</title><button onclick="this.textContent = \'Pressed\'">Press</button>');
+  // Chrome's own answer to the first open of a new Chrome can take over a second (up to 1.5 s
+  // seen on Windows runners), so the step time leaves room for it, and the late answer is timed
+  // from when Orchez asked again rather than from the first ask.
+  const stepMs = 3000;
   /**
-   * Sends the first Page.navigate to Chrome at once, but hands its answer back only after
-   * `lateMs`, as a busy machine's Chrome might. With `refused`, the second is refused the way
-   * Chrome refuses an open while another is still under way (seen in a probe of the real thing).
+   * Sends the first Page.navigate to Chrome at once, but hands its answer back only `afterRetryMs`
+   * after Orchez asked again (or when Chrome answers, if that is later), as a busy machine's
+   * Chrome might. With `refused`, the second is refused the way Chrome refuses an open while
+   * another is still under way (seen in a probe of the real thing).
    */
-  const late = (lateMs: number, refused: boolean) => (s: { page: { send: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }) => {
+  const late = (afterRetryMs: number, refused: boolean) => (s: { page: { send: (m: string, p?: Record<string, unknown>) => Promise<unknown> } }) => {
     const send = s.page.send.bind(s.page);
     let n = 0;
+    let retried = () => {};
+    const retry = new Promise<void>((res) => (retried = res));
     s.page.send = (m: string, params?: Record<string, unknown>) => {
       if (m !== 'Page.navigate') return send(m, params);
       const k = n++;
-      if (k === 0) return send(m, params).then((r) => new Promise((res) => setTimeout(() => res(r), lateMs)));
+      if (k === 0) {
+        const after = retry.then(() => new Promise((res) => setTimeout(res, afterRetryMs)));
+        return Promise.all([send(m, params), after]).then(([r]) => r);
+      }
+      if (k === 1) retried();
       return k === 1 && refused ? Promise.resolve({ frameId: 'x', errorText: 'net::ERR_ABORTED' }) : send(m, params);
     };
   };
   try {
-    for (const [lateMs, refused] of [
-      [1300, false],
-      [2500, false],
-      [1300, true],
+    // The first answer comes while the second open is under way; after the second has had all
+    // its time; and after the second was refused.
+    for (const [afterRetryMs, refused] of [
+      [300, false],
+      [stepMs * 1.5, false],
+      [300, true],
     ] as const) {
-      const t = await tryPage(p.site, 'index.html', steps([{ click: { text: 'Press' } }, { expect: { text: 'Pressed' } }]), { bin: chrome!, stepMs: 1000, onSession: late(lateMs, refused) as never });
-      assert.equal(t.outcome, 'passed', `${lateMs} ${refused}: ${JSON.stringify(t.steps)}`);
+      const t = await tryPage(p.site, 'index.html', steps([{ click: { text: 'Press' } }, { expect: { text: 'Pressed' } }]), { bin: chrome!, stepMs, onSession: late(afterRetryMs, refused) as never });
+      assert.equal(t.outcome, 'passed', `${afterRetryMs} ${refused}: ${JSON.stringify(t.steps)}`);
     }
   } finally {
     p.done();
